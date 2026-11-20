@@ -106,7 +106,7 @@ Rust installed, run:
 ```sh
 .github/scripts/update-translations.sh
 .github/scripts/update-translations.sh --check
-cargo test --locked --test localization
+cargo test --locked --test it localization
 ```
 
 The update command extracts the template with `xgettext` and merges it into
