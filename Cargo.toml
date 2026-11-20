@@ -244,6 +244,12 @@ hmac = "0.12"
 pbkdf2 = "0.12"
 aes = "0.8"
 ctr = "0.9"
+# Frame profiling, only with `--features profile` (see docs/_reference/profiling.md).
+# egui and eframe already mark their work with the profiling crate; puffin
+# collects it and puffin_http serves it to puffin_viewer.
+profiling = { version = "1", default-features = false, optional = true }
+puffin = { version = "0.20", optional = true }
+puffin_http = { version = "0.17", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The packaged Dock artwork also identifies unbundled Cargo runs.
@@ -300,6 +306,9 @@ directories = "6"
 default = []
 # Sample data and screenshot flags; never part of a release build.
 demo = []
+# Frame profiling for development: serves puffin data on 127.0.0.1:8585.
+# Never part of a release build.
+profile = ["dep:profiling", "profiling/profile-with-puffin", "dep:puffin", "dep:puffin_http"]
 [profile.release]
 lto = "thin"
 codegen-units = 1

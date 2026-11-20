@@ -652,6 +652,8 @@ pub(crate) fn run() -> eframe::Result<()> {
     let start_hidden = start_hidden(cli.start_hidden, link_given, demo, receipt_shown);
     #[cfg(not(feature = "demo"))]
     let start_hidden = start_hidden(cli.start_hidden, link_given, false, receipt_shown);
+    #[cfg(feature = "profile")]
+    let _profiler = start_profiler();
     let shell = fastframe_shell::Shell::new(app, &waker).start_hidden(start_hidden);
     // The menu-bar item answers only while AppKit's loop runs. Elsewhere
     // nothing needs the main thread between headless ticks, so the shell
@@ -790,6 +792,24 @@ pub(crate) fn run() -> eframe::Result<()> {
             )
             .inspect_err(|error| log::error!("Native window failed: {error}"))
     })
+}
+
+/// Serves frame profiles to `puffin_viewer` on the loopback address while the
+/// returned server lives. Only in builds with the `profile` feature.
+#[cfg(feature = "profile")]
+fn start_profiler() -> Option<puffin_http::Server> {
+    const ADDRESS: &str = "127.0.0.1:8585";
+    puffin::set_scopes_on(true);
+    match puffin_http::Server::new(ADDRESS) {
+        Ok(server) => {
+            log::info!("Profiler serving on {ADDRESS}; connect with puffin_viewer");
+            Some(server)
+        }
+        Err(error) => {
+            log::warn!("Profiler could not listen on {ADDRESS}: {error}");
+            None
+        }
+    }
 }
 
 /// The Winamp mini player's window, when that is the window to open.
@@ -1596,6 +1616,8 @@ impl eframe::App for Shell {
     }
 
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(feature = "profile")]
+        profiling::scope!("app logic");
         // Taken out for the pass, so the logic can borrow the whole shell.
         let mut stalls = std::mem::take(&mut self.stalls);
         stalls.logic(|| self.run_logic(ctx, frame));
@@ -1603,6 +1625,8 @@ impl eframe::App for Shell {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(feature = "profile")]
+        profiling::scope!("app ui");
         let mut stalls = std::mem::take(&mut self.stalls);
         stalls.ui(|| self.draw(ui));
         self.stalls = stalls;
