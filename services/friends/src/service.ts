@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { MAX_POSTS, MAX_RECIPIENTS, MAX_REPLIES, MAX_USERS, StorageFullError } from './storage.js';
-import { badge } from './badge.js';
+import { badge, plainBadge } from './badge.js';
 import { audioRoute, type AudioStore } from './audio.js';
 import { HttpError, body, fail, https, json, text, validateUrl } from './http.js';
 import { createLive, song } from './live.js';
@@ -220,6 +220,8 @@ export function createService(storage: Storage, inviteCode: string, ask: Ask = n
       // Discord fetches this for the card. All it names is a colour.
       const mark = /^\/badge\/([0-9a-f]{3})\.gif$/.exec(path);
       if (mark && (method === 'GET' || method === 'HEAD')) return badge(mark[1]);
+      const still = /^\/badge\/(playing\.gif|still\.png)$/.exec(path);
+      if (still && (method === 'GET' || method === 'HEAD')) return plainBadge(still[1])!;
       if (path === '/live' || path.startsWith('/live/')) return await liveRoute(request, path, clientIp, signal);
       // IP identifiers are hashed before storage. On Vercel the adapter supplies
       // only the platform-overwritten x-vercel-forwarded-for, never a client header.

@@ -59,8 +59,9 @@ wrong without it.
   of memory (`os error 1455`). Add a test when behaviour could quietly regress.
 - Pushing to `main` redeploys the group service in `services/friends` on Vercel.
   Run its `npm test` when it changes.
-- Discord loads the card's plain badge from `packaging/icons` on `main`, so keep
-  those files at that path.
+- Discord loads the card's badges from the group service, which serves copies
+  of `packaging/icons/encore-badge.*` from `services/friends/assets`. Keep the
+  copies identical; the service's badge test checks.
 
 ## Releasing
 

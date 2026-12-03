@@ -26,9 +26,10 @@ const BUTTON: usize = 32;
 /// What Discord accepts as a link. It refuses the whole card over a longer one.
 const URL: usize = 256;
 /// The mark in the artwork's corner: its rings pulse while music plays, and
-/// hold still when it stops. Discord fetches these, this app never does.
-const BADGE_PLAYING: &str = "https://raw.githubusercontent.com/Senni360/siphon-player/main/packaging/icons/encore-badge.gif";
-const BADGE_STILL: &str = "https://raw.githubusercontent.com/Senni360/siphon-player/main/packaging/icons/encore-badge.png";
+/// hold still when it stops. Discord fetches these from the group service,
+/// this app never does.
+const BADGE_PLAYING: &str = "https://siphon-friends.vercel.app/api/badge/playing.gif";
+const BADGE_STILL: &str = "https://siphon-friends.vercel.app/api/badge/still.png";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Party {

@@ -9,8 +9,21 @@ const source = readFileSync(new URL('../assets/encore-badge.gif', import.meta.ur
 const orange = [255, 85, 0] as const;
 const globalTable = (gif: Uint8Array) => Array.from({ length: 256 }, (_, entry) => [...gif.subarray(13 + entry * 3, 16 + entry * 3)]);
 
-test('the service serves the same picture the published apps link on GitHub', () => {
+test('the service serves the same pictures as packaging/icons', () => {
   assert.deepEqual(source, readFileSync(new URL('../../../packaging/icons/encore-badge.gif', import.meta.url)));
+  assert.deepEqual(readFileSync(new URL('../assets/encore-badge.png', import.meta.url)), readFileSync(new URL('../../../packaging/icons/encore-badge.png', import.meta.url)));
+});
+
+test('the plain badges Discord loads come from the service', async () => {
+  const service = createService(new MemoryStorage(), 'a-long-test-invite');
+  const playing = await service(new Request('https://test/api/badge/playing.gif'));
+  assert.equal(playing.status, 200);
+  assert.equal(playing.headers.get('content-type'), 'image/gif');
+  assert.deepEqual(new Uint8Array(await playing.arrayBuffer()), new Uint8Array(source));
+  const still = await service(new Request('https://test/api/badge/still.png'));
+  assert.equal(still.status, 200);
+  assert.equal(still.headers.get('content-type'), 'image/png');
+  assert.notEqual((await service(new Request('https://test/api/badge/still.gif'))).status, 200);
 });
 
 test('a lit badge changes colours and nothing about its frames', () => {

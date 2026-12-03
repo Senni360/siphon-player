@@ -65,3 +65,22 @@ export function badge(hex: string): Response {
     },
   });
 }
+
+const plain: Record<string, { file: string; type: string; bytes?: Uint8Array }> = {
+  'playing.gif': { file: 'encore-badge.gif', type: 'image/gif' },
+  'still.png': { file: 'encore-badge.png', type: 'image/png' },
+};
+
+// The untinted badge, pulsing or still, for a card with no cover colour.
+export function plainBadge(name: string): Response | null {
+  const badge = plain[name];
+  if (!badge) return null;
+  badge.bytes ??= readFileSync(new URL(`../assets/${badge.file}`, import.meta.url));
+  return new Response(Buffer.from(badge.bytes), {
+    headers: {
+      'Content-Type': badge.type,
+      'Cache-Control': 'public, max-age=86400',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
