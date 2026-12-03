@@ -4,11 +4,13 @@ import { configuredStorage } from './storage.js';
 import { createService } from './service.js';
 import { createJev } from './jev.js';
 import { configuredAudioStore } from './audio.js';
-import { SITE_HEADERS, downloadUrl, sitePage } from './site.js';
+import { SITE_HEADERS, sitePage } from './site.js';
+import { createUpdates } from './updates.js';
 import { WEB_HOST, webAnswer } from './web.js';
 
 export function createHandler(env: NodeJS.ProcessEnv) {
   let service: ReturnType<typeof createService> | undefined;
+  const updates = createUpdates(env);
   return async function handler(req: IncomingMessage, res: ServerResponse) {
     const disconnected = new AbortController();
     const abort = () => disconnected.abort();
@@ -26,7 +28,23 @@ export function createHandler(env: NodeJS.ProcessEnv) {
         }
       }
       if ((req.method === 'GET' || req.method === 'HEAD') && new URL(req.url ?? '/', 'http://localhost').pathname === '/download') {
-        res.writeHead(302, { Location: await downloadUrl(), 'Cache-Control': 'no-store' });
+        res.writeHead(302, { Location: await updates.newestZip() ?? '/', 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+      const update = await updates.answer(req.method, req.url, disconnected.signal);
+      if (update) {
+        res.writeHead(update.status, update.headers);
+        if (req.method === 'HEAD' || update.body === null) { res.end(); if (typeof update.body !== 'string') void update.body?.cancel().catch(() => {}); return; }
+        if (typeof update.body === 'string') { res.end(update.body); return; }
+        // A release file goes out as it arrives, never whole in memory.
+        const reader = update.body.getReader();
+        try {
+          for (let part = await reader.read(); !part.done; part = await reader.read()) {
+            if (!res.write(part.value)) await new Promise<void>(resolve => { res.once('drain', resolve); res.once('close', resolve); });
+            if (res.destroyed) { void reader.cancel().catch(() => {}); break; }
+          }
+        } catch { res.destroy(); return; }
         res.end();
         return;
       }

@@ -2,7 +2,6 @@
 // the door a party invite opens. They hold no group data, so nothing here reads
 // storage: a party link names ids only someone already holding the link knows.
 
-const RELEASES = 'https://github.com/Senni360/siphon-player/releases';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const STYLE = `
@@ -23,7 +22,7 @@ const STYLE = `
   small a { color: #ededef; }
 `;
 
-function page(title: string, head: string, body: string): string {
+export function page(title: string, head: string, body: string): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
@@ -45,7 +44,7 @@ const privacy = () => page('Encore privacy', '', `<h1>Privacy</h1>
 <p><b>Phone extras, if you turn them on.</b> A Spotify song played on your phone is found by sending its name, artists and length to that server, which looks for the same song on YouTube or SoundCloud. Local files you choose to sync to your phone are stored there until they are removed. If you keep your Spotify and SoundCloud sign-ins on the server, they are stored there encrypted, so your phone doesn't have to ask you to sign in again; you can remove them. If you don't, a phone sign-in stays in your phone's browser and goes only to that service. None of this happens unless you turn it on.</p>
 <p><b>Groups.</b> Only if you join a group, this site's service keeps what the group needs: who you are in it, what you post and share, and what you're listening to if you choose to share that. Only your group sees it. Leave out sharing and nothing about your listening is sent.</p>
 <a class="primary" href="/">Back to Encore</a>
-<small>Questions: <a href="https://github.com/Senni360/siphon-player/issues">open an issue on GitHub</a>.</small>`);
+<small>Questions: ask whoever invited you to Encore.</small>`);
 
 function party(group: string, id: string): string {
   const door = `siphon://party/${group.toLowerCase()}/${id.toLowerCase()}`;
@@ -67,41 +66,6 @@ export function sitePage(method: string | undefined, url: string | undefined): {
   return { status: 404, html: page('Encore', '', `<h1>That link isn't right</h1>
 <p>Ask for a fresh invite from whoever sent it.</p>
 <a class="primary" href="/">Go to Encore</a>`) };
-}
-
-const RELEASES_API = 'https://api.github.com/repos/Senni360/siphon-player/releases?per_page=20';
-const ZIP = /^siphon-v[^/]+-x86_64-pc-windows-msvc\.zip$/;
-const REMEMBER_MS = 5 * 60 * 1000;
-let newest: { url: string; until: number } | null = null;
-
-/** Forgets what was found, between tests. */
-export function forgetNewestRelease() { newest = null; }
-
-/**
- * Where the download button goes: the newest release's zip, previews included,
- * as the app's own updater sees them. GitHub's releases page is the way there
- * if it can't be asked. Remembered for a while, since GitHub limits how often
- * this service may ask.
- */
-export async function downloadUrl(ask: typeof fetch = fetch, now = Date.now()): Promise<string> {
-  if (newest && newest.until > now) return newest.url;
-  try {
-    const answer = await ask(RELEASES_API, { headers: { accept: 'application/vnd.github+json', 'user-agent': 'siphon-friends' }, signal: AbortSignal.timeout(4000) });
-    if (answer.ok) {
-      const releases = await answer.json() as { draft?: boolean; published_at?: string; assets?: { name?: string; browser_download_url?: string }[] }[];
-      // By date: GitHub's own order puts pre.9 above pre.10.
-      const found = releases
-        .filter(release => !release.draft && release.published_at)
-        .sort((a, b) => Date.parse(b.published_at!) - Date.parse(a.published_at!))
-        .map(release => release.assets?.find(asset => ZIP.test(asset.name ?? ''))?.browser_download_url)
-        .find(url => url?.startsWith('https://github.com/Senni360/siphon-player/'));
-      if (found) {
-        newest = { url: found, until: now + REMEMBER_MS };
-        return found;
-      }
-    }
-  } catch { /* The releases page still works. */ }
-  return RELEASES;
 }
 
 /** Styles sit in the page and nothing else loads, so the policy can say so. */

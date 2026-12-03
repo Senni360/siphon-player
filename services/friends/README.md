@@ -73,6 +73,8 @@ Environment variables:
 | `PORT` | Local runner port, default 8787. |
 | `SIPHON_FRIENDS_OWNER_SPOTIFY_ID` | Optional. The Spotify username that owns the first group. That account takes it over when it next connects. |
 | `EDGE_TOKEN_SECRET` | Optional. The HMAC secret shared with `services/edge`. When set (at least 32 characters), `POST /api/edge/token` mints five-minute live, media and sync tokens for the signed-in device. Unset answers 503 and the phone keeps using the computer. |
+| `SIPHON_RELEASES_TOKEN` | The app's update feed at `/updates/` and the site's download button read the GitHub releases with this fine-grained token (read-only Contents on `Senni360/siphon-player`). Required once the repository is private. |
+| `SIPHON_UPDATES_ORIGIN` | Optional. The origin the feed's links point at, default `https://siphon-friends.vercel.app`; it must match the app's `updates::FEED`. |
 | `SIPHON_FRIENDS_URL` | **Player-side only.** Base service URL including `/api`. |
 
 Production refuses to start without both Redis values. It never falls back to
