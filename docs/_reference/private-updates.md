@@ -5,18 +5,31 @@ description: Update source and signing requirements for Siphon releases.
 
 # Siphon updates
 
-Siphon checks `Senni360/siphon-player` for GitHub releases once a day and
-from **Check for updates**. It never falls back to the upstream
-`crmne/spotifast` releases, which could replace Siphon with a different
-product. The release-notes link in **Settings → Updates** uses the same
-repository.
+Siphon checks its own release feed, `https://siphon-friends.vercel.app/updates`,
+once a day and from **Check for updates**. The feed is the group service in
+`services/friends` (`src/updates.ts`): it reads the GitHub releases of
+`Senni360/siphon-player` with the `SIPHON_RELEASES_TOKEN` Vercel variable and
+streams every release file itself, so the repository can be private. A preview
+reads `releases.json`, a stable copy `latest.json`, and downloads never leave the
+feed's origin. The release-notes link in **Settings → Updates** opens
+`/updates/notes/vVERSION` on the same service, and the site's download button
+goes to the newest Windows zip there.
+
+Siphon never falls back to GitHub directly or to the upstream `crmne/spotifast`
+releases, which could replace Siphon with a different product. Copies older than
+0.15.0-pre.27 still ask GitHub, so they stop hearing about updates once the
+repository is private and must install a newer release by hand once.
+
+`SIPHON_RELEASES_TOKEN` is a fine-grained GitHub token with read-only
+**Contents** access to this repository alone. Without it the feed works only
+while the repository is public.
 
 A preview (`0.15.0-pre.N`) is offered the next preview or the next stable
 release, whichever is newer. A stable copy is offered only stable releases.
 
 ## Signing
 
-Every update is refused unless the release's `checksums.txt` carries a valid
+The feed is not trusted: every update is refused unless the release's `checksums.txt` carries a valid
 `checksums.txt.sig`: a raw 64-byte Ed25519 signature over the exact bytes of
 `checksums.txt`, made with Siphon's release key. The public half is
 `assets/update-public-key.hex`. The private half stays with the release

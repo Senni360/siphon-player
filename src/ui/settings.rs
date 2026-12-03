@@ -125,11 +125,10 @@ fn eq_preset_controls(app: &mut App, ui: &mut egui::Ui, current: Option<&str>) {
     ui.data_mut(|data| data.insert_temp(name_id, name));
 }
 
-/// The GitHub release page of the running version, opened by About's
+/// The running version's release notes on the update feed, opened by About's
 /// Release notes button. Every release is tagged `v` and its version.
 const RELEASE_NOTES_URL: &str = concat!(
-    env!("CARGO_PKG_REPOSITORY"),
-    "/releases/tag/v",
+    "https://siphon-friends.vercel.app/updates/notes/v",
     env!("CARGO_PKG_VERSION")
 );
 
@@ -2773,7 +2772,8 @@ mod tests {
         assert_eq!(
             RELEASE_NOTES_URL,
             format!(
-                "https://github.com/Senni360/siphon-player/releases/tag/v{}",
+                "{}/notes/v{}",
+                crate::updates::FEED,
                 env!("CARGO_PKG_VERSION")
             )
         );

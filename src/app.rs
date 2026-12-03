@@ -1510,7 +1510,7 @@ impl App {
             update_checking: false,
             show_update: false,
             update_download: crate::updates::DownloadState::Idle,
-            update_source: crate::updates::Source::default(),
+            update_source: crate::updates::source(),
             update_support: None,
             update_restart_arguments: Vec::new(),
             update_receipt: None,
@@ -2991,7 +2991,7 @@ impl App {
             if self.offline
                 && !browsing
                 && !matches!(&event, Event::Accent { .. })
-                && (self.update_source.is_github()
+                && (crate::updates::is_remote(&self.update_source)
                     || !matches!(
                         &event,
                         Event::UpdateChecked { .. }
@@ -14615,7 +14615,7 @@ impl App {
 
     fn check_for_updates(&mut self, manual: bool) {
         if self.update_checking
-            || (self.offline && self.update_source.is_github())
+            || (self.offline && crate::updates::is_remote(&self.update_source))
             || !matches!(
                 self.update_download,
                 crate::updates::DownloadState::Idle | crate::updates::DownloadState::Failed(_)

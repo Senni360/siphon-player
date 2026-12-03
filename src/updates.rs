@@ -1,4 +1,8 @@
-//! Self-update from GitHub releases, through fastframe-update.
+//! Self-update from Siphon's own release feed, through fastframe-update.
+//!
+//! The feed is the group service on Vercel, which serves the GitHub releases
+//! so the repository can stay private. A release is trusted by its signed
+//! checksums, never by the server that serves it.
 //!
 //! The previous release's helper installs the first release built on the
 //! crate, so what it relies on stays the same: `--version` prints
@@ -40,6 +44,21 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
     )
 };
 
+/// The release feed: `releases.json`, `latest.json`, release notes and every
+/// release file, all from this origin.
+pub const FEED: &str = "https://siphon-friends.vercel.app/updates";
+
+/// Where a distributed build takes its updates from.
+pub fn source() -> Source {
+    Source::feed(FEED).expect("the update feed is an HTTPS address")
+}
+
+/// Whether checking for updates needs the internet: anything but a demo feed
+/// on this computer.
+pub fn is_remote(source: &Source) -> bool {
+    source.is_github() || *source == self::source()
+}
+
 /// What the update engine asks of its client: 15 seconds to connect, and 15
 /// minutes for the whole download.
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -53,7 +72,7 @@ pub fn updater(proxy: &crate::settings::ProxyConfig) -> anyhow::Result<Updater> 
         .map_err(anyhow::Error::msg)?
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(DOWNLOAD_TIMEOUT);
-    Ok(Updater::new(CONFIG, ReqwestTransport::new(builder)?))
+    Ok(Updater::new(CONFIG, ReqwestTransport::new(builder)?).with_source(source()))
 }
 
 #[cfg(test)]
@@ -78,21 +97,21 @@ mod tests {
     }
 
     #[test]
-    fn update_checks_use_the_private_repository_without_upstream_fallback() {
+    fn update_checks_use_the_feed_without_github_or_upstream_fallback() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        struct MissingPrivateRelease(Arc<AtomicUsize>);
-        impl fastframe_update::Transport for MissingPrivateRelease {
+        struct MissingRelease(Arc<AtomicUsize>);
+        impl fastframe_update::Transport for MissingRelease {
             fn get(
                 &self,
                 request: &fastframe_update::Request<'_>,
             ) -> anyhow::Result<fastframe_update::Response> {
                 // A preview lists every release; a stable build reads the latest.
                 let expected = if env!("CARGO_PKG_VERSION").contains('-') {
-                    "https://api.github.com/repos/Senni360/siphon-player/releases?per_page=100&page=1"
+                    "https://siphon-friends.vercel.app/updates/releases.json"
                 } else {
-                    "https://api.github.com/repos/Senni360/siphon-player/releases/latest"
+                    "https://siphon-friends.vercel.app/updates/latest.json"
                 };
                 assert_eq!(request.url, expected);
                 self.0.fetch_add(1, Ordering::Relaxed);
@@ -105,13 +124,12 @@ mod tests {
         }
 
         let requests = Arc::new(AtomicUsize::new(0));
-        let updater = Updater::new(CONFIG, MissingPrivateRelease(Arc::clone(&requests)));
+        let updater =
+            Updater::new(CONFIG, MissingRelease(Arc::clone(&requests))).with_source(source());
         assert!(updater.check().is_err());
         assert_eq!(requests.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            env!("CARGO_PKG_REPOSITORY"),
-            format!("https://github.com/{}", CONFIG.repository)
-        );
+        assert!(is_remote(&source()));
+        assert!(!is_remote(&Source::local("http://127.0.0.1:9").unwrap()));
     }
 
     #[test]

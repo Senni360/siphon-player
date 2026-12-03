@@ -494,7 +494,8 @@ out, or a reconnection that gives up stops it.
   panel is open and neither Spotify nor a local file has lyrics, it sends
   the track's artist, title, album, and length to
   [lrclib.net](https://lrclib.net). It also checks
-  api.github.com once a day for updates. You can turn off automatic checks in
+  Siphon's release feed at siphon-friends.vercel.app/updates once a day for
+  updates; the feed reads the GitHub releases for it. You can turn off automatic checks in
   Settings, or request one there at any time. On macOS, **Check for Updates**
   is also in the application menu. On a connection the system reports as
   metered (Windows), the daily check, automatic downloads, and the large cover
@@ -503,7 +504,8 @@ out, or a reconnection that gives up stops it.
   system reports no internet connection.
 
   On Windows, macOS, and Linux, downloading an update fetches release metadata and
-  `checksums.txt` and `checksums.txt.sig` from the project's GitHub release. It
+  `checksums.txt` and `checksums.txt.sig` from that feed, which streams them from
+  the project's GitHub release. It
   verifies the manifest's Ed25519 signature against its embedded publisher key
   before downloading the matching binary archive, Windows installer, or universal
   macOS DMG. Siphon then checks the published SHA-256 digest and the portable
