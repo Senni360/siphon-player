@@ -150,13 +150,20 @@ not consume a queue row or restore an older queue saved on this computer.
    skipped and removed, as if you had pressed Next down to it. The rows
    below it stay, and the playlist keeps going afterwards.
 
-   Only the chosen song starts. On this computer the rows above it are
-   taken out of the player's upcoming tracks one at a time, each by its
-   position and song, and then a single Next plays the chosen one, so none
-   of the skipped songs loads, plays for a moment or counts as played. The
-   queue this computer owns for mixed playback moves straight to the chosen
-   entry the same way. Another device, Soloist included, gets one Next per
-   skipped row, the only skip Spotify's API offers.
+   Only the chosen song starts. On this computer the player first checks
+   its own live upcoming tracks: they must begin with exactly the skipped
+   rows, in order, and then the chosen one. A row matches by the URI the
+   Web API names or the one Spotify relinked it from, which is often the
+   one the player holds. When they match, the skipped rows are taken out of
+   the upcoming tracks one at a time, each by its position and the
+   player's own URI for it, and then a single Next plays the chosen one, so
+   none of the skipped songs loads, plays for a moment or counts as played.
+   When they differ, as when another device queued a song in between,
+   nothing is taken out, since a removal could miss and Next would play a
+   song passed over; the player falls back to one Next per row down to the
+   chosen one. The queue this computer owns for mixed playback moves
+   straight to the chosen entry. Another device, Soloist included, gets one
+   Next per skipped row, the only skip Spotify's API offers.
 
    On this computer the click is acted on only while the list follows the
    song actually playing. A list that names another song as playing, such
