@@ -9976,46 +9976,45 @@ mod authorization_tests {
 
     #[test]
     fn old_protected_web_grants_wait_for_cover_consent_without_erasing_credentials() {
-        for slot in [CredentialSlot::Personal] {
-            let (runtime, mut worker, events) = worker("cover-consent");
-            let lease = worker.credentials.lease(slot);
-            let token = crate::auth::StoredToken {
-                client_id: "personal".into(),
-                access_token: "dummy-access".into(),
-                refresh_token: "dummy-refresh".into(),
-                expires_at: u64::MAX,
-                scope: crate::auth::WEB_SCOPES
-                    .iter()
-                    .filter(|scope| **scope != "ugc-image-upload")
-                    .copied()
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            };
-            runtime
-                .block_on(lease.save(StoredGrant::Web(token)))
-                .unwrap();
-            worker.restore_pending[slot.index()] = true;
-            let loaded = runtime.block_on(lease.load());
-            worker.on_credentials_restored(slot, lease.clone(), loaded);
-            assert!(!worker.restore_pending[slot.index()]);
-            assert!(worker.web_tokens.is_none());
-            assert!(!worker.signed_in);
-            let emitted: Vec<_> = events.try_iter().collect();
-            // A personal app is renewed by signing in with it, or in
-            // Settings (#634).
-            let advice = "with Sign in or in Settings, under Account.";
-            assert!(emitted.iter().any(|event| matches!(event,
-                Event::Error(message)
-                    if message.contains("permissions changed") && message.ends_with(advice))));
-            assert!(
-                emitted
-                    .iter()
-                    .any(|event| matches!(event, Event::Auth(AuthStatus::SignedOut)))
-            );
-            assert!(lease.current());
-            assert!(matches!(runtime.block_on(lease.load()).unwrap().grant,
-                Some(StoredGrant::Web(saved)) if saved.refresh_token == "dummy-refresh"));
-        }
+        let slot = CredentialSlot::Personal;
+        let (runtime, mut worker, events) = worker("cover-consent");
+        let lease = worker.credentials.lease(slot);
+        let token = crate::auth::StoredToken {
+            client_id: "personal".into(),
+            access_token: "dummy-access".into(),
+            refresh_token: "dummy-refresh".into(),
+            expires_at: u64::MAX,
+            scope: crate::auth::WEB_SCOPES
+                .iter()
+                .filter(|scope| **scope != "ugc-image-upload")
+                .copied()
+                .collect::<Vec<_>>()
+                .join(" "),
+        };
+        runtime
+            .block_on(lease.save(StoredGrant::Web(token)))
+            .unwrap();
+        worker.restore_pending[slot.index()] = true;
+        let loaded = runtime.block_on(lease.load());
+        worker.on_credentials_restored(slot, lease.clone(), loaded);
+        assert!(!worker.restore_pending[slot.index()]);
+        assert!(worker.web_tokens.is_none());
+        assert!(!worker.signed_in);
+        let emitted: Vec<_> = events.try_iter().collect();
+        // A personal app is renewed by signing in with it, or in
+        // Settings (#634).
+        let advice = "with Sign in or in Settings, under Account.";
+        assert!(emitted.iter().any(|event| matches!(event,
+            Event::Error(message)
+                if message.contains("permissions changed") && message.ends_with(advice))));
+        assert!(
+            emitted
+                .iter()
+                .any(|event| matches!(event, Event::Auth(AuthStatus::SignedOut)))
+        );
+        assert!(lease.current());
+        assert!(matches!(runtime.block_on(lease.load()).unwrap().grant,
+            Some(StoredGrant::Web(saved)) if saved.refresh_token == "dummy-refresh"));
     }
 
     /// A grant saved before 0.14.2 through the app Siphon used to share is
