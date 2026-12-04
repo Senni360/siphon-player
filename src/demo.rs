@@ -4422,6 +4422,88 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// The global search's selection, in characters.
+    fn global_search_selection(ctx: &egui::Context) -> Option<std::ops::Range<usize>> {
+        egui::TextEdit::load_state(ctx, egui::Id::new("global-search"))
+            .and_then(|state| state.cursor.char_range())
+            .map(|range| {
+                let range = range.as_sorted_char_range();
+                range.start.0..range.end.0
+            })
+    }
+
+    /// Ctrl+K, Ctrl+F and `/` focus the global search with the query already
+    /// there selected, so the next keystroke starts a new one.
+    #[test]
+    fn focusing_search_selects_the_query_already_there() {
+        let command = if cfg!(target_os = "macos") {
+            egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND
+        } else {
+            egui::Modifiers::CTRL | egui::Modifiers::COMMAND
+        };
+        let field = egui::Id::new("global-search");
+        for (name, key, modifiers, query) in [
+            ("ctrl-k", egui::Key::K, command, "Björk"),
+            ("ctrl-f", egui::Key::F, command, "Bonobo"),
+            ("slash", egui::Key::Slash, egui::Modifiers::NONE, "Björk"),
+        ] {
+            let (ctx, mut app) = accessible_app(&format!("focus-search-{name}"));
+            app.open(Page::Home);
+            app.search.query = query.into();
+            accessible_frame(&ctx, &mut app, vec![]);
+            accessible_frame(&ctx, &mut app, vec![]);
+            assert!(
+                !ctx.memory(|memory| memory.has_focus(field)),
+                "{name}: the field starts unfocused"
+            );
+            accessible_frame(&ctx, &mut app, vec![keyboard(key, modifiers)]);
+            accessible_frame(&ctx, &mut app, vec![]);
+            accessible_frame(&ctx, &mut app, vec![]);
+            assert!(
+                ctx.memory(|memory| memory.has_focus(field)),
+                "{name}: the shortcut focuses the field"
+            );
+            assert!(matches!(app.page(), Page::Search), "{name}");
+            assert_eq!(app.search.query, query, "{name}: focusing keeps the query");
+            assert_eq!(
+                global_search_selection(&ctx),
+                Some(0..query.chars().count()),
+                "{name}: the whole query is selected, counted in characters"
+            );
+            // Typing replaces the selection and starts a new query.
+            let run = app.search.edit_run;
+            accessible_frame(&ctx, &mut app, vec![egui::Event::Text("Röyksopp".into())]);
+            accessible_frame(&ctx, &mut app, vec![]);
+            assert_eq!(app.search.query, "Röyksopp", "{name}");
+            assert!(
+                app.search.edit_run > run,
+                "{name}: typing over the selection ends the last search run"
+            );
+            app.backend.shutdown();
+        }
+    }
+
+    /// Focusing an empty search only puts the caret in it.
+    #[test]
+    fn focusing_an_empty_search_selects_nothing() {
+        let (ctx, mut app) = accessible_app("focus-search-empty");
+        app.open(Page::Home);
+        app.search.query.clear();
+        accessible_frame(&ctx, &mut app, vec![]);
+        app.actions.push(Action::FocusSearch);
+        for _ in 0..3 {
+            accessible_frame(&ctx, &mut app, vec![]);
+        }
+        assert!(ctx.memory(|memory| memory.has_focus(egui::Id::new("global-search"))));
+        assert!(matches!(app.page(), Page::Search));
+        assert!(app.search.query.is_empty());
+        assert!(
+            global_search_selection(&ctx).is_none_or(|range| range.is_empty()),
+            "an empty field has nothing to select"
+        );
+        app.backend.shutdown();
+    }
+
     #[test]
     fn settings_search_filters_rows_clearing_and_empty_state() {
         use egui::accesskit::{Action as AccessibleAction, Role};

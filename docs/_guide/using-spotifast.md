@@ -280,10 +280,12 @@ the fade to the queued audio. Natural track transitions remain gapless.
 
 Left and right arrows adjust a focused volume slider by five percentage
 points, or the seek slider by one percent of the song. Screen readers can
-also read and set these sliders' values. `Ctrl+F` (`Cmd+F` on macOS) focuses
-search. Since 0.9.0, `Space` plays or pauses the current song even
-when a song row or control has focus. Text fields keep Space for typing.
-Unmodified letter shortcuts still yield to the focused control.
+also read and set these sliders' values. `Ctrl+K` or `Ctrl+F` (`Cmd+K` or
+`Cmd+F` on macOS) focuses search and selects what is already typed there, so
+the next keystroke starts a new search. Since 0.9.0, `Space` plays or pauses
+the current song even when a song row or control has focus. Text fields keep
+Space for typing. Unmodified letter shortcuts still yield to the focused
+control.
 
 This is the first part of screen-reader support. Windows testing with NVDA
 remains tracked in [#262](https://github.com/crmne/spotifast/issues/262).
@@ -301,7 +303,7 @@ remains tracked in [#262](https://github.com/crmne/spotifast/issues/262).
 | `S` / `R` | Shuffle / cycle repeat |
 | `Q` | Queue panel, or the queue column in full screen |
 | `F` | Enter or leave full screen lyrics |
-| `Ctrl+F` or `/` | Search |
+| `Ctrl+K`, `Ctrl+F` or `/` | Search, selecting the query already there |
 | `Ctrl+B` | Show or hide the sidebar |
 | `Alt+←` / `Alt+→` | Back or forward |
 | `Page Up` / `Page Down` | Scroll the main page one page |
