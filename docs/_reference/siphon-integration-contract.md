@@ -75,7 +75,7 @@ credits entry permits a fresh request.
 | SoundCloud repost | `ToggleSoundCloudRepost(uri)`; `can_repost_soundcloud(uri)`, `soundcloud_reposted(uri)` | Tracks and sets only, session required; pending and acknowledged local writes overlay stale snapshots. |
 | Following feed | `LoadSoundCloudFollowing { more }` | `soundcloud_library.following.status` and `snapshot.following`; secondary to the Siphon group feed. |
 | Credits | `RequestCredits(uri)` / `CancelCredits(uri)`; `app.credits.get(uri)` | Per-track, independent of now playing, deduplicated while loading/loaded. Cancel the request when its consumer goes away. |
-| Lyrics | `ToggleLyricsPanel`, `RetryLyrics`; `app.lyrics_uri`, `app.lyrics` | Results are bound to the current request as well as URI; stale requests cannot fill a newer view. |
+| Lyrics | `ToggleLyricsPanel`, `RetryLyrics`; `app.lyrics.uri`, `app.lyrics.loaded` | Results are bound to the current request as well as URI; stale requests cannot fill a newer view. |
 | Add to playlist | `AddToPlaylist { playlist_id, playlist_name, items }` | A future add-to-last button uses this existing action after selecting its destination. No new persistent last-playlist preference is introduced here. |
 | Download | `Download(items)`, `DownloadAll`, `CancelDownload(id)` | Existing `downloads::State`, `Progress` and `Event` carry queued/running/cancelling/finished/error state. Helper installation controls availability. |
 

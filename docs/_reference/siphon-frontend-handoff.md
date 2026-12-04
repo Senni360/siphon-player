@@ -232,8 +232,8 @@ page area (the top bar stays). The ground is the cover's tint, darkened, in
 both themes. Left: the cover, the title in its source colour, artists and
 album, and pills for Download, BPM and key (off, with its reason), Credits
 and Share with group (`friends::NewPost::from_item`). Right: Up next,
-Lyrics (`app.lyrics`, the active line from `Lyrics::active_line`, or a Show
-lyrics button over `ToggleLyricsPanel`) and Credits tabs. Clicking the
+Lyrics (`app.lyrics.loaded`, the active line from `Lyrics::active_line`, or
+a Show lyrics button over `ToggleLyricsPanel`) and Credits tabs. Clicking the
 cover again, or Escape, shrinks it back. It is a view over existing state:
 no new action, no setting.
 
