@@ -102,12 +102,18 @@ You can rename it under **Settings → Devices → Device name**.
   In **Add to playlist**, type a playlist name to find it, or choose
   **New playlist**. Typing chooses the first match, so `Enter` adds to it;
   the up and down arrows choose another. You can add one song or a selection.
-  If the playlist already contains the song, Siphon asks before adding
-  another copy.
-- **The heart likes, then adds to a playlist.** In the player bar, the heart
-  saves the playing song to Liked Songs. Once it is liked, the heart opens
-  **Add to playlist** instead, as in Spotify, with **Remove from Liked Songs**
-  below the playlists.
+  Each playlist shows its cover. If the playlist already contains the song,
+  Siphon asks before adding another copy, one playlist at a time.
+- **The heart likes, then sorts the song into playlists.** In the player
+  bar, the heart saves the playing song to Liked Songs, or to SoundCloud
+  Likes for a SoundCloud song. Once it is liked, the heart opens a checklist
+  instead, as in Spotify: **Liked Songs** (or **SoundCloud Likes**) at the
+  top, then each playlist you can add to, with its cover. A check means the
+  song is in it. Click rows to check or uncheck them, then **Done** to make
+  all the changes at once; a click outside the list drops them. A faint
+  circle marks a Spotify playlist Siphon has not read far enough to know:
+  checking it adds the song, and unchecking it never removes anything.
+  A YouTube song's heart stays a one-click like.
 - **Spotify links open in Siphon.** A `spotify:` link shared from another
   app opens its page, starting Siphon if it is not running. Links to
   `open.spotify.com` go through the browser first, which hands them over the

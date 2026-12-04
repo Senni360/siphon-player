@@ -3243,11 +3243,12 @@ mod tests {
                 let tree = accessible_frame(&ctx, &mut app, vec![]);
                 accessible_node(&tree, &gettext(locale, next), Role::Button);
             }
-            // A liked song's heart opens Add to playlist, whose Remove from
-            // Liked Songs unlikes it; the heart then likes it at once (#792).
-            let click = |ctx: &egui::Context, app: &mut App, label: &'static str| {
+            // A liked song's heart opens its checklist. Unchecking Liked
+            // Songs waits for Done, which unlikes it; the heart then likes
+            // it at once (#792).
+            let click = |ctx: &egui::Context, app: &mut App, label: &'static str, role: Role| {
                 let tree = accessible_frame(ctx, app, vec![]);
-                let button = accessible_node(&tree, &gettext(locale, label), Role::Button);
+                let button = accessible_node(&tree, &gettext(locale, label), role);
                 accessible_frame(
                     ctx,
                     app,
@@ -3258,13 +3259,15 @@ mod tests {
             };
             let now = app.now_playing().unwrap().uri;
             assert_eq!(app.is_saved(&now), Some(true));
-            click(&ctx, &mut app, "Add to playlist");
+            click(&ctx, &mut app, "Add to playlist", Role::Button);
             let tree = accessible_frame(&ctx, &mut app, vec![]);
             accessible_node(&tree, &gettext(locale, "Filter playlists"), Role::TextInput);
             assert_eq!(app.is_saved(&now), Some(true), "opening it keeps the like");
-            click(&ctx, &mut app, "Remove from Liked Songs");
+            click(&ctx, &mut app, "Liked Songs", Role::CheckBox);
+            assert_eq!(app.is_saved(&now), Some(true), "a check waits for Done");
+            click(&ctx, &mut app, "Done", Role::Button);
             assert_eq!(app.is_saved(&now), Some(false));
-            click(&ctx, &mut app, "Save to Liked Songs");
+            click(&ctx, &mut app, "Save to Liked Songs", Role::Button);
             assert_eq!(app.is_saved(&now), Some(true));
             let tree = accessible_frame(&ctx, &mut app, vec![]);
             assert!(
@@ -5316,7 +5319,8 @@ mod tests {
                         ..Default::default()
                     },
                     |ui| {
-                        let field = crate::ui::widgets::playlist_picker(ui, app, &items, query);
+                        let field =
+                            crate::ui::widgets::playlist_picker(ui, app, &items, query, None);
                         if focus {
                             field.request_focus();
                         }
@@ -5416,7 +5420,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let field = crate::ui::widgets::playlist_picker(ui, app, &items, query);
+                    let field = crate::ui::widgets::playlist_picker(ui, app, &items, query, None);
                     if focus {
                         field.request_focus();
                     }
@@ -6125,12 +6129,18 @@ mod tests {
                     };
                     draw(&mut app, vec![]);
                     let tree = draw(&mut app, vec![]);
+                    // The player's liked heart opens its checklist, as a
+                    // liked Spotify song's does; a row's heart unlikes.
+                    let label = if player {
+                        "Add to playlist"
+                    } else {
+                        "Remove from SoundCloud Likes"
+                    };
                     let (heart_id, heart) = tree
                         .nodes
                         .iter()
                         .find(|(_, node)| {
-                            node.label() == Some("Remove from SoundCloud Likes")
-                                && node.role() == Role::Button
+                            node.label() == Some(label) && node.role() == Role::Button
                         })
                         .expect("session heart");
                     let heart_bounds = heart.bounds().unwrap();
@@ -6140,11 +6150,20 @@ mod tests {
                         &mut app,
                         vec![accessible_action(*heart_id, AccessibleAction::Click, None)],
                     );
-                    assert!(
+                    assert_eq!(
                         app.actions
                             .iter()
-                            .any(|action| matches!(action, Action::ToggleSoundCloudLike(_)))
+                            .any(|action| matches!(action, Action::ToggleSoundCloudLike(_))),
+                        !player
                     );
+                    if player {
+                        draw(&mut app, vec![]);
+                        let tree = draw(&mut app, vec![]);
+                        assert!(tree.nodes.iter().any(|(_, node)| {
+                            node.label() == Some("SoundCloud Likes")
+                                && node.role() == Role::CheckBox
+                        }));
+                    }
                     assert!(
                         !app.actions
                             .iter()
@@ -12562,6 +12581,95 @@ mod tests {
                 .iter()
                 .any(|(_, node)| node.label() == Some("Enlarge cover")),
             "Liked Songs has no artwork to enlarge"
+        );
+        app.backend.shutdown();
+    }
+
+    /// The heart's checklist changes nothing until Done. A click outside
+    /// drops the checks, and it opens again as the library has it.
+    #[test]
+    fn the_hearts_done_applies_its_checks_and_a_click_outside_drops_them() {
+        use egui::accesskit::{Action as AccessibleAction, Role, Toggled};
+        let (ctx, mut app) = accessible_app("heart-checklist");
+        let mix = app.mixed_playlists.create("Road mix".into(), String::new());
+        let road = "Road mix (Mixed)";
+        let now = app.now_playing().unwrap().uri;
+        assert_eq!(app.is_saved(&now), Some(true));
+        let click = |app: &mut App, label: &str, role: Role| {
+            let tree = accessible_frame(&ctx, app, vec![]);
+            let node = accessible_node(&tree, label, role);
+            accessible_frame(
+                &ctx,
+                app,
+                vec![accessible_action(node, AccessibleAction::Click, None)],
+            );
+            // A menu's first frame only measures it.
+            accessible_frame(&ctx, app, vec![]);
+        };
+        let toggled = |app: &mut App, label: &str| {
+            let tree = accessible_frame(&ctx, app, vec![]);
+            let id = accessible_node(&tree, label, Role::CheckBox);
+            let (_, node) = tree.nodes.iter().find(|(node, _)| *node == id).unwrap();
+            node.toggled()
+        };
+        let in_mix = |app: &App| {
+            app.mixed_playlists
+                .get(&mix)
+                .unwrap()
+                .entries
+                .iter()
+                .map(|entry| entry.track.uri.clone())
+                .collect::<Vec<_>>()
+        };
+
+        // #given Liked Songs unchecked and the mix checked
+        click(&mut app, "Add to playlist", Role::Button);
+        let heart = {
+            let tree = accessible_frame(&ctx, &mut app, vec![]);
+            let id = accessible_node(&tree, "Add to playlist", Role::Button);
+            let (_, node) = tree.nodes.iter().find(|(node, _)| *node == id).unwrap();
+            let bounds = node.bounds().unwrap();
+            egui::pos2(2.0, ((bounds.y0 + bounds.y1) / 2.0) as f32)
+        };
+        assert_eq!(toggled(&mut app, road), Some(Toggled::False));
+        click(&mut app, "Liked Songs", Role::CheckBox);
+        click(&mut app, road, Role::CheckBox);
+        assert_eq!(toggled(&mut app, road), Some(Toggled::True));
+        assert_eq!(
+            app.is_saved(&now),
+            Some(true),
+            "nothing changes before Done"
+        );
+
+        // #when a click lands outside it, at the player bar's edge
+        accessible_frame(
+            &ctx,
+            &mut app,
+            pointer_click(heart, egui::PointerButton::Primary),
+        );
+        accessible_frame(&ctx, &mut app, vec![]);
+
+        // #then nothing changed, and it opens as the library has it
+        assert_eq!(app.is_saved(&now), Some(true));
+        assert!(in_mix(&app).is_empty());
+        click(&mut app, "Add to playlist", Role::Button);
+        assert_eq!(toggled(&mut app, "Liked Songs"), Some(Toggled::True));
+        assert_eq!(toggled(&mut app, road), Some(Toggled::False));
+
+        // #when the mix is checked and Done pressed
+        click(&mut app, road, Role::CheckBox);
+        click(&mut app, "Done", Role::Button);
+
+        // #then the song is in the mix, still liked, and the list closed
+        assert_eq!(in_mix(&app), [now.clone()]);
+        assert_eq!(app.is_saved(&now), Some(true));
+        let tree = accessible_frame(&ctx, &mut app, vec![]);
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Done")),
+            "Done closes the checklist"
         );
         app.backend.shutdown();
     }

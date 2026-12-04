@@ -960,11 +960,19 @@ fn playlist_rows(app: &App, sort: LibrarySort, needle: &str, entries: &mut Vec<E
 /// The artwork width a mixed playlist asks of its songs' covers.
 const MIXED_ART: u32 = 64;
 
-fn mixed_entry(app: &App, playlist: &crate::mixed_playlists::Playlist) -> Entry {
-    let image = playlist
+/// A mixed playlist's cover: the first of its songs' covers to be found.
+pub(super) fn mixed_cover(
+    app: &App,
+    playlist: &crate::mixed_playlists::Playlist,
+) -> Option<String> {
+    playlist
         .entries
         .iter()
-        .find_map(|entry| app.item_image(&PlayableItem::Track(entry.to_track()), MIXED_ART));
+        .find_map(|entry| app.item_image(&PlayableItem::Track(entry.to_track()), MIXED_ART))
+}
+
+fn mixed_entry(app: &App, playlist: &crate::mixed_playlists::Playlist) -> Entry {
+    let image = mixed_cover(app, playlist);
     Entry {
         image: image.clone(),
         grid_image: image,

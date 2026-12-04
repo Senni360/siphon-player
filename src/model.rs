@@ -1881,6 +1881,14 @@ pub enum Action {
         items: Vec<PlayableItem>,
         position: Option<u32>,
     },
+    /// Done in the heart's checklist: unlike first, then out of `remove`,
+    /// then into `add`.
+    UpdatePlaylists {
+        item: Box<PlayableItem>,
+        unlike: bool,
+        add: Vec<(String, String)>,
+        remove: Vec<String>,
+    },
     RemoveFromPlaylist {
         playlist_id: String,
         uris: Vec<String>,

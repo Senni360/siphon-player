@@ -1277,7 +1277,7 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
                     Icon::HeartFilled,
                     palette.accent,
                     palette.accent_hover,
-                    gettext(app.locale, "Remove from SoundCloud Likes"),
+                    gettext(app.locale, "Add to playlist"),
                 )
             } else {
                 (
@@ -1313,15 +1313,27 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
         );
         let response = theme::icon_button(&mut heart_ui, icon, 17.0, color, hover, &tooltip);
         let popup_id = egui::Id::new(LIKED_POPUP_ID);
-        // A liked song's heart opens Add to playlist, as Spotify's does,
-        // with Remove from Liked Songs below the playlists (#792). The first
-        // click on a song not yet liked still likes it at once.
-        match song
-            .as_ref()
-            .filter(|_| saved && !crate::youtube::is_external(&now.uri))
-        {
+        let query_id = popup_id.with("query");
+        let checks_id = popup_id.with("checks");
+        let forget = |ui: &egui::Ui| {
+            ui.data_mut(|data| {
+                data.remove::<String>(query_id);
+                data.remove::<super::widgets::PlaylistChecks>(checks_id);
+            });
+        };
+        // A liked song's heart opens a checklist, as Spotify's does: Liked
+        // Songs (or SoundCloud Likes) and each playlist, checked where the
+        // song is, changed together on Done (#792). The first click on a
+        // song not yet liked still likes it at once, and a YouTube or
+        // shared song's heart stays a one-click toggle.
+        match song.as_ref().filter(|_| {
+            saved
+                && !crate::youtube::is_track_uri(&now.uri)
+                && !crate::shared_songs::is_song(&now.uri)
+        }) {
             None => {
                 egui::Popup::close_id(ui.ctx(), popup_id);
+                forget(ui);
                 if response.clicked() {
                     app.actions
                         .push(if crate::soundcloud::is_track_uri(&now.uri) {
@@ -1332,7 +1344,6 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
                 }
             }
             Some(item) => {
-                let query_id = popup_id.with("query");
                 let shown = egui::Popup::menu(&response)
                     .id(popup_id)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -1341,33 +1352,49 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
                         let stored = ui.data(|data| data.get_temp::<String>(query_id));
                         let fresh = stored.is_none();
                         let mut query = stored.unwrap_or_default();
+                        // Read when it opens, and again for another song.
+                        let mut checks = ui
+                            .data(|data| data.get_temp::<super::widgets::PlaylistChecks>(checks_id))
+                            .filter(|checks| checks.uri == item.uri())
+                            .unwrap_or_else(|| super::widgets::PlaylistChecks::new(app, item));
                         let before = app.actions.len();
                         let field = super::widgets::playlist_picker(
                             ui,
                             app,
                             std::slice::from_ref(item),
                             &mut query,
+                            Some(&mut checks),
                         );
                         if fresh {
                             field.request_focus();
                         }
-                        ui.data_mut(|data| data.insert_temp(query_id, query));
                         super::widgets::menu_separator(ui, &palette);
-                        if super::widgets::menu_item(
-                            ui,
-                            &palette,
-                            Some(Icon::HeartFilled),
-                            &gettext(app.locale, "Remove from Liked Songs"),
-                        ) {
-                            app.actions.push(Action::ToggleSaved(now.uri.clone()));
+                        let done = ui
+                            .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                theme::pill_button(ui, &palette, &gettext(app.locale, "Done"), true)
+                                    .clicked()
+                            })
+                            .inner;
+                        if done
+                            && let Some(action) = checks.changes(item, &app.editable_playlists())
+                        {
+                            app.actions.push(action);
                         }
-                        // A playlist, New playlist, or Remove closes it.
-                        if app.actions.len() > before {
+                        // Done closes it, and so does New playlist; a check
+                        // only changes the list.
+                        if done || app.actions.len() > before {
                             ui.close();
+                            forget(ui);
+                        } else {
+                            ui.data_mut(|data| {
+                                data.insert_temp(query_id, query);
+                                data.insert_temp(checks_id, checks);
+                            });
                         }
                     });
+                // A click outside drops what was not done.
                 if shown.is_none() {
-                    ui.data_mut(|data| data.remove::<String>(query_id));
+                    forget(ui);
                 }
             }
         }

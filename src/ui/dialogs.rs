@@ -135,7 +135,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         super::widgets::loading_row(ui, &palette, locale);
                     } else {
                         let before = app.actions.len();
-                        let field = super::widgets::playlist_picker_source(ui, app, &items, &mut query, source.as_deref());
+                        let field = super::widgets::playlist_picker_source(ui, app, &items, &mut query, source.as_deref(), None);
                         if ui.memory(|memory| memory.focused().is_none()) {
                             field.request_focus();
                         }

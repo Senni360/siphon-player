@@ -6103,6 +6103,23 @@ fn fresh_soundcloud_metadata_wins_over_legacy_cache_copies() {
     app.backend.shutdown();
 }
 
+/// A complete page for the Spotify playlist `id` holding `uris`.
+fn read_playlist(app: &mut App, id: &str, uris: &[&str]) {
+    app.playlist_pages.insert(
+        id.into(),
+        PlaylistPage {
+            items: PagedList {
+                items: uris.iter().copied().map(cached_playlist_row).collect(),
+                total: Some(uris.len() as u32),
+                next_offset: None,
+                loaded_once: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+}
+
 fn duplicates_found(app: &mut App, playlist_id: &str, uri: &str) {
     app.handle_api(ApiResponse::PlaylistDuplicatesChecked {
         position: None,
@@ -6130,6 +6147,21 @@ fn asking_about(app: &App) -> Option<&str> {
         Some(Dialog::ConfirmPlaylistDuplicates { playlist_id, .. }) => Some(playlist_id.as_str()),
         _ => None,
     }
+}
+
+fn update_playlists(app: &mut App, uri: &str, unlike: bool, add: &[(&str, &str)], remove: &[&str]) {
+    app.apply(
+        Action::UpdatePlaylists {
+            item: Box::new(cached_playlist_row(uri).playable().unwrap().clone()),
+            unlike,
+            add: add
+                .iter()
+                .map(|(id, name)| ((*id).into(), (*name).into()))
+                .collect(),
+            remove: remove.iter().map(|id| (*id).into()).collect(),
+        },
+        &egui::Context::default(),
+    );
 }
 
 /// Adding a song to several playlists that already hold it, as the heart's
@@ -6239,5 +6271,177 @@ fn a_phone_add_does_not_dismiss_a_waiting_duplicate_question() {
     confirm_add(&mut app, "phone-target", "spotify:track:from-phone");
     assert!(matches!(app.dialog, Some(Dialog::Shortcuts)));
     assert_eq!(app.duplicate_prompts.len(), 1, "the question waits");
+    app.backend.shutdown();
+}
+
+#[test]
+fn update_playlists_removes_mixed_entries_by_position() {
+    let mut app = headless_app();
+    app.backend.set_offline(true);
+    let id = app.mixed_playlists.create("Mix".into(), String::new());
+    let track = |uri: &str| Track {
+        uri: uri.into(),
+        ..Default::default()
+    };
+    app.mixed_playlists.get_mut(&id).unwrap().add_tracks(
+        &[
+            track("spotify:track:gone"),
+            track("soundcloud:track:7"),
+            track("spotify:track:gone"),
+        ],
+        None,
+    );
+    let uri = format!("{}{id}", crate::mixed_playlists::PLAYLIST_PREFIX);
+
+    update_playlists(&mut app, "spotify:track:gone", false, &[], &[uri.as_str()]);
+
+    let left: Vec<_> = app
+        .mixed_playlists
+        .get(&id)
+        .unwrap()
+        .entries
+        .iter()
+        .map(|entry| entry.track.uri.as_str())
+        .collect();
+    assert_eq!(left, ["soundcloud:track:7"], "every copy, and only those");
+    app.backend.shutdown();
+}
+
+/// A song from elsewhere sits in this computer's additions to a Spotify
+/// playlist, so unchecking it takes it out of those, not out of Spotify.
+#[test]
+fn update_playlists_takes_an_outside_song_out_of_this_computers_additions() {
+    let mut app = headless_app();
+    app.backend.set_offline(true);
+    let outside = Track {
+        uri: "soundcloud:track:7".into(),
+        ..Default::default()
+    };
+    let other = Track {
+        uri: "soundcloud:track:8".into(),
+        ..Default::default()
+    };
+    for track in [&outside, &other, &outside] {
+        app.playlist_overlay
+            .get_mut("road")
+            .entries
+            .push(crate::playlist_overlay::OverlayEntry {
+                entry: crate::mixed_playlists::Entry::new(track),
+                ..Default::default()
+            });
+    }
+
+    update_playlists(&mut app, &outside.uri, false, &[], &["road"]);
+
+    let left: Vec<_> = app
+        .playlist_overlay
+        .get("road")
+        .unwrap()
+        .entries
+        .iter()
+        .map(|row| row.entry.track.uri.as_str())
+        .collect();
+    assert_eq!(left, [other.uri.as_str()]);
+    assert!(!app.playlist_busy, "Spotify is not asked");
+    app.backend.shutdown();
+}
+
+/// Unchecking a playlist whose page was not read far enough would remove
+/// a song nobody saw there; only a read playlist is written to.
+#[test]
+fn update_playlists_never_removes_from_an_unread_spotify_playlist() {
+    let mut app = headless_app();
+    app.backend.set_offline(true);
+    let uri = "spotify:track:honey";
+    app.playlist_pages.insert(
+        "partial".into(),
+        PlaylistPage {
+            items: PagedList {
+                items: vec![cached_playlist_row("spotify:track:other")],
+                total: Some(80),
+                next_offset: Some(1),
+                loaded_once: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    read_playlist(&mut app, "read", &[uri, "spotify:track:other"]);
+
+    update_playlists(&mut app, uri, false, &[], &["partial", "unopened"]);
+
+    assert!(!app.playlist_busy, "nothing is written");
+    assert_eq!(app.playlist_pages["partial"].items.items.len(), 1);
+
+    update_playlists(&mut app, uri, false, &[], &["read"]);
+
+    assert!(app.playlist_busy, "a read playlist is written to");
+    let left: Vec<_> = app.playlist_pages["read"]
+        .items
+        .items
+        .iter()
+        .filter_map(|row| row.playable().map(|item| item.uri().to_owned()))
+        .collect();
+    assert_eq!(left, ["spotify:track:other"]);
+    app.backend.shutdown();
+}
+
+/// Done unlikes before it touches a playlist, and an unlike already made
+/// elsewhere is not turned back into a like.
+#[test]
+fn update_playlists_unlikes_first() {
+    let mut app = headless_app();
+    app.backend.set_offline(true);
+    let ctx = egui::Context::default();
+    let uri = "spotify:track:honey";
+    app.apply(Action::ToggleSaved(uri.into()), &ctx);
+    assert_eq!(app.is_saved(uri), Some(true));
+    let mix = app.mixed_playlists.create("Mix".into(), String::new());
+    let mix_uri = format!("{}{mix}", crate::mixed_playlists::PLAYLIST_PREFIX);
+
+    update_playlists(&mut app, uri, true, &[(mix_uri.as_str(), "Mix")], &[]);
+
+    assert_eq!(app.is_saved(uri), Some(false));
+    assert_eq!(
+        app.mixed_playlists.get(&mix).unwrap().entries.len(),
+        1,
+        "and adds after"
+    );
+
+    update_playlists(&mut app, uri, true, &[], &[]);
+    assert_eq!(
+        app.is_saved(uri),
+        Some(false),
+        "a stale unlike stays unliked"
+    );
+
+    let soundcloud = "soundcloud:track:42";
+    app.soundcloud_account = crate::soundcloud::account::Account::Session {
+        user: crate::soundcloud::account::Profile {
+            user_id: 4242,
+            username: "Carmine".into(),
+            permalink: "demo-listener".into(),
+            avatar: None,
+        },
+        token: crate::soundcloud::account::SessionToken::parse("2-000000-dummy_session_token")
+            .unwrap(),
+    };
+    app.soundcloud_library.edits.insert(42, true);
+    assert_eq!(app.is_saved(soundcloud), Some(true));
+
+    update_playlists(&mut app, soundcloud, true, &[], &[]);
+
+    assert_eq!(
+        app.is_saved(soundcloud),
+        Some(false),
+        "SoundCloud Likes too"
+    );
+    app.soundcloud_library.pending.clear();
+    update_playlists(&mut app, soundcloud, true, &[], &[]);
+    assert_eq!(
+        app.is_saved(soundcloud),
+        Some(false),
+        "a stale unlike stays unliked"
+    );
     app.backend.shutdown();
 }

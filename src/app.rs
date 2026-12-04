@@ -12047,7 +12047,11 @@ impl App {
     /// Answer from the rows already held locally. A found duplicate is
     /// definitive even for a partial playlist; an empty answer is definitive
     /// only when the whole playlist is present.
-    fn local_playlist_duplicates(&self, id: &str, items: &[PlayableItem]) -> Option<Vec<String>> {
+    pub(crate) fn local_playlist_duplicates(
+        &self,
+        id: &str,
+        items: &[PlayableItem],
+    ) -> Option<Vec<String>> {
         let page = self.playlist_pages.get(id)?;
         let existing: HashSet<&str> = page
             .items
@@ -12311,6 +12315,73 @@ impl App {
                     position,
                 });
             }
+        }
+    }
+
+    /// The heart's checklist, applied in its order: the unlike first, then
+    /// out of each playlist that lost its check, then into each new one.
+    fn update_playlists(
+        &mut self,
+        item: PlayableItem,
+        unlike: bool,
+        add: Vec<(String, String)>,
+        remove: Vec<String>,
+        ctx: &egui::Context,
+    ) {
+        let uri = item.uri().to_owned();
+        // A like already undone elsewhere must not be liked again.
+        if unlike && self.is_saved(&uri) == Some(true) {
+            if crate::soundcloud::is_track_uri(&uri) {
+                self.toggle_soundcloud_like(&uri);
+            } else {
+                self.apply(Action::ToggleSaved(uri.clone()), ctx);
+            }
+        }
+        for id in remove {
+            if let Some(mixed) = id.strip_prefix(crate::mixed_playlists::PLAYLIST_PREFIX) {
+                let positions: Vec<u32> = self
+                    .mixed_playlists
+                    .get(mixed)
+                    .map(|playlist| {
+                        playlist
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, entry)| entry.track.uri == uri)
+                            .map(|(at, _)| at as u32)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !positions.is_empty() {
+                    self.apply(
+                        Action::RemoveFromPlaylist {
+                            playlist_id: id,
+                            uris: vec![uri.clone(); positions.len()],
+                            positions,
+                        },
+                        ctx,
+                    );
+                }
+            } else if crate::youtube::is_external(&uri) {
+                self.remove_source_song(&id, &uri);
+            } else if self
+                .local_playlist_duplicates(&id, std::slice::from_ref(&item))
+                .is_some_and(|found| !found.is_empty())
+            {
+                // Only a playlist read far enough to hold the song is
+                // written to; an unread one was never checked.
+                self.apply(
+                    Action::RemoveFromPlaylist {
+                        playlist_id: id,
+                        uris: vec![uri.clone()],
+                        positions: Vec::new(),
+                    },
+                    ctx,
+                );
+            }
+        }
+        for (id, name) in add {
+            self.request_playlist_add(id, name, vec![item.clone()], None);
         }
     }
 
@@ -13213,6 +13284,12 @@ impl App {
                 }
                 self.add_to_playlist_now(playlist_id, playlist_name, items, position);
             }
+            Action::UpdatePlaylists {
+                item,
+                unlike,
+                add,
+                remove,
+            } => self.update_playlists(*item, unlike, add, remove, ctx),
             Action::RemoveFromPlaylist {
                 playlist_id,
                 uris,

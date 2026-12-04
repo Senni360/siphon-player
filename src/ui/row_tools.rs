@@ -504,7 +504,7 @@ fn playlist_popover(app: &mut App, ctx: &egui::Context, id: Id, item: &PlayableI
         let fresh = stored.is_none();
         let mut query = stored.unwrap_or_default();
         let field =
-            super::widgets::playlist_picker(ui, app, std::slice::from_ref(item), &mut query);
+            super::widgets::playlist_picker(ui, app, std::slice::from_ref(item), &mut query, None);
         if fresh {
             field.request_focus();
         }

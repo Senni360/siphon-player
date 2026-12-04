@@ -5,6 +5,8 @@ use egui::{
     pos2, vec2,
 };
 
+use std::collections::BTreeSet;
+
 use crate::api::models::*;
 use crate::app::App;
 use crate::i18n::{Locale, gettext, ngettext, pgettext};
@@ -821,67 +823,10 @@ fn menu_item_response(
         },
     );
     if ui.is_rect_visible(rect) {
-        use super::kit::motion;
-        // Items settle into place from the top of the menu as it opens.
-        let opened = motion::opening(ui.ctx(), ui.id().with("menu-opened"), motion::POPOVER * 2.5);
-        let down = ((rect.top() - ui.max_rect().top()) / 260.0).clamp(0.0, 0.5);
-        let settled = (motion::unease(opened) / (1.0 - down).max(0.5) - down).clamp(0.0, 1.0);
-        let settled = motion::ease(settled);
-        let opacity = ui.opacity();
-        // Never quite nothing: egui leaves out what is wholly transparent.
-        ui.multiply_opacity(settled.max(0.02));
-        let layer = ui.layer_id();
-        let start = motion::mark(ui.ctx(), layer);
-        let lit = motion::toward(
-            ui.ctx(),
-            response.id.with("menu-lit"),
-            (response.hovered() || highlighted) && enabled,
-            motion::FEEDBACK * 0.7,
-        );
-        if lit > 0.0 {
-            ui.painter().rect_filled(
-                rect,
-                CornerRadius::same(6),
-                palette.surface_hover.gamma_multiply(lit),
-            );
-        }
-        let color = if enabled { palette.text } else { palette.dim };
-        let mut x = rect.left() + 10.0;
-        if let Some(icon) = icon {
-            let icon_rect = Rect::from_center_size(
-                pos2(x + 8.0 + lit * 2.0, rect.center().y),
-                Vec2::splat(16.0),
-            );
-            icon.image(
-                if enabled {
-                    palette.secondary
-                } else {
-                    palette.dim
-                },
-                16.0,
-            )
-            .paint_at(ui, icon_rect);
-            x += 26.0;
-        }
-        // A playlist can be named a paragraph; the label ends at the menu's
-        // edge instead of running past it.
-        let galley = crate::bidi::layout(
-            ui.painter(),
-            label,
-            theme::regular(13.5),
-            color,
-            (rect.right() - 10.0 - x).max(0.0),
-            1,
-            Some(crate::bidi::ELLIPSIS),
-        );
-        let text_rect = Rect::from_min_max(
-            pos2(x, rect.center().y - galley.size().y / 2.0),
-            pos2(rect.right() - 10.0, rect.center().y + galley.size().y / 2.0),
-        );
-        ui.painter()
-            .galley(crate::bidi::galley_pos(text_rect, &galley), galley, color);
-        motion::shift_since(ui.ctx(), layer, start, vec2(0.0, (1.0 - settled) * 6.0));
-        ui.set_opacity(opacity);
+        settle_menu_row(ui, rect, |ui| {
+            let lit = menu_row_light(ui, palette, rect, &response, highlighted, enabled);
+            paint_menu_item(ui, palette, rect, icon, label, enabled, lit);
+        });
     }
     response.widget_info(|| {
         let mut info =
@@ -900,6 +845,97 @@ fn menu_item_response(
         ui.close();
     }
     (response, clicked)
+}
+
+/// Draws a menu row so that rows settle into place from the top of the
+/// menu as it opens.
+fn settle_menu_row(ui: &mut Ui, rect: Rect, paint: impl FnOnce(&mut Ui)) {
+    use super::kit::motion;
+    let opened = motion::opening(ui.ctx(), ui.id().with("menu-opened"), motion::POPOVER * 2.5);
+    let down = ((rect.top() - ui.max_rect().top()) / 260.0).clamp(0.0, 0.5);
+    let settled = (motion::unease(opened) / (1.0 - down).max(0.5) - down).clamp(0.0, 1.0);
+    let settled = motion::ease(settled);
+    let opacity = ui.opacity();
+    // Never quite nothing: egui leaves out what is wholly transparent.
+    ui.multiply_opacity(settled.max(0.02));
+    let layer = ui.layer_id();
+    let start = motion::mark(ui.ctx(), layer);
+    paint(ui);
+    motion::shift_since(ui.ctx(), layer, start, vec2(0.0, (1.0 - settled) * 6.0));
+    ui.set_opacity(opacity);
+}
+
+/// Lights a menu row under the pointer or the keyboard's choice, easing
+/// in and out. Returns how lit it is.
+fn menu_row_light(
+    ui: &Ui,
+    palette: &Palette,
+    rect: Rect,
+    response: &egui::Response,
+    highlighted: bool,
+    enabled: bool,
+) -> f32 {
+    use super::kit::motion;
+    let lit = motion::toward(
+        ui.ctx(),
+        response.id.with("menu-lit"),
+        (response.hovered() || highlighted) && enabled,
+        motion::FEEDBACK * 0.7,
+    );
+    if lit > 0.0 {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::same(6),
+            palette.surface_hover.gamma_multiply(lit),
+        );
+    }
+    lit
+}
+
+fn paint_menu_item(
+    ui: &Ui,
+    palette: &Palette,
+    rect: Rect,
+    icon: Option<Icon>,
+    label: &str,
+    enabled: bool,
+    lit: f32,
+) {
+    let color = if enabled { palette.text } else { palette.dim };
+    let mut x = rect.left() + 10.0;
+    if let Some(icon) = icon {
+        let icon_rect = Rect::from_center_size(
+            pos2(x + 8.0 + lit * 2.0, rect.center().y),
+            Vec2::splat(16.0),
+        );
+        icon.image(
+            if enabled {
+                palette.secondary
+            } else {
+                palette.dim
+            },
+            16.0,
+        )
+        .paint_at(ui, icon_rect);
+        x += 26.0;
+    }
+    // A playlist can be named a paragraph; the label ends at the menu's
+    // edge instead of running past it.
+    let galley = crate::bidi::layout(
+        ui.painter(),
+        label,
+        theme::regular(13.5),
+        color,
+        (rect.right() - 10.0 - x).max(0.0),
+        1,
+        Some(crate::bidi::ELLIPSIS),
+    );
+    let text_rect = Rect::from_min_max(
+        pos2(x, rect.center().y - galley.size().y / 2.0),
+        pos2(rect.right() - 10.0, rect.center().y + galley.size().y / 2.0),
+    );
+    ui.painter()
+        .galley(crate::bidi::galley_pos(text_rect, &galley), galley, color);
 }
 
 /// One entry in a popup menu that opens a child submenu.
@@ -1229,7 +1265,7 @@ fn playlist_add_menu(ui: &mut Ui, app: &mut App, items: &[PlayableItem], source:
                 .filter(|(last_frame, _)| frame.saturating_sub(*last_frame) <= 1);
             let fresh = previous.is_none();
             let mut query = previous.map(|(_, query)| query).unwrap_or_default();
-            let field = playlist_picker_source(ui, app, items, &mut query, source);
+            let field = playlist_picker_source(ui, app, items, &mut query, source, None);
             if fresh {
                 field.request_focus();
             }
@@ -1241,14 +1277,276 @@ fn playlist_add_menu(ui: &mut Ui, app: &mut App, items: &[PlayableItem], source:
     }
 }
 
+/// How a playlist's row in the heart's checklist is marked.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Mark {
+    /// The song is in it, or goes in on Done.
+    Checked,
+    Unchecked,
+    /// The playlist is not read far enough to say. A check adds the song;
+    /// nothing is ever taken out of a playlist marked this way.
+    Unknown,
+}
+
+/// The heart's checklist for one song: whether it stays liked and which
+/// playlists hold it, as when it opened and as the listener has set them.
+/// Done turns the difference into one [`Action::UpdatePlaylists`].
+#[derive(Clone, Debug)]
+pub(crate) struct PlaylistChecks {
+    pub uri: String,
+    /// The Liked row, or `None` for a song without one: a YouTube song or
+    /// a shared song keeps its one-click heart.
+    pub liked: Option<bool>,
+    holding: BTreeSet<String>,
+    unread: BTreeSet<String>,
+    chosen: BTreeSet<String>,
+}
+
+impl PlaylistChecks {
+    /// The checklist of a liked `item`, as the library holds it now.
+    pub(crate) fn new(app: &App, item: &PlayableItem) -> Self {
+        let uri = item.uri();
+        // Not `youtube::is_external`: that counts SoundCloud too, whose
+        // songs keep their SoundCloud Likes row.
+        let liked = (!crate::youtube::is_track_uri(uri) && !crate::shared_songs::is_song(uri))
+            .then_some(true);
+        let mut holding = BTreeSet::new();
+        let mut unread = BTreeSet::new();
+        for (id, _) in app.editable_playlists() {
+            // A mixed playlist, and the songs from elsewhere this computer
+            // adds to a Spotify playlist, are always here in full. A
+            // Spotify playlist's own songs only as far as its page is read.
+            let held = if let Some(mixed) = id.strip_prefix(crate::mixed_playlists::PLAYLIST_PREFIX)
+            {
+                Some(app.mixed_playlists.get(mixed).is_some_and(|playlist| {
+                    playlist.entries.iter().any(|entry| entry.track.uri == uri)
+                }))
+            } else if crate::youtube::is_external(uri) {
+                Some(app.playlist_overlay.get(&id).is_some_and(|overlay| {
+                    overlay.entries.iter().any(|row| row.entry.track.uri == uri)
+                }))
+            } else {
+                app.local_playlist_duplicates(&id, std::slice::from_ref(item))
+                    .map(|found| !found.is_empty())
+            };
+            match held {
+                Some(true) => {
+                    holding.insert(id);
+                }
+                Some(false) => {}
+                None => {
+                    unread.insert(id);
+                }
+            }
+        }
+        Self {
+            uri: uri.to_owned(),
+            liked,
+            chosen: holding.clone(),
+            holding,
+            unread,
+        }
+    }
+
+    pub(crate) fn mark(&self, id: &str) -> Mark {
+        if self.chosen.contains(id) {
+            Mark::Checked
+        } else if self.unread.contains(id) {
+            Mark::Unknown
+        } else {
+            Mark::Unchecked
+        }
+    }
+
+    pub(crate) fn toggle(&mut self, id: &str) {
+        if !self.chosen.remove(id) {
+            self.chosen.insert(id.to_owned());
+        }
+    }
+
+    pub(crate) fn toggle_liked(&mut self) {
+        if let Some(liked) = &mut self.liked {
+            *liked = !*liked;
+        }
+    }
+
+    /// What Done does, or `None` when nothing changed. `destinations` are
+    /// the playlists the song can go into, with their names.
+    pub(crate) fn changes(
+        &self,
+        item: &PlayableItem,
+        destinations: &[(String, String)],
+    ) -> Option<Action> {
+        let unlike = self.liked == Some(false);
+        let remove: Vec<String> = self.holding.difference(&self.chosen).cloned().collect();
+        let add: Vec<(String, String)> = destinations
+            .iter()
+            .filter(|(id, _)| self.chosen.contains(id) && !self.holding.contains(id))
+            .cloned()
+            .collect();
+        (unlike || !add.is_empty() || !remove.is_empty()).then(|| Action::UpdatePlaylists {
+            item: Box::new(item.clone()),
+            unlike,
+            add,
+            remove,
+        })
+    }
+}
+
+/// What a picker row shows before its name.
+#[derive(Clone, Copy)]
+enum PickerCover<'a> {
+    Playlist(Option<&'a str>),
+    Liked,
+    SoundCloudLikes,
+}
+
+/// A row of the playlist picker: a cover, a name and, in the heart's
+/// checklist, a mark. A plain row closes the menu when chosen, as any menu
+/// item does; a checklist row toggles and leaves the menu open.
+fn picker_row(
+    ui: &mut Ui,
+    palette: &Palette,
+    art: &crate::images::ArtLoader,
+    cover: PickerCover<'_>,
+    label: &str,
+    highlighted: bool,
+    mark: Option<Mark>,
+) -> (egui::Response, bool) {
+    let width = ui.available_width();
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 32.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        settle_menu_row(ui, rect, |ui| {
+            menu_row_light(ui, palette, rect, &response, highlighted, true);
+            let art_rect = Rect::from_center_size(
+                pos2(rect.left() + 20.0, rect.center().y),
+                Vec2::splat(24.0),
+            );
+            match cover {
+                PickerCover::Playlist(url) => {
+                    paint_cover(ui, palette, url, art_rect, 4.0, Icon::Music, Some(art));
+                }
+                PickerCover::Liked => super::sidebar::liked_cover(ui, art_rect, 4.0),
+                PickerCover::SoundCloudLikes => {
+                    paint_cover(ui, palette, None, art_rect, 4.0, Icon::Heart, None);
+                }
+            }
+            let x = art_rect.right() + 10.0;
+            let right = rect.right() - if mark.is_some() { 36.0 } else { 10.0 };
+            let galley = crate::bidi::layout(
+                ui.painter(),
+                label,
+                theme::regular(13.5),
+                palette.text,
+                (right - x).max(0.0),
+                1,
+                Some(crate::bidi::ELLIPSIS),
+            );
+            let text_rect = Rect::from_min_max(
+                pos2(x, rect.center().y - galley.size().y / 2.0),
+                pos2(right, rect.center().y + galley.size().y / 2.0),
+            );
+            ui.painter().galley(
+                crate::bidi::galley_pos(text_rect, &galley),
+                galley,
+                palette.text,
+            );
+            if let Some(mark) = mark {
+                let mark_rect = Rect::from_center_size(
+                    pos2(rect.right() - 20.0, rect.center().y),
+                    Vec2::splat(18.0),
+                );
+                paint_mark(ui, palette, mark, mark_rect);
+            }
+        });
+    }
+    response.widget_info(|| match mark {
+        // A screen reader hears a checkbox, and "mixed" for a playlist not
+        // read far enough to say.
+        Some(mark) => {
+            let mut info =
+                egui::WidgetInfo::labeled(egui::WidgetType::Checkbox, ui.is_enabled(), label);
+            info.selected = match mark {
+                Mark::Checked => Some(true),
+                Mark::Unchecked => Some(false),
+                Mark::Unknown => None,
+            };
+            info
+        }
+        None => {
+            let mut info =
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label);
+            if highlighted {
+                info.selected = Some(true);
+            }
+            info
+        }
+    });
+    theme::focus_ring(ui, &response);
+    crate::autoscroll::row(ui, &response);
+    let clicked = response.clicked();
+    if clicked && mark.is_none() {
+        ui.close();
+    }
+    (response, clicked)
+}
+
+/// A checklist row's mark: a filled check, an empty ring, or a faint ring
+/// for a playlist not read far enough to say.
+fn paint_mark(ui: &Ui, palette: &Palette, mark: Mark, rect: Rect) {
+    let center = rect.center();
+    let radius = rect.width() / 2.0 - 1.0;
+    match mark {
+        Mark::Checked => {
+            ui.painter().circle_filled(center, radius, palette.accent);
+            Icon::Check
+                .image(palette.on_accent, 12.0)
+                .paint_at(ui, Rect::from_center_size(center, Vec2::splat(12.0)));
+        }
+        Mark::Unchecked => {
+            ui.painter()
+                .circle_stroke(center, radius - 0.75, Stroke::new(1.5, palette.secondary));
+        }
+        Mark::Unknown => {
+            ui.painter()
+                .circle_stroke(center, radius - 0.5, Stroke::new(1.0, palette.dim));
+        }
+    }
+}
+
+/// Every destination's cover by its id: a Spotify playlist its own, a
+/// mixed one the first of its songs' covers.
+fn playlist_covers(app: &App) -> std::collections::HashMap<String, String> {
+    let mut covers: std::collections::HashMap<String, String> = app
+        .library
+        .playlists
+        .get()
+        .map(|playlists| {
+            playlists
+                .iter()
+                .filter_map(|playlist| {
+                    pick_image(&playlist.images, 64).map(|url| (playlist.id.clone(), url.into()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    covers.extend(app.mixed_playlists.playlists.iter().filter_map(|playlist| {
+        super::sidebar::mixed_cover(app, playlist).map(|url| (playlist.uri(), url))
+    }));
+    covers
+}
+
 /// Shared by single-item and selection menus, including the player bar.
+/// With `checks`, it is the heart's checklist: each playlist is marked and
+/// toggles in place until Done.
 pub(crate) fn playlist_picker(
     ui: &mut Ui,
     app: &mut App,
     items: &[PlayableItem],
     query: &mut String,
+    checks: Option<&mut PlaylistChecks>,
 ) -> egui::Response {
-    playlist_picker_source(ui, app, items, query, None)
+    playlist_picker_source(ui, app, items, query, None, checks)
 }
 
 pub(super) fn playlist_picker_source(
@@ -1257,6 +1555,7 @@ pub(super) fn playlist_picker_source(
     items: &[PlayableItem],
     query: &mut String,
     source: Option<&str>,
+    mut checks: Option<&mut PlaylistChecks>,
 ) -> egui::Response {
     let palette = app.palette;
     let locale = app.locale;
@@ -1362,6 +1661,40 @@ pub(super) fn playlist_picker_source(
     }
     menu_separator(ui, &palette);
     let needle = query.trim().to_lowercase();
+    // The song's own like comes first, as Liked Songs or SoundCloud Likes.
+    if let Some(checks) = checks.as_deref_mut()
+        && let Some(liked) = checks.liked
+    {
+        let (label, cover) = if crate::soundcloud::is_track_uri(&checks.uri) {
+            ("SoundCloud Likes", PickerCover::SoundCloudLikes)
+        } else {
+            ("Liked Songs", PickerCover::Liked)
+        };
+        let label = gettext(locale, label);
+        if label.to_lowercase().contains(&needle) {
+            let mark = if liked {
+                Mark::Checked
+            } else {
+                Mark::Unchecked
+            };
+            let (_, clicked) = ui
+                .push_id("liked-row", |ui| {
+                    picker_row(
+                        ui,
+                        &palette,
+                        app.backend.art(),
+                        cover,
+                        &label,
+                        false,
+                        Some(mark),
+                    )
+                })
+                .inner;
+            if clicked {
+                checks.toggle_liked();
+            }
+        }
+    }
     let matches: Vec<_> = playlists
         .iter()
         .filter(|(_, name)| name.to_lowercase().contains(&needle))
@@ -1369,15 +1702,19 @@ pub(super) fn playlist_picker_source(
     highlighted = highlighted.filter(|index| *index < matches.len());
     ui.data_mut(|data| data.insert_temp(highlight_id, (frame, highlighted, query.clone())));
     if enter && let Some((id, name)) = highlighted.and_then(|index| matches.get(index)) {
-        app.actions.push(playlist_add_action(
-            source,
-            Action::AddToPlaylist {
-                playlist_id: id.clone(),
-                playlist_name: name.clone(),
-                items: items.to_vec(),
-            },
-        ));
-        ui.close();
+        if let Some(checks) = checks.as_deref_mut() {
+            checks.toggle(id);
+        } else {
+            app.actions.push(playlist_add_action(
+                source,
+                Action::AddToPlaylist {
+                    playlist_id: id.clone(),
+                    playlist_name: name.clone(),
+                    items: items.to_vec(),
+                },
+            ));
+            ui.close();
+        }
     }
     if matches.is_empty() {
         theme::subtle(
@@ -1390,6 +1727,7 @@ pub(super) fn playlist_picker_source(
             },
         );
     }
+    let covers = playlist_covers(app);
     // The popup lays out within last frame's size, so a list a filter has
     // shrunk would stay that short once the filter is cleared. Asking for
     // the full height lets it grow back; it still shrinks to fit its rows.
@@ -1405,12 +1743,25 @@ pub(super) fn playlist_picker_source(
             for (index, (id, name)) in matches.into_iter().enumerate() {
                 ui.push_id(id, |ui| {
                     let chosen = highlighted == Some(index);
-                    let (row, clicked) =
-                        menu_item_response(ui, &palette, Some(Icon::ListMusic), name, true, chosen);
+                    let mark = checks.as_deref().map(|checks| checks.mark(id));
+                    let (row, clicked) = picker_row(
+                        ui,
+                        &palette,
+                        app.backend.art(),
+                        PickerCover::Playlist(covers.get(id).map(String::as_str)),
+                        name,
+                        chosen,
+                        mark,
+                    );
                     if chosen && moved {
                         row.scroll_to_me(None);
                     }
-                    if clicked {
+                    if !clicked {
+                        return;
+                    }
+                    if let Some(checks) = checks.as_deref_mut() {
+                        checks.toggle(id);
+                    } else {
                         app.actions.push(playlist_add_action(
                             source,
                             Action::AddToPlaylist {
@@ -5524,6 +5875,7 @@ mod tests {
                             &[],
                             &mut query,
                             Some("soundcloud:playlist:7"),
+                            None,
                         );
                     },
                 );
@@ -5745,6 +6097,290 @@ mod tests {
                 assert!(!labels.contains(&absent), "unexpected {absent} for {uri}");
             }
         }
+        app.backend.shutdown();
+    }
+
+    /// An app whose library has the Spotify playlists `ids`, all editable.
+    fn checklist_app(ids: &[&str]) -> App {
+        let mut app = test_app();
+        app.backend.set_offline(true);
+        app.user = Some(User {
+            id: "me".into(),
+            ..Default::default()
+        });
+        app.library.playlists = crate::model::Loadable::Loaded(
+            ids.iter()
+                .map(|id| Playlist {
+                    id: (*id).into(),
+                    name: format!("Playlist {id}"),
+                    collaborative: true,
+                    ..Default::default()
+                })
+                .collect(),
+        );
+        app
+    }
+
+    /// A Spotify playlist page holding `uris`, read through or only begun.
+    fn read_page(app: &mut App, id: &str, uris: &[&str], complete: bool) {
+        app.playlist_pages.insert(
+            id.into(),
+            crate::model::PlaylistPage {
+                items: crate::model::PagedList {
+                    items: uris
+                        .iter()
+                        .map(|uri| PlaylistItem {
+                            item: Some(song(uri)),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    total: Some(if complete { uris.len() as u32 } else { 500 }),
+                    next_offset: (!complete).then_some(uris.len() as u32),
+                    loaded_once: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Draws the heart's checklist for `item`, and returns its screen-reader
+    /// tree.
+    fn draw_checklist(
+        ctx: &egui::Context,
+        app: &mut App,
+        item: &PlayableItem,
+        checks: &mut PlaylistChecks,
+        events: Vec<egui::Event>,
+    ) -> egui::accesskit::TreeUpdate {
+        let mut query = String::new();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(600.0, 700.0))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                playlist_picker(
+                    ui,
+                    app,
+                    std::slice::from_ref(item),
+                    &mut query,
+                    Some(&mut *checks),
+                );
+            },
+        );
+        output.textures_delta.clear();
+        output.platform_output.accesskit_update.unwrap()
+    }
+
+    fn checkbox<'a>(
+        tree: &'a egui::accesskit::TreeUpdate,
+        label: &str,
+    ) -> Option<(egui::accesskit::NodeId, &'a egui::accesskit::Node)> {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some(label) && node.role() == egui::accesskit::Role::CheckBox
+            })
+            .map(|(id, node)| (*id, node))
+    }
+
+    fn click(node: egui::accesskit::NodeId) -> Vec<egui::Event> {
+        vec![egui::Event::AccessKitActionRequest(
+            egui::accesskit::ActionRequest {
+                target_tree: egui::accesskit::TreeId::ROOT,
+                target_node: node,
+                action: egui::accesskit::Action::Click,
+                data: None,
+            },
+        )]
+    }
+
+    /// YouTube and shared songs keep their one-click heart, so they have no
+    /// like row; a SoundCloud song's is SoundCloud Likes.
+    #[test]
+    fn a_youtube_song_has_no_liked_row() {
+        use egui::accesskit::Toggled;
+        let mut app = checklist_app(&["p"]);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install(&ctx);
+        for uri in [
+            "youtube:video:dQw4w9WgXcQ",
+            "encore:song:01234567-89ab-cdef-0123-456789abcdef",
+        ] {
+            let item = song(uri);
+            let mut checks = PlaylistChecks::new(&app, &item);
+            assert_eq!(checks.liked, None, "{uri}");
+            draw_checklist(&ctx, &mut app, &item, &mut checks, vec![]);
+            let tree = draw_checklist(&ctx, &mut app, &item, &mut checks, vec![]);
+            for label in ["Liked Songs", "SoundCloud Likes"] {
+                assert!(checkbox(&tree, label).is_none(), "{uri} has no {label}");
+            }
+        }
+
+        let item = song("soundcloud:track:7");
+        let mut checks = PlaylistChecks::new(&app, &item);
+        assert_eq!(checks.liked, Some(true));
+        draw_checklist(&ctx, &mut app, &item, &mut checks, vec![]);
+        let tree = draw_checklist(&ctx, &mut app, &item, &mut checks, vec![]);
+        assert!(checkbox(&tree, "Liked Songs").is_none());
+        let (likes, node) = checkbox(&tree, "SoundCloud Likes").expect("SoundCloud Likes row");
+        assert_eq!(node.toggled(), Some(Toggled::True));
+        draw_checklist(&ctx, &mut app, &item, &mut checks, click(likes));
+        assert_eq!(checks.liked, Some(false), "a click unchecks it");
+        assert!(app.actions.is_empty(), "nothing happens before Done");
+        assert!(matches!(
+            checks.changes(&item, &app.editable_playlists()),
+            Some(Action::UpdatePlaylists { unlike: true, ref add, ref remove, .. })
+                if add.is_empty() && remove.is_empty()
+        ));
+
+        let item = song("spotify:track:honey");
+        let checks = PlaylistChecks::new(&app, &item);
+        assert_eq!(checks.liked, Some(true));
+        assert!(checks.changes(&item, &app.editable_playlists()).is_none());
+        app.backend.shutdown();
+    }
+
+    /// A mixed playlist is on this computer in full, so its mark is always
+    /// certain and follows the exact song.
+    #[test]
+    fn a_mixed_playlist_check_is_exact() {
+        use egui::accesskit::Toggled;
+        let mut app = checklist_app(&[]);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install(&ctx);
+        let track = |uri: &str| Track {
+            uri: uri.into(),
+            name: "Honey".into(),
+            ..Default::default()
+        };
+        let holding = app.mixed_playlists.create("Holding".into(), String::new());
+        app.mixed_playlists
+            .get_mut(&holding)
+            .unwrap()
+            .add_tracks(&[track("spotify:track:honey")], None);
+        let lookalike = app
+            .mixed_playlists
+            .create("Lookalike".into(), String::new());
+        app.mixed_playlists
+            .get_mut(&lookalike)
+            .unwrap()
+            .add_tracks(&[track("soundcloud:track:9")], None);
+        let empty = app.mixed_playlists.create("Empty".into(), String::new());
+        let uri = |id: &str| format!("{}{id}", crate::mixed_playlists::PLAYLIST_PREFIX);
+
+        let item = song("spotify:track:honey");
+        let mut checks = PlaylistChecks::new(&app, &item);
+
+        assert_eq!(checks.mark(&uri(&holding)), Mark::Checked);
+        assert_eq!(checks.mark(&uri(&lookalike)), Mark::Unchecked);
+        assert_eq!(checks.mark(&uri(&empty)), Mark::Unchecked);
+
+        draw_checklist(&ctx, &mut app, &item, &mut checks, vec![]);
+        let tree = draw_checklist(&ctx, &mut app, &item, &mut checks, vec![]);
+        let (row, node) = checkbox(&tree, "Empty (Mixed)").expect("mixed row");
+        assert_eq!(node.toggled(), Some(Toggled::False));
+        draw_checklist(&ctx, &mut app, &item, &mut checks, click(row));
+        let (row, _) = checkbox(&tree, "Holding (Mixed)").expect("mixed row");
+        draw_checklist(&ctx, &mut app, &item, &mut checks, click(row));
+        assert!(app.actions.is_empty(), "a check only changes the list");
+        assert_eq!(checks.mark(&uri(&empty)), Mark::Checked);
+        assert_eq!(checks.mark(&uri(&holding)), Mark::Unchecked);
+        let Some(Action::UpdatePlaylists {
+            unlike,
+            add,
+            remove,
+            ..
+        }) = checks.changes(&item, &app.editable_playlists())
+        else {
+            panic!("Done has changes");
+        };
+        assert!(!unlike);
+        assert_eq!(add, [(uri(&empty), "Empty (Mixed)".to_owned())]);
+        assert_eq!(remove, [uri(&holding)]);
+        app.backend.shutdown();
+    }
+
+    /// A SoundCloud or YouTube song in a Spotify playlist lives in this
+    /// computer's additions to it, which are always here in full, so its
+    /// mark is certain even for a playlist never opened.
+    #[test]
+    fn an_outside_spotify_song_in_a_spotify_playlist_is_exact() {
+        let mut app = checklist_app(&["holding", "unopened", "partial"]);
+        let outside = Track {
+            uri: "soundcloud:track:7".into(),
+            ..Default::default()
+        };
+        app.playlist_overlay.get_mut("holding").entries.push(
+            crate::playlist_overlay::OverlayEntry {
+                entry: crate::mixed_playlists::Entry::new(&outside),
+                ..Default::default()
+            },
+        );
+        read_page(&mut app, "partial", &["spotify:track:other"], false);
+
+        let checks = PlaylistChecks::new(&app, &PlayableItem::Track(outside));
+
+        assert_eq!(checks.mark("holding"), Mark::Checked);
+        assert_eq!(checks.mark("unopened"), Mark::Unchecked);
+        assert_eq!(checks.mark("partial"), Mark::Unchecked);
+        app.backend.shutdown();
+    }
+
+    /// A Spotify song is known to be missing from a Spotify playlist only
+    /// once its page is read through. Before that its mark is unknown: a
+    /// check adds the song, and nothing is taken out.
+    #[test]
+    fn a_partly_read_spotify_playlist_is_unknown() {
+        use egui::accesskit::Toggled;
+        let mut app = checklist_app(&["begun", "found", "read", "unopened"]);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install(&ctx);
+        let uri = "spotify:track:honey";
+        read_page(&mut app, "begun", &["spotify:track:other"], false);
+        read_page(&mut app, "found", &[uri], false);
+        read_page(&mut app, "read", &["spotify:track:other"], true);
+        let item = song(uri);
+
+        let mut checks = PlaylistChecks::new(&app, &item);
+
+        assert_eq!(checks.mark("begun"), Mark::Unknown);
+        assert_eq!(checks.mark("unopened"), Mark::Unknown);
+        assert_eq!(
+            checks.mark("found"),
+            Mark::Checked,
+            "a found song is certain"
+        );
+        assert_eq!(checks.mark("read"), Mark::Unchecked);
+        draw_checklist(&ctx, &mut app, &item, &mut checks, vec![]);
+        let tree = draw_checklist(&ctx, &mut app, &item, &mut checks, vec![]);
+        let (begun, node) = checkbox(&tree, "Playlist begun").expect("unread row");
+        assert_eq!(node.toggled(), Some(Toggled::Mixed));
+        let (_, liked) = checkbox(&tree, "Liked Songs").expect("Liked Songs row");
+        assert_eq!(liked.toggled(), Some(Toggled::True));
+
+        draw_checklist(&ctx, &mut app, &item, &mut checks, click(begun));
+        assert_eq!(checks.mark("begun"), Mark::Checked);
+        let Some(Action::UpdatePlaylists { add, remove, .. }) =
+            checks.changes(&item, &app.editable_playlists())
+        else {
+            panic!("a check on an unread playlist adds to it");
+        };
+        assert_eq!(add, [("begun".to_owned(), "Playlist begun".to_owned())]);
+        assert!(remove.is_empty());
+
+        checks.toggle("begun");
+        assert_eq!(
+            checks.mark("begun"),
+            Mark::Unknown,
+            "unchecked, it is unknown again"
+        );
+        assert!(checks.changes(&item, &app.editable_playlists()).is_none());
         app.backend.shutdown();
     }
 

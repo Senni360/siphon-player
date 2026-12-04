@@ -315,6 +315,26 @@ impl App {
         }
     }
 
+    /// Takes every copy of an outside song out of the additions this
+    /// computer keeps for the Spotify playlist `id`.
+    pub(super) fn remove_source_song(&mut self, id: &str, uri: &str) {
+        if !self.playlist_overlay_writable {
+            self.toast_error(gettext(
+                self.locale,
+                "Playlist additions could not be loaded. Your saved file has been kept.",
+            ));
+            return;
+        }
+        let Some(overlay) = self.playlist_overlay.playlists.get_mut(id) else {
+            return;
+        };
+        let before = overlay.entries.len();
+        overlay.entries.retain(|row| row.entry.track.uri != uri);
+        if overlay.entries.len() != before {
+            self.save_playlist_sources();
+        }
+    }
+
     pub(super) fn source_tracks(&self, id: &str) -> Vec<Track> {
         self.playlist_pages
             .get(id)
