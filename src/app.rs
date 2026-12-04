@@ -15229,7 +15229,17 @@ impl App {
         } else {
             crate::ui::show(self, ui);
         }
-        self.apply_actions(ctx);
+        // A click's change reaches the edge in this pass. The logic pass
+        // has usually just looked, so the edge puts the look off; the
+        // wake scheduled here keeps it from waiting for the next poll.
+        // Frames without actions leave the edge alone, so drawing never
+        // keeps the app waking each second.
+        if self.actions.is_empty() {
+            self.apply_actions(ctx);
+        } else {
+            self.apply_actions_and_offer_edge(ctx);
+            self.schedule_next_pass(ctx);
+        }
         let autoscroll = self.autoscroll.finish(
             ctx,
             crate::autoscroll::enabled(self.settings.middle_click_autoscroll),
