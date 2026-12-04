@@ -8,8 +8,8 @@ use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, RwLock},
-    time::Duration,
+    sync::{Arc, Mutex, RwLock},
+    time::{Duration, Instant},
 };
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
@@ -96,8 +96,23 @@ pub struct Client {
     endpoint: Arc<RwLock<Endpoint>>,
     /// Soloist acknowledgements have command names, not request IDs.
     serial: Arc<tokio::sync::Mutex<()>>,
+    /// The last level the listener asked Soloist for, and when.
+    asked_volume: Arc<Mutex<Option<(u8, Instant)>>>,
 }
 impl Client {
+    /// The level the listener asked Soloist for within
+    /// [`super::volume::LISTENER_ASK`] of `now`, if any. Soloist reporting it
+    /// is the listener's choice, never a level to send back.
+    pub fn recent_volume(&self, now: Instant) -> Option<u8> {
+        let asked = *self.asked_volume.lock().unwrap_or_else(|e| e.into_inner());
+        asked
+            .filter(|(_, at)| now.saturating_duration_since(*at) < super::volume::LISTENER_ASK)
+            .map(|(level, _)| level)
+    }
+    fn note_volume(&self, level: u8) {
+        *self.asked_volume.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((level.min(100), Instant::now()));
+    }
     pub fn bind(&self, device: Option<Device>) {
         self.endpoint
             .write()
@@ -180,6 +195,11 @@ impl Client {
                 if device_id.is_some() && device_id == &device.id =>
             {
                 let commands = commands(request)?;
+                // Noted before it is sent, so the report that answers it is
+                // already the listener's.
+                if let RemoteAction::Volume { percent, .. } = action {
+                    self.note_volume(*percent);
+                }
                 let result = async {
                     let _guard = self.serial.lock().await;
                     for command in commands {
@@ -550,6 +570,26 @@ mod tests {
             *device_id = Some("speaker".into());
         }
         assert!(client.dispatch(&other).await.is_none());
+    }
+    #[tokio::test]
+    async fn the_listener_s_volume_is_noted_for_a_few_seconds() {
+        let client = Client::default();
+        // No port can answer; the ask is noted all the same.
+        client.listening(Some(0));
+        client.bind(Some(Device {
+            id: Some("soloist".into()),
+            ..Default::default()
+        }));
+        assert_eq!(client.recent_volume(Instant::now()), None);
+        let asked = Instant::now();
+        let request = remote(RemoteAction::Volume {
+            percent: 140,
+            request: 1,
+        });
+        assert!(client.dispatch(&request).await.is_some());
+        assert_eq!(client.recent_volume(asked), Some(100));
+        let later = Instant::now() + super::super::volume::LISTENER_ASK;
+        assert_eq!(client.recent_volume(later), None);
     }
     #[test]
     fn repeat_track_does_not_also_enable_context_repeat() {

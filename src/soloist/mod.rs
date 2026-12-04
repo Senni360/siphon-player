@@ -574,9 +574,9 @@ async fn process(
                     proven = true;
                     prove(root, trial, &build.digest).await;
                 }
-                moved = outputs.recv(), if watching => match moved {
-                    Some(()) => output_moved = true,
-                    None => watching = false,
+                seen = outputs.changed(), if watching => match seen {
+                    Ok(()) => output_moved = *outputs.borrow_and_update(),
+                    Err(_) => watching = false,
                 },
                 _ = changes.tick(), if pending_change => {
                     changed = Instant::now();
@@ -643,7 +643,8 @@ async fn process(
                         }
                     }
                     idle = !active || player_idle;
-                    let (send, chosen) = volume.observe(&message, logged_in && active, *kept, Instant::now());
+                    let now = Instant::now();
+                    let (send, chosen) = volume.observe(&message, logged_in && active, *kept, client.recent_volume(now), now);
                     if let Some(level) = send {
                         reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"set_volume", "volume":level})).await?;
                     }
@@ -730,39 +731,46 @@ type Socket =
 /// Follows the system's default output for one running player.
 #[derive(Debug, Default)]
 struct DefaultOutput {
-    /// The default the player started on, or has since moved to.
+    /// The default the player started on. Soloist stays there until it
+    /// starts again, which follows a new `DefaultOutput`.
     launched: Option<fastframe_audio::DeviceId>,
+    /// The default once it has settled: the same reading `OUTPUT_READINGS`
+    /// times in a row.
+    current: Option<fastframe_audio::DeviceId>,
     /// Another default, and how many readings in a row have shown it.
     candidate: Option<(fastframe_audio::DeviceId, u8)>,
 }
 impl DefaultOutput {
     /// Takes one reading, [`None`] when there is no default or the list could
-    /// not be read. Returns whether the default has moved away from the
-    /// player's output.
-    fn moved(&mut self, reading: Option<fastframe_audio::DeviceId>) -> bool {
+    /// not be read. When the settled default changes, returns whether it is
+    /// now away from the player's output: a default that comes back to it,
+    /// while a move is held back, takes the move back too.
+    fn moved(&mut self, reading: Option<fastframe_audio::DeviceId>) -> Option<bool> {
         let Some(id) = reading else {
             self.candidate = None;
-            return false;
+            return None;
         };
-        let Some(launched) = &self.launched else {
-            self.launched = Some(id);
-            return false;
-        };
-        if id == *launched {
+        if self.launched.is_none() {
+            self.launched = Some(id.clone());
+            self.current = Some(id);
+            return None;
+        }
+        if self.current.as_ref() == Some(&id) {
             self.candidate = None;
-            return false;
+            return None;
         }
         let seen = match &self.candidate {
             Some((candidate, seen)) if *candidate == id => seen.saturating_add(1),
             _ => 1,
         };
         if seen >= OUTPUT_READINGS {
-            self.launched = Some(id);
+            let moved = self.launched.as_ref() != Some(&id);
+            self.current = Some(id);
             self.candidate = None;
-            return true;
+            return Some(moved);
         }
         self.candidate = Some((id, seen));
-        false
+        None
     }
 }
 
@@ -805,10 +813,11 @@ fn restarts_for_output(moved: bool, playing: bool, idle: bool) -> bool {
     moved && (playing || idle)
 }
 
-/// Reads the default output every `OUTPUT_CHECK` and sends once each time it
-/// has moved. Only Windows is followed; elsewhere the channel just closes.
-fn watch_default_output() -> (tokio::sync::mpsc::Receiver<()>, AbortOnDrop) {
-    let (moved, receiver) = tokio::sync::mpsc::channel(1);
+/// Reads the default output every `OUTPUT_CHECK` and holds whether it has
+/// moved away from the player's output, changed each time that changes.
+/// Only Windows is followed; elsewhere the channel just closes.
+fn watch_default_output() -> (watch::Receiver<bool>, AbortOnDrop) {
+    let (moved, receiver) = watch::channel(false);
     let task = tokio::spawn(async move {
         if !cfg!(windows) {
             return;
@@ -822,8 +831,8 @@ fn watch_default_output() -> (tokio::sync::mpsc::Receiver<()>, AbortOnDrop) {
                 .await
                 .ok()
                 .flatten();
-            if output.moved(reading)
-                && let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) = moved.try_send(())
+            if let Some(away) = output.moved(reading)
+                && moved.send(away).is_err()
             {
                 return;
             }
@@ -1031,32 +1040,33 @@ mod tests {
     #[test]
     fn the_default_output_moves_after_two_readings_in_a_row() {
         let mut default = DefaultOutput::default();
-        assert!(!default.moved(output("speakers")));
-        assert!(!default.moved(output("speakers")));
-        assert!(!default.moved(output("headphones")));
-        assert!(default.moved(output("headphones")));
-        // The player is on the headphones now: no further move.
-        assert!(!default.moved(output("headphones")));
-        assert_eq!(default.launched, output("headphones"));
+        assert_eq!(default.moved(output("speakers")), None);
+        assert_eq!(default.moved(output("speakers")), None);
+        assert_eq!(default.moved(output("headphones")), None);
+        assert_eq!(default.moved(output("headphones")), Some(true));
+        // Said once; the player stays on the speakers until it starts again.
+        assert_eq!(default.moved(output("headphones")), None);
+        assert_eq!(default.launched, output("speakers"));
+        assert_eq!(default.current, output("headphones"));
     }
     #[test]
     fn the_first_default_seen_is_the_one_the_player_started_on() {
         let mut default = DefaultOutput::default();
-        assert!(!default.moved(None));
-        assert!(!default.moved(output("dock")));
+        assert_eq!(default.moved(None), None);
+        assert_eq!(default.moved(output("dock")), None);
         assert_eq!(default.launched, output("dock"));
-        assert!(!default.moved(output("dock")));
+        assert_eq!(default.moved(output("dock")), None);
     }
     #[test]
     fn no_default_or_a_failed_listing_is_never_a_move() {
         let mut default = DefaultOutput::default();
         default.moved(output("speakers"));
-        assert!(!default.moved(output("headphones")));
+        assert_eq!(default.moved(output("headphones")), None);
         // A gap in between starts the count again.
-        assert!(!default.moved(None));
-        assert!(!default.moved(output("headphones")));
+        assert_eq!(default.moved(None), None);
+        assert_eq!(default.moved(output("headphones")), None);
         for _ in 0..5 {
-            assert!(!default.moved(None));
+            assert_eq!(default.moved(None), None);
         }
         assert_eq!(default.launched, output("speakers"));
     }
@@ -1066,13 +1076,39 @@ mod tests {
         default.moved(output("speakers"));
         // A Bluetooth headset switching profiles, or a dock reconnecting.
         for _ in 0..4 {
-            assert!(!default.moved(output("headset-hands-free")));
-            assert!(!default.moved(output("speakers")));
+            assert_eq!(default.moved(output("headset-hands-free")), None);
+            assert_eq!(default.moved(output("speakers")), None);
         }
         // Two different devices in a row are not the same reading twice.
-        assert!(!default.moved(output("headset-stereo")));
-        assert!(!default.moved(output("headset-hands-free")));
-        assert!(default.moved(output("headset-hands-free")));
+        assert_eq!(default.moved(output("headset-stereo")), None);
+        assert_eq!(default.moved(output("headset-hands-free")), None);
+        assert_eq!(default.moved(output("headset-hands-free")), Some(true));
+    }
+    /// A paused or capped player holds its move back. A default that comes
+    /// back to the player's output meanwhile takes the move back, so playing
+    /// again does not restart Soloist onto the output it is already on.
+    #[test]
+    fn a_default_that_comes_back_to_the_player_s_output_takes_the_move_back() {
+        let mut default = DefaultOutput::default();
+        let mut moved = false;
+        let mut read = |default: &mut DefaultOutput, id| {
+            if let Some(away) = default.moved(output(id)) {
+                moved = away;
+            }
+            moved
+        };
+        read(&mut default, "speakers");
+        read(&mut default, "headphones");
+        assert!(read(&mut default, "headphones"));
+        // Another move away still leaves the player's output behind.
+        read(&mut default, "dock");
+        assert!(read(&mut default, "dock"));
+        read(&mut default, "speakers");
+        assert!(!read(&mut default, "speakers"), "back where it plays");
+        assert_eq!(default.launched, output("speakers"));
+        // And away again is a move again.
+        read(&mut default, "headphones");
+        assert!(read(&mut default, "headphones"));
     }
     #[test]
     fn only_a_playing_or_idle_player_restarts_for_a_new_output() {
