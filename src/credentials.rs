@@ -799,6 +799,15 @@ impl Store {
         marker.and(legacy)
     }
 
+    /// Whether an old plaintext shared-app token is still on disk. A cheap
+    /// existence check that never touches the native credential store, so a
+    /// revoked slot can retry deleting a file an earlier removal left behind.
+    pub fn has_legacy_shared_file(&self) -> bool {
+        self.legacy_paths(Slot::Shared)
+            .iter()
+            .any(|path| path.exists())
+    }
+
     pub fn revoke_spotify(&self) -> Result<(), Error> {
         let mut error = None;
         for slot in Slot::SPOTIFY.into_iter().chain([Slot::Soloist]) {
@@ -1336,6 +1345,18 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(self.dirs.state.parent().unwrap());
         }
+    }
+
+    #[test]
+    fn has_legacy_shared_file_follows_the_file_on_disk() {
+        let fixture = Fixture::new();
+        assert!(!fixture.store.has_legacy_shared_file());
+        let path = fixture.dirs.shared_web_token_file();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{}").unwrap();
+        assert!(fixture.store.has_legacy_shared_file());
+        std::fs::remove_file(&path).unwrap();
+        assert!(!fixture.store.has_legacy_shared_file());
     }
 
     #[test]
