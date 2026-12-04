@@ -18,9 +18,9 @@ path = "src/lib.rs"
 name = "siphon"
 path = "src/spotifast.rs"
 
-# The examples are probes run by hand. Only hosted_media_probe has tests, so
-# the rest are left out of `cargo test --all-targets`: each would otherwise be
-# linked as one more test program that runs nothing.
+# The examples are probes run by hand. None has tests, so all are left out of
+# `cargo test --all-targets`: each would otherwise be linked as one more test
+# program that runs nothing.
 [[example]]
 name = "artist_sources_probe"
 test = false
@@ -47,10 +47,6 @@ test = false
 
 [[example]]
 name = "friends_probe"
-test = false
-
-[[example]]
-name = "prepare_shared_recording"
 test = false
 
 [[example]]
