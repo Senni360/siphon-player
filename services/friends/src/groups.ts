@@ -94,6 +94,8 @@ export function mergeUsers(state: State, from: User, into: User) {
     if (playlist.by === from.user_id) playlist.by = into.user_id;
     if (playlist.to) playlist.to = swap(playlist.to);
   }
+  // Their uploads stay theirs, so the merged account can still finish or delete them.
+  for (const song of state.audio ?? []) if (song.by === from.user_id) song.by = into.user_id;
   for (const group of withGroups(state)) {
     group.removed = group.removed.filter(id => id !== from.user_id);
     const theirs = memberOf(group, from.user_id);
@@ -223,8 +225,9 @@ export async function groupRoute(request: Request, path: string, user: User, sta
         ?? (isDeploymentInvite(code) ? groupById(s, FIRST_GROUP) : undefined)
         ?? fail(403, 'Invalid invite code');
       if (found.removed.includes(current.user_id)) return fail(403, 'You were removed from this group. Ask its admin to add you back');
-      if (found.members.length >= MAX_USERS) return fail(409, 'Group is full');
+      // Someone already seated comes back in even when every seat is taken.
       if (!memberOf(found, current.user_id)) {
+        if (found.members.length >= MAX_USERS) return fail(409, 'Group is full');
         // Nobody can hand over a group with no owner, so whoever comes back to it holds it.
         const claims = !found.owner_id && !found.members.length;
         found.members.push({ user_id: current.user_id, role: claims ? 'owner' : 'member', rights: claims ? fullRights() : memberRights() });

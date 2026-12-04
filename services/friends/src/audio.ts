@@ -70,7 +70,9 @@ export const monthOf = (time: number) => new Date(time).toISOString().slice(0, 7
 
 /**
  * Takes out what no longer fits: unfinished uploads past their time, then the
- * oldest songs until `incoming` more bytes fit. Returns the files to delete.
+ * oldest songs until `incoming` more bytes fit, and only when finished songs
+ * cannot make enough room, the oldest unfinished uploads too: what is held for
+ * uploads counts against the store like what arrived. Returns the files to delete.
  * A song being added is never its own victim, because it arrives through `incoming`.
  */
 export function makeRoom(state: State, incoming: number, now: number): SharedAudio[] {
@@ -81,7 +83,11 @@ export function makeRoom(state: State, incoming: number, now: number): SharedAud
     if (stale) gone.push(song);
     return !stale;
   });
-  const oldestFirst = [...state.audio].filter(song => song.url !== null).sort((a, b) => a.created_at - b.created_at);
+  const byAge = (a: SharedAudio, b: SharedAudio) => a.created_at - b.created_at;
+  const oldestFirst = [
+    ...state.audio.filter(song => song.url !== null).sort(byAge),
+    ...state.audio.filter(song => song.url === null).sort(byAge),
+  ];
   let used = state.audio.reduce((sum, song) => sum + song.size, 0);
   let count = state.audio.length;
   for (const song of oldestFirst) {
@@ -148,11 +154,23 @@ export async function audioRoute(context: AudioContext): Promise<Response | null
     // The same file twice only wastes the group's room, and the limit is spent on nothing.
     if ((state.audio ?? []).some(row => row.group_id === groupId && row.url !== null && row.size === size && row.title === title)) return fail(409, `${title} is already shared`);
     if (!await storage.limit(`user:${user.user_id}:audio-upload`, UPLOADS_PER_HOUR, 3600, signal)) return fail(429, 'Too many uploads, try again later', 3600);
-    const song: SharedAudio = { id: randomUUID(), group_id: groupId, by: user.user_id, title, artists, duration_ms: duration, size, ext, created_at: clock(), url: null };
-    const gone = await change(current => {
-      const removed = makeRoom(current, size, clock());
-      current.audio!.push(song);
-      return removed;
+    // Checked again on the state being written: two requests sent at once both
+    // pass the check above, and the second must not reserve the file again.
+    const { song, gone } = await change((current, uploader) => {
+      const now = clock();
+      const rows = current.audio ?? [];
+      if (rows.some(row => row.group_id === groupId && row.url !== null && row.size === size && row.title === title)) return fail(409, `${title} is already shared`);
+      // The same person sending the same file again gets the upload they already hold.
+      const held = rows.find(row => row.group_id === groupId && row.url === null && row.by === uploader.user_id && row.size === size && row.title === title && row.ext === ext && now - row.created_at <= RESERVED_MS);
+      if (held) {
+        // A new upload token is given out, so the room is held for as long again.
+        held.created_at = now;
+        return { song: held, gone: [] as SharedAudio[] };
+      }
+      const removed = makeRoom(current, size, now);
+      const reserved: SharedAudio = { id: randomUUID(), group_id: groupId, by: uploader.user_id, title, artists, duration_ms: duration, size, ext, created_at: now, url: null };
+      current.audio!.push(reserved);
+      return { song: reserved, gone: removed };
     });
     await store.remove(gone.map(pathnameOf));
     const pathname = pathnameOf(song);
@@ -183,6 +201,8 @@ export async function audioRoute(context: AudioContext): Promise<Response | null
     if (spent + song.size > MONTH_BYTES) return fail(429, 'Shared songs used up this month\'s downloads');
     await change(current => {
       const count = current.audio_month?.month === month ? current.audio_month : (current.audio_month = { month, bytes: 0 });
+      // Plays sent at once all pass the check above, so the cap holds on what is written.
+      if (count.bytes + song.size > MONTH_BYTES) return fail(429, 'Shared songs used up this month\'s downloads');
       count.bytes += song.size;
     });
     return json({ url: song.url, content_type: TYPES[song.ext], duration_ms: song.duration_ms });

@@ -70,9 +70,7 @@ async function sharedSong(w: ReturnType<typeof world>, owner: { secret: string }
   return reserved.body as { id: string; pathname: string };
 }
 
-test('two plays racing at the month boundary cannot spend past the cap', {
-  todo: 'service.ts /audio/:id/play checks audio_month bytes on the request snapshot, so two concurrent plays both pass and both add the song',
-}, async () => {
+test('two plays racing at the month boundary cannot spend past the cap', async () => {
   const w = world();
   const ana = await w.signIn('ana');
   const { body: group } = await w.call(ana.secret, 'POST', '/groups', { name: 'G' });
@@ -87,14 +85,13 @@ test('two plays racing at the month boundary cannot spend past the cap', {
     w.call(ben.secret, 'POST', `/audio/${song.id}/play`, {}, group.id),
     w.call(ben.secret, 'POST', `/audio/${song.id}/play`, {}, group.id),
   ]);
-  assert.deepEqual(plays.map((play) => play.status), [200, 200], 'both fits were decided before either write');
+  assert.deepEqual(plays.map((play) => play.status).sort(), [200, 429], 'the second play is decided on what the first wrote');
+  assert.match(plays.find((play) => play.status === 429)!.body.error, /used up this month/);
   const after = await w.storage.read();
   assert.ok(after.audio_month!.bytes <= MONTH_BYTES, `spent ${after.audio_month!.bytes} of ${MONTH_BYTES}`);
 });
 
-test('space held by unfinished uploads is never overfilled by a new one', {
-  todo: 'audio.ts makeRoom() only evicts finished songs, so reservations alone can push the store past STORE_BYTES',
-}, async () => {
+test('space held by unfinished uploads is never overfilled by a new one', async () => {
   const w = world();
   const ana = await w.signIn('ana');
   const { body: group } = await w.call(ana.secret, 'POST', '/groups', { name: 'G' });
@@ -112,9 +109,7 @@ test('space held by unfinished uploads is never overfilled by a new one', {
   assert.ok(used <= STORE_BYTES, `used ${used} of ${STORE_BYTES}`);
 });
 
-test('two reservations of the same file at once still leave one row', {
-  todo: 'audio.ts duplicate check runs on the request snapshot, so two simultaneous POST /audio calls both reserve the same title and size',
-}, async () => {
+test('two reservations of the same file at once still leave one row', async () => {
   const w = world();
   const ana = await w.signIn('ana');
   const { body: group } = await w.call(ana.secret, 'POST', '/groups', { name: 'G' });
@@ -125,11 +120,10 @@ test('two reservations of the same file at once still leave one row', {
   assert.deepEqual(responses.map((response) => response.status), [201, 201]);
   const after = await w.storage.read();
   assert.equal(after.audio!.length, 1, 'the same file is reserved once');
+  assert.equal(responses[0].body.id, responses[1].body.id, 'both answers point at that one upload');
 });
 
-test('a merged account keeps the songs it reserved and shared before merging', {
-  todo: 'groups.ts mergeUsers() moves posts, likes, playlists and seats but not SharedAudio.by, so the merged account cannot finish or delete its own upload',
-}, async () => {
+test('a merged account keeps the songs it reserved and shared before merging', async () => {
   const w = world();
   const account = await w.signIn('ana', 'Laptop');
   const old = await w.legacy('Ana');
@@ -144,9 +138,7 @@ test('a merged account keeps the songs it reserved and shared before merging', {
   assert.equal(removed.status, 200);
 });
 
-test('a member of a full group can rejoin it with its invite', {
-  todo: 'groups.ts /groups/join refuses on the member count before noticing the caller already has a seat, so re-sending the code answers 409',
-}, async () => {
+test('a member of a full group can rejoin it with its invite', async () => {
   const w = world();
   const me = await w.legacy('Me');
   const state = await w.storage.read();
