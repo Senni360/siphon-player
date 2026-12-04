@@ -1038,6 +1038,8 @@ pub enum Command {
     Accent {
         url: String,
     },
+    /// Empty the artwork's disk cache, away from the UI thread.
+    ClearArtCache,
     Shutdown,
     /// Internal: the Web API browser flow produced a grant.
     WebSignedIn {
@@ -1413,6 +1415,9 @@ pub enum Event {
     },
     Local(Box<LocalState>),
     Api(Box<ApiResponse>),
+    /// The artwork's disk cache was emptied: how many bytes went, or why
+    /// it could not be.
+    ArtCacheCleared(Result<u64, String>),
     Accent {
         url: String,
         color: [u8; 3],
@@ -1570,6 +1575,7 @@ struct TestSpies {
     playlist_row_removals: Vec<(String, Vec<session_reads::RemovedRow>)>,
     home_cache_stores: Vec<crate::account_cache::Cache<crate::model::HomeSnapshot>>,
     top_tracks_requests: Vec<(TopPeriod, u32, bool, u64)>,
+    art_cache_clears: usize,
 }
 
 /// The interface's handle to the runtime.
@@ -1720,6 +1726,10 @@ impl Backend {
         if let Command::StoreHomeCache(cache) = &command {
             self.spies().home_cache_stores.push(cache.clone());
         }
+        #[cfg(test)]
+        if matches!(command, Command::ClearArtCache) {
+            self.spies().art_cache_clears += 1;
+        }
         // The demo has no Spotify, but SoundCloud and YouTube need no account:
         // it reads them for real, so their pages can be tried in it. Tests never do.
         #[cfg(all(feature = "demo", not(test)))]
@@ -1742,6 +1752,7 @@ impl Backend {
             && !matches!(
                 command,
                 Command::Accent { .. }
+                    | Command::ClearArtCache
                     | Command::Shutdown
                     | Command::CheckForUpdates { .. }
                     | Command::InspectUpdate
@@ -1976,6 +1987,11 @@ impl Backend {
     #[cfg(test)]
     pub(crate) fn take_queued_tracks(&self) -> Vec<String> {
         std::mem::take(&mut self.spies().queued_tracks)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_art_cache_clears(&self) -> usize {
+        std::mem::take(&mut self.spies().art_cache_clears)
     }
 
     #[cfg(test)]
@@ -3562,6 +3578,7 @@ impl Worker {
                     self.emit(Event::Api(response));
                 }
                 Command::Accent { url } => self.accent(url),
+                Command::ClearArtCache => self.clear_art_cache(),
                 Command::WebSignedIn {
                     token,
                     lease,
@@ -5952,6 +5969,23 @@ impl Worker {
             });
         })
         .abort_handle()
+    }
+
+    /// Empties the artwork's disk cache on a blocking thread, since it
+    /// waits for the disk, and answers how much it freed.
+    fn clear_art_cache(&self) {
+        let art = self.art.clone();
+        let events = self.events.clone();
+        let waker = self.waker.clone();
+        tokio::spawn(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                art.clear_disk_cache().map_err(|error| error.to_string())
+            })
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+            let _ = events.send(Event::ArtCacheCleared(result));
+            waker.wake();
+        });
     }
 
     fn accent(&self, url: String) {

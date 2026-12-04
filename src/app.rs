@@ -377,6 +377,9 @@ pub struct App {
     /// from. Finding the file touches the disk and the controls are synced
     /// every frame, so the answer is kept until the artwork changes.
     media_art: Option<(String, PathBuf)>,
+    /// The artwork's disk cache was emptied: the decoded images go at the
+    /// next frame, so every cover is read again.
+    forget_images: bool,
     tray: Option<fastframe_tray::Tray>,
     /// A hidden start's deadline for a panel to show the tray item: a start
     /// at login can beat the desktop's tray host, and without one by then
@@ -1202,6 +1205,7 @@ impl App {
             backend,
             media_controls,
             media_art: None,
+            forget_images: false,
             tray,
             tray_wait: None,
             autostart: None,
@@ -2791,6 +2795,33 @@ impl App {
         None
     }
 
+    /// The artwork's disk cache was emptied, or partly: what was decoded
+    /// from it goes at the next frame, and so does the media controls' path
+    /// into it, or the next sync hands the system a file no longer there.
+    fn art_cache_cleared(&mut self, result: Result<u64, String>) {
+        self.forget_images = true;
+        self.media_art = None;
+        match result {
+            Ok(bytes) => self.toast(
+                // Translators: {size} is a size in megabytes, such as 12.5.
+                gettext(self.locale, "Cleared {size} MB of artwork")
+                    .replace("{size}", &format!("{:.1}", bytes as f64 / 1_048_576.0)),
+            ),
+            Err(error) => self.toast_error(
+                // Translators: {error} is an error message.
+                gettext(self.locale, "Couldn't clear artwork: {error}").replace("{error}", &error),
+            ),
+        }
+    }
+
+    /// Forgets the decoded artwork once its disk cache is gone, so a cover
+    /// is read again rather than answered from a file that was deleted.
+    fn forget_cleared_images(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.forget_images) {
+            ctx.forget_all_images();
+        }
+    }
+
     /// Marks a cover's colours as just used, so they are among the last to
     /// be let go.
     fn note_art_palette_use(&mut self, url: &str) {
@@ -2993,7 +3024,7 @@ impl App {
             let browsing = false;
             if self.offline
                 && !browsing
-                && !matches!(&event, Event::Accent { .. })
+                && !matches!(&event, Event::Accent { .. } | Event::ArtCacheCleared(_))
                 && (crate::updates::is_remote(&self.update_source)
                     || !matches!(
                         &event,
@@ -3225,6 +3256,7 @@ impl App {
                 }
                 Event::Local(state) => self.handle_local(*state),
                 Event::Api(response) => self.handle_api(*response),
+                Event::ArtCacheCleared(result) => self.art_cache_cleared(result),
                 Event::Accent {
                     url,
                     color,
@@ -14271,25 +14303,9 @@ impl App {
                 self.rebuild_recents();
                 self.toast(gettext(self.locale, "Play history cleared"));
             }
-            Action::ClearArtCache => match self.backend.art().clear_disk_cache() {
-                Ok(bytes) => {
-                    ctx.forget_all_images();
-                    // The media controls hold a path into what was just
-                    // deleted; forget it, or the next sync hands the system
-                    // a file that is no longer there.
-                    self.media_art = None;
-                    self.toast(
-                        // Translators: {size} is a size in megabytes, such as 12.5.
-                        gettext(self.locale, "Cleared {size} MB of artwork")
-                            .replace("{size}", &format!("{:.1}", bytes as f64 / 1_048_576.0)),
-                    );
-                }
-                Err(error) => self.toast_error(
-                    // Translators: {error} is an error message.
-                    gettext(self.locale, "Couldn't clear artwork: {error}")
-                        .replace("{error}", &error.to_string()),
-                ),
-            },
+            // Deleting the files waits for the disk, so the backend does it
+            // and answers with `Event::ArtCacheCleared`.
+            Action::ClearArtCache => self.backend.send(Command::ClearArtCache),
             Action::ToggleWinampWindow => {
                 // One window at a time: this one closes and the loop in
                 // `main` opens the other kind where each was last.
@@ -14773,6 +14789,7 @@ impl App {
         }
         self.handle_control_commands();
         self.handle_events();
+        self.forget_cleared_images(ctx);
         // Listening together keeps going with the window hidden.
         let looking = matches!(self.page(), Page::Group)
             && self.budget != crate::power::Budget::Background
@@ -27144,9 +27161,13 @@ mod tests {
             None
         );
 
-        // #when the artwork cache is emptied, the remembered path goes too
+        // #when the artwork cache is emptied, the backend is asked to do it
+        // and the remembered path waits for its answer
         app.actions.push(Action::ClearArtCache);
         app.apply_actions(&ctx);
+        assert_eq!(app.backend.take_art_cache_clears(), 1);
+        assert_eq!(app.media_art, Some((url.to_owned(), file.clone())));
+        app.handle_backend_events(vec![Event::ArtCacheCleared(Ok(8))]);
         assert_eq!(app.media_art, None, "a path into a deleted cache");
 
         let _ = std::fs::remove_file(&file);
@@ -27319,12 +27340,44 @@ mod tests {
         // #when the artwork cache is emptied
         app.actions.push(Action::ClearArtCache);
         app.apply_actions(&ctx);
+        app.handle_backend_events(vec![Event::ArtCacheCleared(Ok(0))]);
+        app.forget_cleared_images(&ctx);
+        assert!(!app.forget_images, "the images are forgotten once");
 
         // #then the next request downloads it again
         assert!(
             app.backend.art().prefetch(&ctx, url),
             "the loader still remembers artwork that has been deleted"
         );
+    }
+
+    /// The cache is emptied away from the interface, which shows the
+    /// backend's answer: how much went, or why it could not.
+    #[test]
+    fn clearing_the_artwork_cache_reports_what_the_backend_freed() {
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        app.actions.push(Action::ClearArtCache);
+        app.apply_actions(&ctx);
+        assert_eq!(app.backend.take_art_cache_clears(), 1);
+        assert!(
+            !app.toasts
+                .iter()
+                .any(|toast| toast.message.contains("artwork")),
+            "nothing is reported before the backend answers"
+        );
+        app.handle_backend_events(vec![Event::ArtCacheCleared(Ok(3 * 1_048_576))]);
+        assert_eq!(
+            app.toasts.last().map(|toast| toast.message.as_str()),
+            Some("Cleared 3.0 MB of artwork")
+        );
+        assert!(app.forget_images);
+        app.handle_backend_events(vec![Event::ArtCacheCleared(Err("access denied".into()))]);
+        assert_eq!(
+            app.toasts.last().map(|toast| toast.message.as_str()),
+            Some("Couldn't clear artwork: access denied")
+        );
+        app.backend.shutdown();
     }
 
     #[test]
