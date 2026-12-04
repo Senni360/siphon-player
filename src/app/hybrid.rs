@@ -254,7 +254,9 @@ impl App {
                 false,
                 None,
             )),
-            Action::PlaySearchMatch { uri, serial } if *serial == self.play_search_serial => {
+            Action::PlaySearchMatch { uri, serial }
+                if self.play_search_serial.is_current(*serial) =>
+            {
                 Some((PlayRequest::context(uri.clone()), false, None))
             }
             Action::PlayFromRow {
@@ -703,7 +705,7 @@ impl App {
         self.resume_queue.clear();
         self.queue_sync.shuffle_pending.clear();
         self.queue_sync.recheck_at = None;
-        self.remote_poll_seq = self.remote_poll_seq.wrapping_add(1);
+        self.remote_poll_seq.invalidate();
         self.remote_poll_pending = false;
         self.queue_sync.seq.invalidate();
         self.clear_play_pending();
@@ -717,7 +719,7 @@ impl App {
         self.hybrid.tag = None;
         self.hybrid.loaded = false;
         self.remote = None;
-        self.remote_poll_seq = self.remote_poll_seq.wrapping_add(1);
+        self.remote_poll_seq.invalidate();
         self.queue_sync.seq.invalidate();
         self.backend.send(Command::Hybrid(HybridCommand::Release));
         self.frame_now = None;

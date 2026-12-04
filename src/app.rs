@@ -30,7 +30,7 @@ use crate::backend::{
     ApiRequest, ApiResponse, AuthStatus, Backend, Command, Event, LocalPlayback, LyricsRequest,
     PLAYLIST_PAGE_SIZE, PlaylistCacheRows, RecentsFor, RemoteAction, Waker,
 };
-use crate::held::Held;
+use crate::held::{Held, Latest};
 use crate::i18n::{Locale, gettext, ngettext};
 use crate::model::QueueTab;
 use crate::model::*;
@@ -318,7 +318,7 @@ pub struct App {
     pub soundcloud_account: crate::soundcloud::account::Account,
     pub soundcloud_reconnect: bool,
     pub soundcloud_library: crate::soundcloud::library::Library,
-    soundcloud_request: u64,
+    soundcloud_request: Latest,
     soundcloud_account_request: u64,
     pub dirs: AppDirs,
     pub settings: Settings,
@@ -328,7 +328,7 @@ pub struct App {
     applied_proxy: crate::settings::ProxyConfig,
     applied_proxy_preferences: crate::settings::ProxyPreferences,
     pending_proxy_preferences: HashMap<u64, crate::settings::ProxyPreferences>,
-    proxy_request: u64,
+    proxy_request: Latest,
     last_proxy_applied: u64,
     proxy_form_edited: bool,
     settings_dirty: bool,
@@ -465,7 +465,7 @@ pub struct App {
     /// When another device last accepted a command or a switch from here.
     remote_command_at: Option<Instant>,
     /// Serial of the newest playback poll sent; older answers are stale.
-    remote_poll_seq: u64,
+    remote_poll_seq: Latest,
     /// The restorable session (sorts, recents, resume point) changed and
     /// should be written shortly, not only at exit.
     pub session_dirty: bool,
@@ -506,7 +506,7 @@ pub struct App {
     pub for_you: Loadable<crate::for_you::ForYou>,
     pub for_you_asked: Option<Instant>,
     /// Which request for Home's recommendations was sent last.
-    for_you_serial: u64,
+    for_you_serial: Latest,
     /// What was known when it was sent: asked again once more is known.
     for_you_inputs: Option<ForYouInputs>,
     /// A linked phone's connection.
@@ -546,7 +546,8 @@ pub struct App {
     /// either side changes rather than every frame, and shared so that
     /// drawing it never copies the list.
     pub recents_view: std::sync::Arc<[crate::api::models::PlayHistory]>,
-    pub recents_generation: u64,
+    /// The newest read of Recently played; older answers are dropped.
+    recents_generation: Latest,
     pub queue_tab: QueueTab,
     pub search: SearchState,
     pub soundcloud_pages: HashMap<String, SoundCloudPage>,
@@ -565,7 +566,7 @@ pub struct App {
     /// Changes whenever `hidden_songs` does, so playlist tables mark their
     /// rows again.
     pub hidden_songs_revision: u64,
-    hidden_songs_generation: u64,
+    hidden_songs_generation: Latest,
     hidden_songs_requested: bool,
     pub track_cache: HashMap<String, Track>,
     track_requests: HashSet<String>,
@@ -649,7 +650,7 @@ pub struct App {
     friends_fetched_at: Option<Instant>,
     /// Bumped when the account changes, so an answer for the last one is
     /// dropped.
-    friends_generation: u64,
+    friends_generation: Latest,
     pub lyrics_fullscreen: Option<bool>,
     pub lyrics_fullscreen_seen: bool,
     lyrics_fullscreen_restoring: Option<bool>,
@@ -660,7 +661,7 @@ pub struct App {
     pub lyrics_uri: Option<String>,
     /// `Loaded(None)` when no lyrics are available.
     pub lyrics: Loadable<Option<crate::lyrics::Lyrics>>,
-    lyrics_request: u64,
+    lyrics_request: Latest,
     lyrics_query: Option<crate::lyrics::Query>,
     pub credits: crate::credits::State,
     /// BPM and key readings worked out on demand, by song. See
@@ -792,7 +793,7 @@ pub struct App {
     /// The latest `play-search` command. Its answer plays only while this
     /// still names it: a newer search or anything the user started since
     /// takes precedence over a search that finishes late.
-    play_search_serial: u64,
+    play_search_serial: Latest,
     /// The album last queued, so a second click soon after counts as one.
     last_album_queue: Held<String>,
     /// The account's playlist tree from Spotify, folders and all; empty
@@ -820,8 +821,8 @@ pub struct App {
     /// to be signed in and, for a song, for its album to be known.
     pending_link: Option<String>,
     pending_playlist_link: Option<extension_bridge::PendingPlaylistLink>,
-    prerelease_request: Option<u64>,
-    prerelease_serial: u64,
+    /// The pre-release read on its way, if one still is.
+    prerelease: Latest,
     /// The songs behind the links last copied from a track table, so a
     /// paste of those links adds rows with their names straight away.
     copied_songs: Vec<PlayableItem>,
@@ -1122,7 +1123,7 @@ impl App {
             soundcloud_account: crate::soundcloud::account::Account::Disconnected,
             soundcloud_reconnect: false,
             soundcloud_library: Default::default(),
-            soundcloud_request: 0,
+            soundcloud_request: Latest::new(),
             soundcloud_account_request: 0,
             custom_themes: theme::Catalog::default(),
             dirs,
@@ -1130,7 +1131,7 @@ impl App {
             applied_proxy,
             applied_proxy_preferences,
             pending_proxy_preferences: HashMap::new(),
-            proxy_request: 0,
+            proxy_request: Latest::new(),
             last_proxy_applied: 0,
             proxy_form_edited: false,
             settings_dirty: false,
@@ -1198,7 +1199,7 @@ impl App {
             remote_poll_pending: false,
             remote_end_polled_at: None,
             remote_command_at: None,
-            remote_poll_seq: 0,
+            remote_poll_seq: Latest::new(),
             session_dirty: false,
             last_session_save: Instant::now(),
             winamp_level_reassert: 0,
@@ -1229,7 +1230,7 @@ impl App {
             home: HomeData::default(),
             for_you: Loadable::NotLoaded,
             for_you_asked: None,
-            for_you_serial: 0,
+            for_you_serial: Latest::new(),
             for_you_inputs: None,
             phone: remote::Remote::default(),
             edge: edge::Edge::default(),
@@ -1254,7 +1255,7 @@ impl App {
             listening: None,
             recents: crate::model::CursorList::default(),
             recents_view: std::sync::Arc::from([]),
-            recents_generation: 0,
+            recents_generation: Latest::new(),
             queue_tab: session
                 .queue_tab
                 .as_deref()
@@ -1271,7 +1272,7 @@ impl App {
             radio_pages: HashMap::new(),
             hidden_songs: HashMap::new(),
             hidden_songs_revision: 0,
-            hidden_songs_generation: 0,
+            hidden_songs_generation: Latest::new(),
             hidden_songs_requested: false,
             track_cache: HashMap::new(),
             track_requests: HashSet::new(),
@@ -1316,7 +1317,7 @@ impl App {
             downloaded_files: HashMap::new(),
             friends_in_flight: false,
             friends_fetched_at: None,
-            friends_generation: 0,
+            friends_generation: Latest::new(),
             lyrics_fullscreen: None,
             lyrics_fullscreen_seen: false,
             lyrics_fullscreen_restoring: None,
@@ -1325,7 +1326,7 @@ impl App {
             softened_covers: Default::default(),
             lyrics_uri: None,
             lyrics: Loadable::NotLoaded,
-            lyrics_request: 0,
+            lyrics_request: Latest::new(),
             lyrics_query: None,
             credits: Default::default(),
             bpm_key: Default::default(),
@@ -1396,7 +1397,7 @@ impl App {
             pending_album_queues: HashMap::new(),
             pending_queue_batches: HashMap::new(),
             album_queue_serial: 0,
-            play_search_serial: 0,
+            play_search_serial: Latest::new(),
             last_album_queue: Held::new(QUEUE_ADD_DEBOUNCE),
             rootlist: Vec::new(),
             rootlist_cache: session.rootlist.clone(),
@@ -1408,8 +1409,7 @@ impl App {
             editable_by_grant: std::collections::BTreeSet::new(),
             pending_link: None,
             pending_playlist_link: None,
-            prerelease_request: None,
-            prerelease_serial: 0,
+            prerelease: Latest::new(),
             copied_songs: Vec::new(),
             pending_pastes: Vec::new(),
             collapsed_folders: session.collapsed_folders.clone(),
@@ -2209,7 +2209,7 @@ impl App {
         let confirmation = match self.target() {
             Target::Local => TrackConfirmation::Local,
             Target::Remote(_) => TrackConfirmation::Remote {
-                after_poll: self.remote_poll_seq,
+                after_poll: self.remote_poll_seq.current(),
                 mismatches: 0,
             },
         };
@@ -3412,7 +3412,7 @@ impl App {
             == Some(id.as_str())
         {
             self.remote = None;
-            self.remote_poll_seq += 1;
+            self.remote_poll_seq.invalidate();
             self.remote_poll_pending = false;
         }
     }
@@ -3806,7 +3806,7 @@ impl App {
         self.reset_track_details();
         self.friends_in_flight = false;
         self.friends_fetched_at = None;
-        self.friends_generation += 1;
+        self.friends_generation.invalidate();
         // Answers still on their way belong to the signed-out account's
         // Home.
         self.home = HomeData {
@@ -3832,7 +3832,7 @@ impl App {
         self.hidden_songs.clear();
         self.hidden_songs_revision = self.hidden_songs_revision.wrapping_add(1);
         self.hidden_songs_requested = false;
-        self.prerelease_request = None;
+        self.prerelease.cancel();
         self.artist_pages.clear();
         self.show_pages.clear();
         self.album_types_requested.clear();
@@ -4524,7 +4524,7 @@ impl App {
             self.friends = Loadable::Loading;
         }
         self.backend
-            .send(Command::FriendActivity(self.friends_generation));
+            .send(Command::FriendActivity(self.friends_generation.current()));
     }
 
     /// A failed refresh keeps the friends already shown; only a first read
@@ -4534,7 +4534,7 @@ impl App {
         generation: u64,
         result: Result<Vec<crate::session_reads::FriendActivity>, String>,
     ) {
-        if generation != self.friends_generation {
+        if !self.friends_generation.is_current(generation) {
             return;
         }
         self.friends_in_flight = false;
@@ -4573,7 +4573,7 @@ impl App {
             return;
         }
         self.lyrics_uri = Some(now.uri.clone());
-        self.lyrics_request = self.lyrics_request.wrapping_add(1);
+        let request = self.lyrics_request.next();
         self.lyrics_query = Some(query.clone());
         self.lyrics_following = true;
         self.lyrics_line_shown = None;
@@ -4585,7 +4585,7 @@ impl App {
         self.lyrics = Loadable::Loading;
         let local_file = self.local_file(&now.uri).map(std::path::Path::to_path_buf);
         self.backend.send(Command::Lyrics(Box::new(LyricsRequest {
-            request: self.lyrics_request,
+            request,
             uri: now.uri,
             query,
             local_file,
@@ -4598,7 +4598,7 @@ impl App {
         request: u64,
         result: Result<Option<crate::lyrics::Lyrics>, String>,
     ) {
-        if self.lyrics_request == request && self.lyrics_uri.as_deref() == Some(uri) {
+        if self.lyrics_request.is_current(request) && self.lyrics_uri.as_deref() == Some(uri) {
             self.lyrics = match result {
                 Ok(found) => Loadable::Loaded(found),
                 Err(error) => Loadable::Failed(error),
@@ -4607,7 +4607,7 @@ impl App {
     }
 
     fn clear_lyrics(&mut self) {
-        self.lyrics_request = self.lyrics_request.wrapping_add(1);
+        self.lyrics_request.invalidate();
         self.lyrics_uri = None;
         self.lyrics_query = None;
         self.lyrics = Loadable::NotLoaded;
@@ -4696,7 +4696,7 @@ impl App {
     pub(crate) fn install_demo_lyrics(&mut self, lyrics: Loadable<Option<crate::lyrics::Lyrics>>) {
         self.frame_now = None;
         let now = self.now_playing();
-        self.lyrics_request = self.lyrics_request.wrapping_add(1);
+        self.lyrics_request.invalidate();
         self.lyrics_uri = now.as_ref().map(|now| now.uri.clone());
         self.lyrics_query = now.map(|now| crate::lyrics::Query {
             artist: now
@@ -5041,7 +5041,7 @@ impl App {
             self.applied_proxy = config;
         }
         if !self.proxy_form_edited
-            && self.proxy_request == 0
+            && !self.proxy_request.issued()
             && let Some(password) = password
         {
             self.settings.restore_proxy_password(&password);
@@ -5063,8 +5063,7 @@ impl App {
                 return;
             }
         };
-        self.proxy_request = self.proxy_request.wrapping_add(1);
-        let request = self.proxy_request;
+        let request = self.proxy_request.next();
         self.pending_proxy_preferences
             .insert(request, self.settings.proxy_preferences());
         self.backend.send(if sign_in {
@@ -6409,7 +6408,7 @@ impl App {
         }
         self.for_you_asked = Some(Instant::now());
         self.for_you_inputs = Some(self.for_you_inputs());
-        self.for_you_serial += 1;
+        let asked = self.for_you_serial.next();
         if self.for_you.get().is_none() {
             self.for_you = Loadable::Loading;
         }
@@ -6445,7 +6444,7 @@ impl App {
                 .collect(),
             heard: self.recents_view.to_vec(),
             spotify_new: self.home.new_releases.get().cloned().unwrap_or_default(),
-            asked: self.for_you_serial,
+            asked,
             artist_news: self.artist_news.clone(),
         }));
     }
@@ -6569,10 +6568,8 @@ impl App {
             return;
         }
         self.hidden_songs_requested = true;
-        self.hidden_songs_generation += 1;
-        self.backend.api(ApiRequest::HiddenSongs {
-            generation: self.hidden_songs_generation,
-        });
+        let generation = self.hidden_songs_generation.next();
+        self.backend.api(ApiRequest::HiddenSongs { generation });
     }
 
     /// Whether `playlist_uri` offers "Hide in this playlist": Spotify offers
@@ -6790,8 +6787,7 @@ impl App {
         }
         self.recents.loading = true;
         self.recents.error = None;
-        self.recents_generation = self.recents_generation.wrapping_add(1);
-        let generation = self.recents_generation;
+        let generation = self.recents_generation.next();
         // This endpoint paginates backwards, so its continuation cursor is
         // named `before`.
         let before = self.recents.after.clone();
@@ -7191,10 +7187,8 @@ impl App {
         }
         self.remote_poll_pending = true;
         self.remote_polled_at = Instant::now();
-        self.remote_poll_seq += 1;
-        self.backend.api(ApiRequest::PlaybackState {
-            seq: self.remote_poll_seq,
-        });
+        let seq = self.remote_poll_seq.next();
+        self.backend.api(ApiRequest::PlaybackState { seq });
     }
 
     fn refresh_devices(&mut self) {
@@ -8368,7 +8362,7 @@ impl App {
                 }
             }
             ApiResponse::PlaybackState { seq, result } => {
-                if seq != self.remote_poll_seq {
+                if !self.remote_poll_seq.is_current(seq) {
                     // An older poll finishing late describes the past.
                     return;
                 }
@@ -8514,7 +8508,7 @@ impl App {
                     self.home_answered(changed);
                 }
                 RecentsFor::Panel => {
-                    if generation != self.recents_generation {
+                    if !self.recents_generation.is_current(generation) {
                         return;
                     }
                     self.recents.loading = false;
@@ -8682,7 +8676,7 @@ impl App {
                 self.home.new_release_tracks.refresh(result);
             }
             ApiResponse::HiddenSongs { generation, result } => {
-                if generation != self.hidden_songs_generation {
+                if !self.hidden_songs_generation.is_current(generation) {
                     return;
                 }
                 match result {
@@ -9538,7 +9532,7 @@ impl App {
                 serial,
                 result,
             } => {
-                if serial != self.play_search_serial {
+                if !self.play_search_serial.is_current(serial) {
                     // Superseded by a newer search or by something the
                     // user played meanwhile.
                     return;
@@ -9843,7 +9837,7 @@ impl App {
                         return;
                     }
                     if result.is_ok() {
-                        pending.after_poll = Some(self.remote_poll_seq);
+                        pending.after_poll = Some(self.remote_poll_seq.current());
                     }
                 }
                 if matches!(action, RemoteAction::Play(_) | RemoteAction::Pause) {
@@ -9960,7 +9954,7 @@ impl App {
 
     pub fn open(&mut self, page: Page) {
         self.pending_link = None;
-        self.prerelease_request = None;
+        self.prerelease.cancel();
         self.touch_page(&page);
         if *self.page() == page {
             self.ensure_loaded(page.clone());
@@ -10018,13 +10012,9 @@ impl App {
         let id = util::uri_id(&uri).unwrap_or_default().to_string();
         match util::uri_kind(&uri) {
             Some("prerelease") => {
-                if self.prerelease_request.is_none() {
-                    self.prerelease_serial = self.prerelease_serial.wrapping_add(1);
-                    self.prerelease_request = Some(self.prerelease_serial);
-                    self.backend.send(Command::Prerelease {
-                        uri,
-                        generation: self.prerelease_serial,
-                    });
+                if !self.prerelease.is_open() {
+                    let generation = self.prerelease.next();
+                    self.backend.send(Command::Prerelease { uri, generation });
                 }
             }
             Some("track") => {
@@ -10070,12 +10060,12 @@ impl App {
     ) {
         if self.user.is_none()
             || self.pending_link.as_deref() != Some(uri)
-            || self.prerelease_request != Some(generation)
+            || !self.prerelease.is_awaiting(generation)
         {
             return;
         }
         self.pending_link = None;
-        self.prerelease_request = None;
+        self.prerelease.cancel();
         match result {
             Ok(data) => {
                 let id = data.album.id.clone();
@@ -10654,7 +10644,7 @@ impl App {
     /// A playback choice made now: a play-search still in flight must not
     /// undo it when it answers.
     fn supersede_play_search(&mut self) {
-        self.play_search_serial = self.play_search_serial.wrapping_add(1);
+        self.play_search_serial.invalidate();
     }
 
     /// Replays a play that waited for the engine or the session. It keeps
@@ -11407,7 +11397,7 @@ impl App {
             | Action::PlayEpisode { .. }
             | Action::PlayFromRow { .. }
             | Action::ShufflePlay(_) => true,
-            Action::PlaySearchMatch { serial, .. } => *serial == self.play_search_serial,
+            Action::PlaySearchMatch { serial, .. } => self.play_search_serial.is_current(*serial),
             Action::Previous => {
                 let position = if self.resume_only() {
                     self.resume_position_ms
@@ -12700,7 +12690,7 @@ impl App {
             Action::OpenLink(uri) => {
                 // The window first: a link is the user asking for the
                 // app, signed in or not, and the page follows when it can.
-                self.prerelease_request = None;
+                self.prerelease.cancel();
                 self.pending_link = Some(uri);
                 self.open_pending_link();
                 self.actions.push(Action::ShowWindow);
@@ -12717,7 +12707,7 @@ impl App {
             Action::Back => {
                 if self.can_go_back() {
                     self.pending_link = None;
-                    self.prerelease_request = None;
+                    self.prerelease.cancel();
                     self.history_index -= 1;
                     let page = self.page().clone();
                     self.touch_page(&page);
@@ -12729,7 +12719,7 @@ impl App {
             Action::Forward => {
                 if self.can_go_forward() {
                     self.pending_link = None;
-                    self.prerelease_request = None;
+                    self.prerelease.cancel();
                     self.history_index += 1;
                     let page = self.page().clone();
                     self.touch_page(&page);
@@ -12752,15 +12742,15 @@ impl App {
             // Taking the serial here, not when the command arrives, keeps
             // a play queued before it from superseding it.
             Action::PlaySearch { kind, query } => {
-                self.play_search_serial = self.play_search_serial.wrapping_add(1);
+                let serial = self.play_search_serial.next();
                 self.backend.api(ApiRequest::PlaySearch {
                     kind,
                     query,
-                    serial: self.play_search_serial,
+                    serial,
                 });
             }
             Action::PlaySearchMatch { uri, serial } => {
-                if serial == self.play_search_serial {
+                if self.play_search_serial.is_current(serial) {
                     self.play_request(PlayRequest::context(uri), false);
                 }
             }
@@ -13286,11 +13276,9 @@ impl App {
                         Ok(input) => {
                             draft.busy = true;
                             draft.error = None;
-                            self.soundcloud_request = self.soundcloud_request.wrapping_add(1);
-                            self.backend.send(Command::ConnectSoundCloud {
-                                input,
-                                request: self.soundcloud_request,
-                            });
+                            let request = self.soundcloud_request.next();
+                            self.backend
+                                .send(Command::ConnectSoundCloud { input, request });
                         }
                         Err(error) => {
                             draft.error = Some(
@@ -13315,9 +13303,8 @@ impl App {
                 self.cancel_soundcloud_playlist_adds();
                 self.soundcloud_reconnect = false;
                 self.soundcloud_account = crate::soundcloud::account::Account::Disconnected;
-                self.soundcloud_request = self.soundcloud_request.wrapping_add(1);
-                self.backend
-                    .send(Command::DisconnectSoundCloud(self.soundcloud_request));
+                let request = self.soundcloud_request.next();
+                self.backend.send(Command::DisconnectSoundCloud(request));
                 self.reset_soundcloud_collections();
                 self.soundcloud_library.reset();
                 self.save_soundcloud_account();
@@ -13339,10 +13326,10 @@ impl App {
                     crate::soundcloud::connect::clear_token_editor(ctx);
                 }
                 if matches!(&self.dialog, Some(Dialog::SoundCloudConnect(draft)) if draft.busy) {
-                    self.soundcloud_request = self.soundcloud_request.wrapping_add(1);
+                    let request = self.soundcloud_request.next();
                     self.backend.send(Command::CancelSoundCloudConnect {
                         account: self.soundcloud_account.clone(),
-                        request: self.soundcloud_request,
+                        request,
                     });
                 }
                 self.dialog = None;
@@ -16724,7 +16711,7 @@ mod tests {
         );
 
         // Spotify agreeing releases the hold without moving the state.
-        app.remote_poll_seq = 1;
+        app.remote_poll_seq = Latest::awaiting(1);
         app.handle_api(ApiResponse::PlaybackState {
             seq: 1,
             result: Ok(Some(snapshot(false).state)),
@@ -16758,7 +16745,7 @@ mod tests {
         app.holds.playing.set(false);
         app.holds.playing.backdate(PLAYBACK_HOLD * 4);
 
-        app.remote_poll_seq = 1;
+        app.remote_poll_seq = Latest::awaiting(1);
         app.handle_api(ApiResponse::PlaybackState {
             seq: 1,
             result: Ok(Some(state(true))),
@@ -16773,7 +16760,7 @@ mod tests {
             "past its hold, Spotify's word shows"
         );
 
-        app.remote_poll_seq = 2;
+        app.remote_poll_seq = Latest::awaiting(2);
         app.handle_api(ApiResponse::PlaybackState {
             seq: 2,
             result: Ok(Some(state(false))),
@@ -17340,10 +17327,10 @@ mod tests {
         });
         app.local.playback = Playback::Playing;
         app.request_lyrics();
-        let first = app.lyrics_request;
+        let first = app.lyrics_request.current();
         let uri = app.lyrics_uri.clone().unwrap();
         app.apply(Action::RetryLyrics, &egui::Context::default());
-        let current = app.lyrics_request;
+        let current = app.lyrics_request.current();
         assert_ne!(first, current);
         app.receive_lyrics(&uri, first, Ok(None));
         assert!(matches!(app.lyrics, Loadable::Loading));
@@ -17382,11 +17369,11 @@ mod tests {
         let ctx = egui::Context::default();
         for state in states {
             app.install_demo_track_details(&track, state.clone());
-            let request = app.lyrics_request;
+            let request = app.lyrics_request.current();
             app.show_lyrics_panel = false;
             app.apply(Action::ToggleLyricsPanel, &ctx);
             assert_eq!(app.now_playing().unwrap().uri, track.uri);
-            assert_eq!(app.lyrics_request, request);
+            assert_eq!(app.lyrics_request.current(), request);
             assert_eq!(
                 app.lyrics, state,
                 "opening the panel replaced the fixture state"
@@ -17449,12 +17436,12 @@ mod tests {
         });
         app.local.playback = Playback::Playing;
         app.request_lyrics();
-        let first = app.lyrics_request;
+        let first = app.lyrics_request.current();
         let uri = app.lyrics_uri.clone().unwrap();
         app.receive_lyrics(&uri, first, Ok(None));
         app.local.track.as_mut().unwrap().duration_ms = 200_000;
         app.request_lyrics();
-        assert_ne!(first, app.lyrics_request);
+        assert_ne!(first, app.lyrics_request.current());
         assert!(matches!(app.lyrics, Loadable::Loading));
         app.backend.shutdown();
     }
@@ -17472,7 +17459,7 @@ mod tests {
         app.local.playback = Playback::Playing;
         let credits_request = app.credits.begin("soundcloud:track:123").unwrap();
         app.request_lyrics();
-        let previous = app.lyrics_request;
+        let previous = app.lyrics_request.current();
         app.receive_lyrics("soundcloud:track:123", previous, Ok(None));
         app.reset_soundcloud_collections();
         app.credits
@@ -17480,7 +17467,7 @@ mod tests {
         app.receive_lyrics("soundcloud:track:123", previous, Ok(None));
         assert!(app.credits.get("soundcloud:track:123").is_none());
         assert!(matches!(app.lyrics, Loadable::Loading));
-        assert_ne!(previous, app.lyrics_request);
+        assert_ne!(previous, app.lyrics_request.current());
         app.backend.shutdown();
     }
 
@@ -17666,13 +17653,13 @@ mod tests {
         });
         app.local.playback = Playback::Playing;
         app.request_lyrics();
-        let previous = app.lyrics_request;
+        let previous = app.lyrics_request.current();
         let uri = app.lyrics_uri.clone().unwrap();
         app.receive_lyrics(&uri, previous, Ok(None));
         app.handle_playback(LocalPlayback::Ready {
             device_id: "fixture-device".into(),
         });
-        assert_ne!(previous, app.lyrics_request);
+        assert_ne!(previous, app.lyrics_request.current());
         assert!(matches!(app.lyrics, Loadable::Loading));
         app.backend.shutdown();
     }
@@ -17726,12 +17713,13 @@ mod tests {
         assert!(matches!(app.lyrics, Loadable::Loading));
         // An answer of no words becomes the tab's own state, and asking again
         // for the same song does not look it up a second time.
-        let request = app.lyrics_request;
+        let request = app.lyrics_request.current();
         app.receive_lyrics("spotify:track:a", request, Ok(None));
         assert!(matches!(app.lyrics, Loadable::Loaded(None)));
         app.apply(Action::RequestLyrics, &ctx);
         assert_eq!(
-            app.lyrics_request, request,
+            app.lyrics_request.current(),
+            request,
             "the same answer is not asked for twice"
         );
         app.backend.shutdown();
@@ -20770,7 +20758,7 @@ mod tests {
         let mut app = headless_app();
         app.local_ready = false;
         app.selected_device = Some("phone".into());
-        app.remote_poll_seq = 7;
+        app.remote_poll_seq = Latest::awaiting(7);
         app.expect_track("spotify:track:wanted".into(), 0);
 
         app.reconcile_remote_track_intent(7, Some("spotify:track:old"));
@@ -24247,13 +24235,16 @@ mod tests {
                 },
                 received_at: Instant::now(),
             });
-            let seq = app.remote_poll_seq;
+            let seq = app.remote_poll_seq.current();
             app.on_soloist(crate::soloist::Update::Status(
                 crate::soloist::Status::Failed("stopped".into()),
             ));
             assert_eq!(app.remote.is_some(), id == "speaker");
             assert_eq!(app.selected_device.is_some(), id == "speaker");
-            assert_eq!(app.remote_poll_seq, seq + u64::from(id == "soloist"));
+            assert_eq!(
+                app.remote_poll_seq.current(),
+                seq + u64::from(id == "soloist")
+            );
         }
     }
 
@@ -24616,11 +24607,11 @@ mod tests {
         };
         app.refresh_friends();
         assert!(app.friends.is_loading());
-        app.receive_friends(app.friends_generation, Ok(vec![friend.clone()]));
+        app.receive_friends(app.friends_generation.current(), Ok(vec![friend.clone()]));
         app.refresh_friends();
         assert!(app.friends_in_flight);
         assert_eq!(app.friends.get(), Some(&vec![friend.clone()]));
-        app.receive_friends(app.friends_generation, Err("offline".into()));
+        app.receive_friends(app.friends_generation.current(), Err("offline".into()));
         assert_eq!(app.friends.get(), Some(&vec![friend]));
         assert!(!app.friends_in_flight);
         app.backend.shutdown();
@@ -24647,7 +24638,7 @@ mod tests {
             context_name: None,
         };
         app.refresh_friends();
-        let asked = app.friends_generation;
+        let asked = app.friends_generation.current();
         app.receive_friends(asked, Ok(vec![friend.clone()]));
         app.refresh_friends();
         app.reset_data();
@@ -24717,7 +24708,7 @@ mod tests {
         };
         app.user = Some(crate::api::models::User::default());
         app.pending_link = Some(uri.into());
-        app.prerelease_request = Some(2);
+        app.prerelease = Latest::awaiting(2);
         app.receive_prerelease(uri, 1, Ok(data()));
         assert!(app.album_pages.is_empty());
         assert_eq!(app.pending_link.as_deref(), Some(uri));
@@ -24728,7 +24719,7 @@ mod tests {
             "manual navigation cancels the external link"
         );
         app.pending_link = Some(uri.into());
-        app.prerelease_request = Some(3);
+        app.prerelease = Latest::awaiting(3);
         app.receive_prerelease(uri, 3, Ok(data()));
         assert_eq!(app.page(), &Page::Album("5BYKG4MHfySZthe2W6r7n4".into()));
         assert!(app.pending_link.is_none());
@@ -24887,7 +24878,7 @@ mod tests {
         let ctx = egui::Context::default();
         for (action, generation) in [(Action::Back, 1), (Action::Forward, 2)] {
             app.pending_link = Some(uri.into());
-            app.prerelease_request = Some(generation);
+            app.prerelease = Latest::awaiting(generation);
             app.apply(action, &ctx);
             let page = app.page().clone();
             let data = crate::prerelease::Prerelease::decode(
@@ -24900,7 +24891,7 @@ mod tests {
             assert!(app.album_pages.is_empty());
         }
         app.pending_link = Some(uri.into());
-        app.prerelease_request = Some(3);
+        app.prerelease = Latest::awaiting(3);
         app.reset_data();
         let data =
             crate::prerelease::Prerelease::decode(include_bytes!("testdata/prerelease.pb"), uri)
@@ -24918,16 +24909,16 @@ mod tests {
         app.pending_link = Some(uri.into());
         app.open_pending_link();
         assert_eq!(app.pending_link.as_deref(), Some(uri));
-        let request = app.prerelease_request;
-        assert!(request.is_some());
+        let request = app.prerelease;
+        assert!(request.is_open());
         app.open_pending_link();
-        assert_eq!(app.prerelease_request, request);
+        assert_eq!(app.prerelease, request);
         app.handle_playback(LocalPlayback::Ready {
             device_id: "local".into(),
         });
         app.open_pending_link();
         assert_eq!(
-            app.prerelease_request, request,
+            app.prerelease, request,
             "readiness must not duplicate the queued request"
         );
     }
@@ -24951,7 +24942,7 @@ mod tests {
             .collect();
         app.user = Some(crate::api::models::User::default());
         app.pending_link = Some(uri.into());
-        app.prerelease_request = Some(1);
+        app.prerelease = Latest::awaiting(1);
         let album_uri = data.album.uri.clone();
         app.receive_prerelease(uri, 1, Ok(data));
         assert_eq!(app.context_track_uris(&album_uri), Some(expected.clone()));
@@ -25854,7 +25845,7 @@ mod tests {
         let answer = |app: &mut App, page| {
             app.handle_api(ApiResponse::RecentlyPlayed {
                 who: RecentsFor::Panel,
-                generation: app.recents_generation,
+                generation: app.recents_generation.current(),
                 limit: 2,
                 result: Ok(page),
             });
@@ -32270,7 +32261,7 @@ mod tests {
     fn report_remote_volume(app: &mut App, seq: u64, percent: Option<u8>) {
         let mut state = app.remote.as_ref().unwrap().state.clone();
         state.device.as_mut().unwrap().volume_percent = percent;
-        app.remote_poll_seq = seq;
+        app.remote_poll_seq = Latest::awaiting(seq);
         app.handle_api(ApiResponse::PlaybackState {
             seq,
             result: Ok(Some(state)),
@@ -32281,7 +32272,7 @@ mod tests {
     fn remote_volume_waits_for_a_poll_sent_after_its_write_completes() {
         let mut app = remote_volume_app();
         app.remote.as_mut().unwrap().received_at = Instant::now() - Duration::from_secs(30);
-        app.remote_poll_seq = 7;
+        app.remote_poll_seq = Latest::awaiting(7);
         app.set_volume(65, true);
         let request = app.holds.remote_volume_request.current();
         assert_eq!(app.now_playing().unwrap().volume_percent, 65);
@@ -32517,7 +32508,7 @@ mod tests {
             },
             result: Ok(()),
         });
-        app.remote_poll_seq = 1;
+        app.remote_poll_seq = Latest::awaiting(1);
         app.handle_api(ApiResponse::PlaybackState {
             seq: 1,
             result: Ok(None),
@@ -33256,7 +33247,7 @@ mod tests {
         app.settings.proxy_host = "other.example".into();
         app.request_proxy(false);
         app.handle_proxy_applied(
-            app.proxy_request,
+            app.proxy_request.current(),
             app.settings.proxy_config().unwrap(),
             Ok(false),
         );
@@ -33295,7 +33286,7 @@ mod tests {
             app.settings.proxy_mode = crate::settings::ProxyMode::Off;
             app.request_proxy(false);
             app.handle_proxy_applied(
-                app.proxy_request,
+                app.proxy_request.current(),
                 crate::settings::ProxyConfig::Off,
                 Ok(false),
             );
@@ -33317,7 +33308,7 @@ mod tests {
         let failed = crate::settings::ProxyConfig::Invalid("Proxy port must be a number".into());
         app.request_proxy(false);
         app.handle_proxy_applied(
-            app.proxy_request,
+            app.proxy_request.current(),
             failed,
             Err("Unable to build the configured client".into()),
         );
@@ -33354,7 +33345,7 @@ mod tests {
             "never write a plaintext password beside settings"
         );
         app.request_proxy(false);
-        let request = app.proxy_request;
+        let request = app.proxy_request.current();
         let accepted = app.settings.proxy_config().unwrap();
         // An acknowledgement for port 8080 arrives after another form edit.
         app.settings.proxy_port = "8090".into();
@@ -33376,12 +33367,12 @@ mod tests {
         app.settings.proxy_host = "127.0.0.1".into();
         app.settings.proxy_port = "8080".into();
         app.request_proxy(false);
-        let first = app.proxy_request;
+        let first = app.proxy_request.current();
         let old = app.settings.proxy_config().unwrap();
         app.settings.proxy_port = "8090".into();
         app.request_proxy(false);
         let newest = app.settings.proxy_config().unwrap();
-        app.handle_proxy_applied(app.proxy_request, newest.clone(), Ok(false));
+        app.handle_proxy_applied(app.proxy_request.current(), newest.clone(), Ok(false));
         app.handle_proxy_applied(first, old, Ok(false));
         assert_eq!(app.applied_proxy, newest);
         app.flush_files();
@@ -33409,7 +33400,7 @@ mod tests {
             "wait for the transport to build"
         );
         app.handle_proxy_applied(
-            app.proxy_request,
+            app.proxy_request.current(),
             app.settings.proxy_config().unwrap(),
             Ok(true),
         );
@@ -33678,9 +33669,13 @@ mod tests {
         let mut app = headless_app();
         app.local_ready = true;
         app.load_hidden_songs();
-        let generation = app.hidden_songs_generation;
+        let generation = app.hidden_songs_generation.current();
         app.load_hidden_songs();
-        assert_eq!(app.hidden_songs_generation, generation, "read once");
+        assert_eq!(
+            app.hidden_songs_generation.current(),
+            generation,
+            "read once"
+        );
         app.handle_api(ApiResponse::HiddenSongs {
             generation,
             result: Ok(vec![
@@ -34083,7 +34078,7 @@ mod tests {
             queue.lock().expect("the queue").extend(commands);
             app.handle_control_commands();
             app.apply_actions(&ctx);
-            app.play_search_serial
+            app.play_search_serial.current()
         };
         let answer = |app: &mut App, serial: u64, uri: &str| {
             app.handle_api(found(serial, uri));
@@ -34134,7 +34129,7 @@ mod tests {
             app.actions
         );
         app.apply_actions(&ctx);
-        let fourth = app.play_search_serial;
+        let fourth = app.play_search_serial.current();
         answer(&mut app, fourth, "spotify:track:fourth");
 
         // #then the search, asked for last, still plays
@@ -36809,7 +36804,7 @@ mod tests {
             result: Ok(Queue::default()),
         });
         app.handle_api(ApiResponse::PlaybackState {
-            seq: app.remote_poll_seq,
+            seq: app.remote_poll_seq.current(),
             result: Ok(None),
         });
         app.handle_api(ApiResponse::Transferred {

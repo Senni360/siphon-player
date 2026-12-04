@@ -164,6 +164,15 @@ impl Latest {
         }
     }
 
+    /// A serial that issued `id` last and still waits for its answer.
+    #[cfg(test)]
+    pub(crate) const fn awaiting(id: u64) -> Self {
+        Self {
+            last: id,
+            open: true,
+        }
+    }
+
     /// Issues the next number, which is now the one awaited.
     pub(crate) fn next(&mut self) -> u64 {
         self.last = self.last.wrapping_add(1);
@@ -172,7 +181,6 @@ impl Latest {
     }
 
     /// The newest number issued.
-    #[cfg(test)] // WAVE4A-TEMP
     pub(crate) fn current(&self) -> u64 {
         self.last
     }
@@ -189,25 +197,21 @@ impl Latest {
     }
 
     /// Whether any number was issued (or invalidated) yet.
-    #[cfg(test)] // WAVE4A-TEMP
     pub(crate) fn issued(&self) -> bool {
         self.last != 0
     }
 
     /// Whether the newest number still waits for its answer.
-    #[cfg(test)] // WAVE4A-TEMP
     pub(crate) fn is_open(&self) -> bool {
         self.open
     }
 
     /// Whether `id` is the newest number and still waits for its answer.
-    #[cfg(test)] // WAVE4A-TEMP
     pub(crate) fn is_awaiting(&self, id: u64) -> bool {
         self.open && id == self.last
     }
 
     /// Stops waiting for the newest number, keeping it current.
-    #[cfg(test)] // WAVE4A-TEMP
     pub(crate) fn cancel(&mut self) {
         self.open = false;
     }
@@ -384,6 +388,13 @@ mod tests {
         assert!(!latest.is_awaiting(id));
         assert!(!latest.is_open());
         assert_eq!(latest.current(), id + 1);
+    }
+
+    #[test]
+    fn latest_awaiting_stands_in_for_a_sent_request() {
+        let mut latest = Latest::awaiting(7);
+        assert!(latest.is_awaiting(7));
+        assert_eq!(latest.next(), 8);
     }
 
     #[test]

@@ -58,7 +58,7 @@ impl App {
         error: crate::soundcloud::account::ConnectError,
         request: u64,
     ) {
-        if request != self.soundcloud_request {
+        if !self.soundcloud_request.is_current(request) {
             return;
         }
         let error = crate::soundcloud::connect::error_message(self.locale, &error).into_owned();
@@ -74,7 +74,7 @@ impl App {
         account: crate::soundcloud::account::Account,
         request: u64,
     ) {
-        if request != self.soundcloud_request {
+        if !self.soundcloud_request.is_current(request) {
             return;
         }
         self.backend.send(Command::AcceptSoundCloudAccount {
@@ -983,7 +983,7 @@ mod tests {
     fn expiry_belongs_to_the_active_session_even_during_a_reconnect() {
         let mut app = app("expiry-during-reconnect");
         session(&mut app);
-        app.soundcloud_request = 1;
+        app.soundcloud_request = crate::held::Latest::awaiting(1);
         // The current session can expire while a new token is being verified.
         app.expire_soundcloud_session(0);
         assert!(!app.can_like_soundcloud());
@@ -1018,9 +1018,9 @@ mod tests {
         ));
         let uri = crate::soundcloud::playlist_uri(424244);
         assert!(app.soundcloud_pages[&uri].content.get().is_some());
-        app.expire_soundcloud_session(app.soundcloud_request.wrapping_add(1));
+        app.expire_soundcloud_session(app.soundcloud_request.current().wrapping_add(1));
         assert!(app.can_like_soundcloud());
-        app.expire_soundcloud_session(app.soundcloud_request);
+        app.expire_soundcloud_session(app.soundcloud_request.current());
         assert!(app.soundcloud_account == Account::Profile(user));
         assert!(app.soundcloud_reconnect);
         assert!(matches!(&app.dialog, Some(Dialog::SoundCloudConnect(draft)) if draft.busy));
@@ -1076,10 +1076,10 @@ mod tests {
             match change {
                 0 => app.accept_soundcloud_account(
                     Account::Profile(app.soundcloud_account.user().unwrap().clone()),
-                    app.soundcloud_request,
+                    app.soundcloud_request.current(),
                 ),
                 1 => app.apply(Action::DisconnectSoundCloud, &egui::Context::default()),
-                _ => app.expire_soundcloud_session(app.soundcloud_request),
+                _ => app.expire_soundcloud_session(app.soundcloud_request.current()),
             }
             let fresh = resolved_generation(app.backend.take_hybrid_commands());
             assert_ne!(old, fresh);
@@ -1132,10 +1132,10 @@ mod tests {
             match change {
                 0 => app.accept_soundcloud_account(
                     Account::Profile(app.soundcloud_account.user().unwrap().clone()),
-                    app.soundcloud_request,
+                    app.soundcloud_request.current(),
                 ),
                 1 => app.apply(Action::DisconnectSoundCloud, &egui::Context::default()),
-                _ => app.expire_soundcloud_session(app.soundcloud_request),
+                _ => app.expire_soundcloud_session(app.soundcloud_request.current()),
             }
             assert!(app.pending_soundcloud_adds.is_empty());
             app.soundcloud_playlist_add_finished(
@@ -1216,10 +1216,10 @@ mod tests {
         };
         assert!(draft.busy);
         assert!(draft.token.is_empty());
-        let request = app.soundcloud_request;
+        let request = app.soundcloud_request.current();
         app.apply(Action::CloseDialog, &ctx);
         assert!(app.dialog.is_none());
-        assert!(app.soundcloud_request > request);
+        assert!(app.soundcloud_request.current() > request);
         // A result already queued by the backend cannot undo the cancellation.
         let stale = app.soundcloud_account.clone();
         app.accept_soundcloud_account(Account::Disconnected, request);
@@ -1244,7 +1244,7 @@ mod tests {
                 ..Default::default()
             },
         ));
-        app.accept_soundcloud_account(account, app.soundcloud_request);
+        app.accept_soundcloud_account(account, app.soundcloud_request.current());
         assert!(app.dialog.is_none());
         assert_eq!(
             app.toasts.last().unwrap().message,
