@@ -129,8 +129,7 @@ desktop theme: Siphon's colours follow while the music keeps playing.
 New installations already use Follow system. Updating keeps your previous
 theme choice.
 
-For your own colours or a manual installation, see
-[custom themes and Omarchy setup](/settings-and-files/#custom-themes).
+For your own colours, see [custom themes](/settings-and-files/#custom-themes).
 
 ## If song titles show empty boxes
 

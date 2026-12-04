@@ -7907,7 +7907,7 @@ mod tests {
     }
 
     #[test]
-    fn home_json_hides_only_the_chosen_recommendation_shelves() {
+    fn home_json_hides_only_the_chosen_made_for_you_shelves() {
         let (ctx, mut app) = accessible_app("home-json-visibility");
         let view = crate::ui::home::show;
         for made_for_you in [true, false] {
@@ -7921,7 +7921,7 @@ mod tests {
             for (label, expected) in [
                 ("Made for you", made_for_you),
                 ("Your top mixes", made_for_you),
-                // New releases come with the recommendations, from every source.
+                // The other shelves stay, whatever `made_for_you` says.
                 ("Liked Songs", true),
                 ("Recently played", true),
                 ("Your top artists", true),
