@@ -150,6 +150,19 @@ not consume a queue row or restore an older queue saved on this computer.
    skipped and removed, as if you had pressed Next down to it. The rows
    below it stay, and the playlist keeps going afterwards.
 
+   Only the chosen song starts. On this computer the rows above it are
+   taken out of the player's upcoming tracks one at a time, each by its
+   position and song, and then a single Next plays the chosen one, so none
+   of the skipped songs loads, plays for a moment or counts as played. The
+   queue this computer owns for mixed playback moves straight to the chosen
+   entry the same way. Another device, Soloist included, gets one Next per
+   skipped row, the only skip Spotify's API offers.
+
+   On this computer the click is acted on only while the list follows the
+   song actually playing. A list that names another song as playing, such
+   as one restored at close or answered before a skip, would take out the
+   wrong rows: the click then asks for the live queue and plays nothing.
+
 6. **Starting a playlist or album keeps your songs.** The rows underneath
    change to the new collection; your songs stay under **Playing next**
    and play before the collection continues. If you queue an album and then

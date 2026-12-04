@@ -7243,6 +7243,11 @@ impl App {
     /// songs queued after the chosen one stay intact. Loading the queue's
     /// rows as a fresh list instead used to take seconds, threw the
     /// context away, and left Spotify's copy of the queue to reappear.
+    ///
+    /// On this computer the rows above are taken out of the player's next
+    /// tracks and one Next starts the chosen song, so none of the songs
+    /// passed over starts to load or counts as played. Another device takes
+    /// one Next per row, the only skip Spotify's API offers.
     fn play_queue_item(&mut self, index: usize, uri: String) {
         if self.resume_only() {
             // Nothing is playing anywhere, so there is no live queue to
@@ -7265,22 +7270,55 @@ impl App {
             self.play_request(PlayRequest::tracks(uris).starting_at_index(index), false);
             return;
         }
+        let local = matches!(self.target(), Target::Local);
+        let current = self.current_track_uri();
+        // A row at the top holding the song already playing is that song's
+        // passed occurrence (rule 3), shown to no one and skipped by no one.
+        let lead = self.stale_queue_lead();
+        if local {
+            // The player's next tracks follow the song it plays. Rows that
+            // follow another song, as a restored or stale list does, would
+            // take out the wrong songs: ask for the live queue instead.
+            let follows = self.queue.get().is_some_and(|queue| {
+                lead > 0
+                    || current.as_deref().is_some_and(|current| {
+                        queue
+                            .currently_playing
+                            .as_ref()
+                            .is_some_and(|item| item.uri() == current)
+                    })
+            });
+            if !follows {
+                self.refresh_queue(true);
+                return;
+            }
+        }
         let mut skips = index + 1;
+        let mut skipped: Vec<String> = Vec::new();
         let mut consumed: Vec<String> = Vec::new();
         if let Loadable::Loaded(queue) = &mut self.queue {
             // The click names a song; if the rows shifted under the
             // pointer, the song wins over the row number.
             let position = match queue.queue.get(index) {
-                Some(item) if item.uri() == uri => Some(index),
-                _ => queue.queue.iter().position(|item| item.uri() == uri),
+                Some(item) if index >= lead && item.uri() == uri => Some(index),
+                _ => queue
+                    .queue
+                    .iter()
+                    .skip(lead)
+                    .position(|item| item.uri() == uri)
+                    .map(|position| position + lead),
             };
             let Some(position) = position else {
                 self.refresh_queue(true);
                 return;
             };
-            skips = position + 1;
+            skips = position + 1 - lead;
             let mut items: Vec<_> = queue.queue.drain(..=position).collect();
             let chosen = items.pop().expect("the chosen row was just drained");
+            skipped = items[lead..]
+                .iter()
+                .map(|item| item.uri().to_string())
+                .collect();
             consumed = items.iter().map(|item| item.uri().to_string()).collect();
             consumed.push(chosen.uri().to_string());
             queue.currently_playing = Some(chosen);
@@ -7296,9 +7334,13 @@ impl App {
         self.optimistic_playing = Some((true, Instant::now()));
         match self.target() {
             Target::Local => {
-                for _ in 0..skips {
-                    self.backend.player(PlayerCommand::Next);
+                // Each removal takes the player's first next track, which is
+                // the next row passed over; one Next then plays the chosen.
+                for uri in skipped {
+                    self.backend
+                        .player(PlayerCommand::RemoveNextTrack { index: 0, uri });
                 }
+                self.backend.player(PlayerCommand::Next);
             }
             Target::Remote(device_id) => {
                 // With nothing to act on, one call earns the "pick
@@ -20791,6 +20833,91 @@ mod tests {
             "hand-queued songs consumed by the jump are let go"
         );
         assert!(app.play_pending("spotify:track:c"));
+    }
+
+    /// On this computer the rows above a chosen one are taken out of the
+    /// player's next tracks and one Next plays it, so none of them starts,
+    /// loads or counts as played on the way (#1316).
+    #[test]
+    fn a_chosen_queue_row_on_this_computer_starts_one_song_not_every_one_above_it() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.local_ready = true;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "spotify:track:a".into(),
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        app.queue = loaded_queue(
+            "spotify:track:a",
+            &[
+                "spotify:track:b",
+                "spotify:track:c",
+                "spotify:track:d",
+                "spotify:track:e",
+            ],
+        );
+        assert!(matches!(app.target(), Target::Local));
+        app.backend.take_player_commands();
+        app.apply(
+            Action::PlayFromRow {
+                context: RowContext::Queue,
+                uri: "spotify:track:d".into(),
+                index: 2,
+            },
+            &ctx,
+        );
+        assert_eq!(
+            app.backend.take_player_commands(),
+            vec![
+                PlayerCommand::RemoveNextTrack {
+                    index: 0,
+                    uri: "spotify:track:b".into(),
+                },
+                PlayerCommand::RemoveNextTrack {
+                    index: 0,
+                    uri: "spotify:track:c".into(),
+                },
+                PlayerCommand::Next,
+            ]
+        );
+        let (current, next) = queue_uris(&app);
+        assert_eq!(current.as_deref(), Some("spotify:track:d"));
+        assert_eq!(next, vec!["spotify:track:e"]);
+        assert!(app.play_pending("spotify:track:d"));
+        app.backend.shutdown();
+    }
+
+    /// A list that does not follow the song this computer plays, such as
+    /// one restored at close or answered before a skip, names the wrong
+    /// rows to take out. The click asks for the live queue and plays nothing.
+    #[test]
+    fn a_queue_click_on_rows_that_do_not_follow_the_playing_song_sends_nothing() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.local_ready = true;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "spotify:track:a".into(),
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        app.queue = loaded_queue("spotify:track:old", &["spotify:track:b", "spotify:track:c"]);
+        assert!(matches!(app.target(), Target::Local));
+        app.backend.take_player_commands();
+        app.apply(
+            Action::PlayFromRow {
+                context: RowContext::Queue,
+                uri: "spotify:track:c".into(),
+                index: 1,
+            },
+            &ctx,
+        );
+        assert!(app.backend.take_player_commands().is_empty());
+        let (current, next) = queue_uris(&app);
+        assert_eq!(current.as_deref(), Some("spotify:track:old"));
+        assert_eq!(next, vec!["spotify:track:b", "spotify:track:c"]);
+        assert!(!app.play_pending("spotify:track:c"));
+        app.backend.shutdown();
     }
 
     /// The click names a song: when the rows have shifted under the
@@ -36279,6 +36406,48 @@ mod tests {
         app.apply(Action::Previous, &ctx);
         assert_eq!(app.now_playing().unwrap().uri, "soundcloud:track:9");
         app.apply(Action::ClearQueue, &ctx);
+        assert!(app.manual_queue.is_empty());
+        app.backend.shutdown();
+    }
+
+    /// Rule 5 in the queue this computer owns: a jump moves the queue past
+    /// the rows above without loading any of them; only the chosen entry
+    /// is handed to the player.
+    #[test]
+    fn a_hybrid_queue_jump_loads_only_the_chosen_entry() {
+        let mut app = hybrid_fixture();
+        let ctx = egui::Context::default();
+        start_hybrid_fixture(&mut app);
+        app.apply(
+            Action::QueueMany {
+                songs: vec![
+                    ("soundcloud:track:9".into(), "Nine".into()),
+                    ("spotify:track:z".into(), "Zed".into()),
+                    ("soundcloud:track:8".into(), "Eight".into()),
+                ],
+            },
+            &ctx,
+        );
+        app.backend.take_hybrid_commands();
+        app.apply(
+            Action::PlayFromRow {
+                context: RowContext::Queue,
+                uri: "soundcloud:track:8".into(),
+                index: 2,
+            },
+            &ctx,
+        );
+        let loads: Vec<String> = app
+            .backend
+            .take_hybrid_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                crate::backend::HybridCommand::Load { track, .. } => Some(track.uri),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loads, ["soundcloud:track:8"]);
+        assert_eq!(app.now_playing().unwrap().uri, "soundcloud:track:8");
         assert!(app.manual_queue.is_empty());
         app.backend.shutdown();
     }
