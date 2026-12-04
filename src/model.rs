@@ -1085,6 +1085,9 @@ pub struct PlaylistPage {
     pub tail_checked: bool,
     /// Whether this generation's disk cache read has finished.
     pub cache_checked: bool,
+    /// The generation whose disk cache read was asked for. A playlist that
+    /// never loads is opened again and again; its cache is read once.
+    pub cache_requested: Option<u64>,
     /// The Spotify offset through which this snapshot is saved on disk.
     pub cache_saved_through: Option<u32>,
     pub cache_saved_total: Option<u32>,

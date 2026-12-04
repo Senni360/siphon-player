@@ -396,6 +396,9 @@ pub struct App {
     /// The requests a run without a live registration would have sent.
     #[cfg(test)]
     autostart_sent: Vec<crate::backend::AutostartRequest>,
+    /// The playlist disk cache reads asked for, by id and generation.
+    #[cfg(test)]
+    playlist_cache_reads: Vec<(String, u64)>,
     /// Whether the tray menu last offered Pause rather than Play.
     tray_playing: bool,
     /// The system's power and session state.
@@ -1199,6 +1202,8 @@ impl App {
             autostart_live: options.autostart,
             #[cfg(test)]
             autostart_sent: Vec::new(),
+            #[cfg(test)]
+            playlist_cache_reads: Vec::new(),
             tray_playing: false,
             power,
             follows_reachability: cfg!(target_os = "macos"),
@@ -1648,6 +1653,13 @@ impl App {
         if !self.autostart_busy && self.autostart_wanted.is_none() {
             self.send_autostart(crate::backend::AutostartRequest::Read);
         }
+    }
+
+    fn read_playlist_cache(&mut self, id: String, generation: u64) {
+        #[cfg(test)]
+        self.playlist_cache_reads.push((id.clone(), generation));
+        self.backend
+            .send(Command::LoadPlaylistCache { id, generation });
     }
 
     fn send_autostart(&mut self, request: crate::backend::AutostartRequest) {
@@ -6074,11 +6086,12 @@ impl App {
                         });
                     }
                     // Disk progress is adopted only if Spotify's snapshot
-                    // still matches.
-                    self.backend.send(Command::LoadPlaylistCache {
-                        id: id.clone(),
-                        generation,
-                    });
+                    // still matches. It is read once per generation: a
+                    // playlist that never loads is asked for on every pass.
+                    if !page.cache_checked && page.cache_requested != Some(generation) {
+                        page.cache_requested = Some(generation);
+                        self.read_playlist_cache(id.clone(), generation);
+                    }
                 }
                 if self.network_reachable {
                     self.request_contains(vec![format!("spotify:playlist:{id}")]);
@@ -34816,6 +34829,42 @@ mod tests {
             Loadable::NotLoaded
         );
         assert!(!app.playlist_pages["offline_playlist"].items.loading);
+    }
+
+    /// A playlist whose rows never arrive is asked for again on every pass;
+    /// its disk cache is read once per generation, not on every pass.
+    #[test]
+    fn a_playlist_that_never_loads_reads_its_disk_cache_once() {
+        let mut app = headless_app();
+        app.auth = AuthStatus::Connected {
+            username: "listener".into(),
+        };
+        let id = "never_loads".to_string();
+        app.network_reachable = false;
+        for _ in 0..3 {
+            app.ensure_loaded(Page::Playlist(id.clone()));
+        }
+        let generation = app.playlist_pages[&id].generation;
+        assert_eq!(app.playlist_cache_reads, vec![(id.clone(), generation)]);
+        // Online, each failed read of the rows asks again; the cache does not.
+        app.network_reachable = true;
+        for _ in 0..3 {
+            app.ensure_loaded(Page::Playlist(id.clone()));
+            let page = app.playlist_pages.get_mut(&id).unwrap();
+            page.items.loading = false;
+            page.playlist = Loadable::NotLoaded;
+        }
+        assert_eq!(app.backend.take_playlist_item_requests().len(), 3);
+        assert_eq!(app.playlist_cache_reads.len(), 1);
+        // A new generation reads its own cache once.
+        app.playlist_pages.get_mut(&id).unwrap().generation = generation + 1;
+        app.ensure_loaded(Page::Playlist(id.clone()));
+        app.ensure_loaded(Page::Playlist(id.clone()));
+        assert_eq!(
+            app.playlist_cache_reads,
+            vec![(id.clone(), generation), (id, generation + 1)]
+        );
+        app.backend.shutdown();
     }
 
     #[test]
