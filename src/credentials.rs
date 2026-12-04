@@ -391,11 +391,16 @@ impl<S: ProtectedStore, N: ProtectedStore> SealedStore<S, N> {
 #[cfg(any(windows, test))]
 impl<S: ProtectedStore, N: ProtectedStore> ProtectedStore for SealedStore<S, N> {
     fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
-        if let Some(secret) = self.sealed.read(key)? {
-            return Ok(Some(secret));
-        }
-        let Some(secret) = self.find_old(key)? else {
-            return Ok(None);
+        let sealed_error = match self.sealed.read(key) {
+            Ok(Some(secret)) => return Ok(Some(secret)),
+            Ok(None) => None,
+            Err(Error::Invalid) => Some(Error::Invalid),
+            Err(error) => return Err(error),
+        };
+        let secret = match self.find_old(key) {
+            Ok(Some(secret)) => secret,
+            Ok(None) => return sealed_error.map_or(Ok(None), Err),
+            Err(error) => return Err(sealed_error.unwrap_or(error)),
         };
         let imported = self.sealed.write(key, &secret).and_then(|()| {
             if self.sealed.read(key)?.as_deref() == Some(secret.as_slice()) {
@@ -412,7 +417,9 @@ impl<S: ProtectedStore, N: ProtectedStore> ProtectedStore for SealedStore<S, N> 
             Err(error) => {
                 // Credential Manager keeps the grant, and the next read tries again.
                 log::warn!("could not import a grant from Credential Manager: {error:?}");
-                let _ = self.sealed.delete(key);
+                if sealed_error.is_none() {
+                    let _ = self.sealed.delete(key);
+                }
             }
         }
         Ok(Some(secret))
@@ -2298,6 +2305,36 @@ mod tests {
         s.f.fake.lock().unwrap().read_error = Some(Error::Locked);
         s.legacy.lock().unwrap().read_error = Some(Error::Locked);
         assert!(s.store().lease(Slot::Shared).load().await.unwrap().grant == Some(grant));
+    }
+
+    /// A corrupt or undecryptable sealed file falls back to Credential Manager
+    /// if a valid older entry is still there, and overwrites the bad file.
+    #[tokio::test]
+    async fn a_corrupt_sealed_file_falls_back_to_a_credential_manager_grant() {
+        let s = Sealed::new();
+        let grant = web("dummy-personal-client");
+        let bytes = serde_json::to_vec(&Record {
+            version: 1,
+            slot: Slot::Personal,
+            grant: grant.clone(),
+        })
+        .unwrap();
+        let key = s.f.store.lease(Slot::Personal).key();
+        let path = s.path(Slot::Personal);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"corrupt sealed file").unwrap();
+
+        // Without a Credential Manager entry, the invalid sealed error stands.
+        assert_eq!(
+            s.store().lease(Slot::Personal).load().await.err(),
+            Some(Error::Invalid)
+        );
+
+        // With an older Credential Manager entry, the import recovers and heals the sealed file.
+        s.f.fake.lock().unwrap().values.insert(key, bytes);
+        assert!(s.store().lease(Slot::Personal).load().await.unwrap().grant == Some(grant.clone()));
+        assert!(s.native_is_empty());
+        assert!(s.store().lease(Slot::Personal).load().await.unwrap().grant == Some(grant));
     }
 
     /// Grants older versions saved in Credential Manager, under either
