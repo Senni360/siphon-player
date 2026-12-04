@@ -11180,8 +11180,6 @@ impl App {
         }
     }
 
-    /// `settle` is false while the slider is still moving: the level is heard
-    /// at once, and Spotify is told where it ended up on release.
     /// Whether the playing device takes volume changes from Siphon.
     /// Spotify refuses them for some remote devices, so the controls are
     /// disabled for those rather than failing when used.
@@ -11189,6 +11187,8 @@ impl App {
         self.now_playing().is_none_or(|now| now.can_set_volume)
     }
 
+    /// `settle` is false while the slider is still moving: the level is heard
+    /// at once, and Spotify is told where it ended up on release.
     fn set_volume(&mut self, percent: u8, settle: bool) {
         let percent = percent.min(100);
         match self.target() {
@@ -12551,7 +12551,9 @@ impl App {
             Action::SaveMixedPlaylist { .. }
             | Action::DuplicateMixedPlaylist(_)
             | Action::ImportMixedPlaylist(_) => {
-                unreachable!("local playlist actions are applied by the source adapter")
+                // The source adapter applies these before this match; one
+                // reaching it is a bug, logged rather than aborting playback.
+                log::error!("a local playlist action reached the general dispatcher");
             }
             Action::Open(page) => self.open(page),
             Action::Live(action) => {
