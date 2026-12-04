@@ -1,7 +1,7 @@
 //! Catalogue reads over the streaming session, shaped as the Web API answers
 //! them. The session speaks the protocol Spotify's own clients use, which has
 //! no per-app quota, so a playlist someone else owns opens without waiting on
-//! the shared app's rate limit.
+//! the rate limit of the listener's own Spotify app.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -1148,7 +1148,7 @@ fn rootlist_answer_page(
 /// The account's playlist library, as the Web API's list of the account's
 /// playlists gives it: every playlist it saved or follows, Spotify's own
 /// among them, in the order Spotify keeps them, read from the rootlist
-/// without the shared app's quota (#698, #816). The rootlist names each
+/// without spending the personal app's quota (#698, #816). The rootlist names each
 /// owner by id only, so their display names come from their profiles, as
 /// for a playlist header read here; a name that does not arrive in time
 /// leaves the id showing, as the header read does.
@@ -3416,7 +3416,7 @@ mod tests {
     /// A song Spotify withholds for legal reasons, an episode blocked in
     /// the account's country, is likewise a row without one: the Web API
     /// answers `null` for it, and a page that fell back there on its
-    /// account would land on the shared app's quota at every open.
+    /// account would spend the personal app's quota at every open.
     #[test]
     fn a_song_spotify_withholds_leaves_its_row_empty() {
         let playables = answers(
