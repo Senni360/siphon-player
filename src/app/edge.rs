@@ -40,6 +40,10 @@ pub struct Edge {
     sent: Option<(u64, u64)>,
     /// When the snapshot was last looked at.
     looked: Option<Instant>,
+    /// A pass came while the last look was too recent: the next pass is
+    /// asked for once `LOOK` has passed, so a change made while idle is not
+    /// left for the presence heartbeat.
+    pending_look: bool,
     /// When local files were last searched for.
     scanned: Option<Instant>,
     /// Upload keys already handed over, so the same file waits only once.
@@ -109,8 +113,10 @@ impl App {
             .looked
             .is_some_and(|looked| looked.elapsed() < LOOK)
         {
+            self.edge.pending_look = true;
             return;
         }
+        self.edge.pending_look = false;
         self.edge.looked = Some(Instant::now());
         let (playlists, queue) = self.edge_documents();
         let signature = (edge_signature(&playlists), edge_signature(&queue));
@@ -142,6 +148,25 @@ impl App {
         }
     }
 
+    /// How soon `edge_tick` has work again: a look it put off, or a change
+    /// waiting to settle. `None` when nothing waits, so an idle app with a
+    /// linked phone asks for no wakeups of its own.
+    pub(super) fn edge_next_pass(&self) -> Option<Duration> {
+        if !self.settings.phone_linked || !self.phone.started || self.edge.enabled != Some(true) {
+            return None;
+        }
+        let look_left = self.edge.looked.map_or(Duration::ZERO, |looked| {
+            LOOK.saturating_sub(looked.elapsed())
+        });
+        // A settled change is written by a look, so it waits for both.
+        let dirty_left = self
+            .edge
+            .dirty
+            .map(|dirty| SETTLE.saturating_sub(dirty.elapsed()).max(look_left));
+        let look = self.edge.pending_look.then_some(look_left);
+        [dirty_left, look].into_iter().flatten().min()
+    }
+
     /// Forgets everything the backend held for a connection that is now off,
     /// so turning it on again offers the vault, the uploads and both
     /// documents from scratch.
@@ -153,6 +178,7 @@ impl App {
         self.edge.queued.clear();
         self.edge.scanned = None;
         self.edge.looked = None;
+        self.edge.pending_look = false;
         self.edge.looked_signature = None;
         self.edge.sent = None;
         self.edge.dirty = Some(Instant::now() - SETTLE);
@@ -419,6 +445,95 @@ mod tests {
         assert_eq!(app.edge.enabled, Some(true));
         assert_eq!(app.edge.vault, Some(true));
         assert_eq!(app.edge.uploads, Some(true));
+        app.backend.shutdown();
+    }
+
+    fn linked_app(name: &str) -> App {
+        let mut app = crate::app::tests::test_app(name);
+        app.settings.phone_linked = true;
+        app.phone.started = true;
+        app.settings.edge_enabled = true;
+        app
+    }
+
+    /// A change waits `SETTLE` to be written, and that wait asks for a pass:
+    /// the idle app no longer spins, so nothing else would come in time.
+    #[test]
+    fn a_change_asks_for_a_pass_when_it_settles_and_none_after_it_is_written() {
+        let mut app = linked_app("edge-next-pass-settle");
+        assert_eq!(
+            app.edge_next_pass(),
+            None,
+            "nothing runs before the first tick"
+        );
+        app.edge_tick();
+        assert!(
+            app.edge.dirty.is_some(),
+            "the first look finds new documents"
+        );
+        let due = app.edge_next_pass().expect("the change waits to settle");
+        assert!(due > LOOK && due <= SETTLE, "{due:?}");
+        // Let the change settle and the look come due, as time would.
+        app.edge.dirty = Some(Instant::now() - SETTLE);
+        app.edge.looked = Some(Instant::now() - LOOK);
+        assert_eq!(app.edge_next_pass(), Some(Duration::ZERO));
+        app.edge_tick();
+        assert!(app.edge.dirty.is_none(), "the settled change was written");
+        assert!(app.edge.sent.is_some());
+        assert_eq!(
+            app.edge_next_pass(),
+            None,
+            "a written snapshot needs no wakeups"
+        );
+        app.backend.shutdown();
+    }
+
+    /// A pass that comes while the last look is too recent is not lost: it
+    /// asks for one more pass once `LOOK` has passed, and only that one.
+    #[test]
+    fn a_pass_too_soon_after_a_look_asks_for_one_when_the_look_is_due() {
+        let mut app = linked_app("edge-next-pass-look");
+        app.edge_tick();
+        app.edge.dirty = Some(Instant::now() - SETTLE);
+        app.edge.looked = Some(Instant::now() - LOOK);
+        app.edge_tick();
+        assert_eq!(app.edge_next_pass(), None, "steady state asks for nothing");
+        app.edge_tick();
+        assert!(app.edge.pending_look);
+        let due = app
+            .edge_next_pass()
+            .expect("the put-off look asks for a pass");
+        assert!(due <= LOOK, "{due:?}");
+        app.edge.looked = Some(Instant::now() - LOOK);
+        app.edge_tick();
+        assert!(!app.edge.pending_look);
+        assert_eq!(
+            app.edge_next_pass(),
+            None,
+            "the look ran and found nothing new"
+        );
+        app.backend.shutdown();
+    }
+
+    /// Without a linked, started phone and the connection on, the edge never
+    /// asks for a pass.
+    #[test]
+    fn an_unlinked_or_switched_off_edge_asks_for_no_pass() {
+        let mut app = linked_app("edge-next-pass-off");
+        app.edge_tick();
+        app.edge.pending_look = true;
+        assert!(app.edge_next_pass().is_some());
+        app.settings.edge_enabled = false;
+        app.edge_tick();
+        assert!(
+            !app.edge.pending_look,
+            "switching off forgets the put-off look"
+        );
+        assert_eq!(app.edge_next_pass(), None);
+        app.settings.edge_enabled = true;
+        app.edge_tick();
+        app.settings.phone_linked = false;
+        assert_eq!(app.edge_next_pass(), None);
         app.backend.shutdown();
     }
 

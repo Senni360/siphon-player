@@ -14768,8 +14768,8 @@ impl App {
         }
     }
 
-    /// The soonest that playback, a pending play or polling needs the logic
-    /// to run again, if any of them does.
+    /// The soonest that playback, a pending play, polling or the edge's copy
+    /// of the library and queue needs the logic to run again, if any does.
     fn next_pass(&self) -> Option<Duration> {
         let playing = self
             .now_playing()
@@ -14781,7 +14781,11 @@ impl App {
         let polling = self
             .is_connected()
             .then(|| self.connected_repaint_interval());
-        [playing, pending, polling].into_iter().flatten().min()
+        let edge = self.edge_next_pass();
+        [playing, pending, polling, edge]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     /// How long the headless loop may sleep after this tick: until the next
