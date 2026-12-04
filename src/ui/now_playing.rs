@@ -626,7 +626,7 @@ fn side_panel(app: &mut App, ui: &mut Ui, rect: Rect, uri: &str, position_ms: u3
             if *candidate == Tab::Credits && app.credits.get(uri).is_none() {
                 app.actions.push(Action::RequestCredits(uri.to_owned()));
             }
-            if *candidate == Tab::Lyrics && app.lyrics_uri.as_deref() != Some(uri) {
+            if *candidate == Tab::Lyrics && app.lyrics.uri.as_deref() != Some(uri) {
                 // The tab asks for its own words: the side panel may never
                 // have been opened, and it is what used to load them.
                 app.actions.push(Action::RequestLyrics);
@@ -814,14 +814,14 @@ fn up_next(app: &mut App, ui: &mut Ui) {
 
 fn lyrics(app: &mut App, ui: &mut Ui, uri: &str, position_ms: u32) {
     let locale = app.locale;
-    let ours = app.lyrics_uri.as_deref() == Some(uri);
+    let ours = app.lyrics.uri.as_deref() == Some(uri);
     if !ours {
         // The tab is open on a song whose words were never asked for. It
         // follows the song by itself, and only this view knows that is the
         // open tab (the flag lives with the widget, not the app).
         app.actions.push(Action::RequestLyrics);
     }
-    match (&app.lyrics, ours) {
+    match (&app.lyrics.loaded, ours) {
         (Loadable::Loaded(Some(lyrics)), true) if lyrics.instrumental => {
             theme::text(
                 ui,

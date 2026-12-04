@@ -1763,7 +1763,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             | "lyrics-instrumental"
             | "lyrics-no-playback" => {
                 app.show_lyrics_panel = true;
-                app.lyrics_following = false;
+                app.lyrics.following = false;
                 let lyrics = match surface {
                     "lyrics-empty" => Loadable::Loaded(None),
                     "lyrics-loading" => Loadable::Loading,
@@ -2063,7 +2063,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
             }
             "lyrics" | "lyrics-fullscreen" => {
                 app.install_demo_lyrics(Loadable::Loaded(Some(sample_lyrics())));
-                app.lyrics_following = true;
+                app.lyrics.following = true;
                 app.show_lyrics_panel = true;
                 if surface == "lyrics-fullscreen" {
                     app.actions.push(Action::SetLyricsFullscreen(true));
@@ -2075,9 +2075,9 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 let mut lyrics = sample_lyrics();
                 lyrics.instrumental = surface == "lyrics-fullscreen-instrumental";
                 app.install_demo_lyrics(Loadable::Loaded(Some(lyrics)));
-                app.lyrics_following = true;
+                app.lyrics.following = true;
                 app.show_lyrics_panel = true;
-                app.lyrics_fullscreen = Some(false);
+                app.lyrics.fullscreen = Some(false);
             }
             // Emoji in titles, artists, playlist names and lyrics: joined
             // sequences, skin tones, flags and keycaps. Give it after
@@ -2132,7 +2132,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 if let Some(Dialog::CreatePlaylist { name, .. }) = &mut app.dialog {
                     *name = "Autumn drives 🍂🚗".into();
                 }
-                if let Loadable::Loaded(Some(lyrics)) = &mut app.lyrics {
+                if let Loadable::Loaded(Some(lyrics)) = &mut app.lyrics.loaded {
                     let marks = ["🌃", "🪟", "📻", "🛣️", "⛽", "🗺️", "🌌", "🥰"];
                     for (line, mark) in lyrics.lines.iter_mut().zip(marks.iter().cycle()) {
                         line.text = format!("{} {mark}", line.text);
@@ -3384,7 +3384,7 @@ mod tests {
             app.locale = locale;
             app.show_lyrics_panel = true;
             app.install_demo_lyrics(Loadable::Loaded(Some(sample_lyrics())));
-            app.lyrics_following = false;
+            app.lyrics.following = false;
             accessible_frame(&ctx, &mut app, vec![]);
             let tree = accessible_frame(&ctx, &mut app, vec![]);
             let follow =
@@ -3394,7 +3394,7 @@ mod tests {
                 &mut app,
                 vec![accessible_action(follow, AccessibleAction::Click, None)],
             );
-            assert!(app.lyrics_following);
+            assert!(app.lyrics.following);
             let tree = accessible_frame(&ctx, &mut app, vec![]);
             let expand =
                 accessible_node(&tree, &gettext(locale, "Full screen lyrics"), Role::Button);
@@ -3403,8 +3403,8 @@ mod tests {
                 &mut app,
                 vec![accessible_action(expand, AccessibleAction::Click, None)],
             );
-            assert!(app.lyrics_fullscreen.is_some());
-            app.lyrics_following = false;
+            assert!(app.lyrics.fullscreen.is_some());
+            app.lyrics.following = false;
             let tree = accessible_frame(&ctx, &mut app, vec![]);
             let follow =
                 accessible_node(&tree, &pgettext(locale, "lyrics", "Follow"), Role::Button);
@@ -3413,7 +3413,7 @@ mod tests {
                 &mut app,
                 vec![accessible_action(follow, AccessibleAction::Click, None)],
             );
-            assert!(app.lyrics_following);
+            assert!(app.lyrics.following);
             let tree = accessible_frame(&ctx, &mut app, vec![]);
             let leave = accessible_node(
                 &tree,
@@ -3425,9 +3425,9 @@ mod tests {
                 &mut app,
                 vec![accessible_action(leave, AccessibleAction::Click, None)],
             );
-            assert!(app.lyrics_fullscreen.is_none());
+            assert!(app.lyrics.fullscreen.is_none());
             for fullscreen in [false, true] {
-                app.lyrics_fullscreen = fullscreen.then_some(false);
+                app.lyrics.fullscreen = fullscreen.then_some(false);
                 app.install_demo_lyrics(Loadable::Failed("fixture failure".into()));
                 let tree = accessible_frame(&ctx, &mut app, vec![]);
                 let retry = accessible_node(&tree, &gettext(locale, "Try again"), Role::Button);
@@ -3437,9 +3437,9 @@ mod tests {
                     vec![accessible_action(retry, AccessibleAction::Click, None)],
                 );
                 // Offline retries finish without contacting a lyrics provider.
-                assert!(matches!(app.lyrics, Loadable::Loaded(None)));
+                assert!(matches!(app.lyrics.loaded, Loadable::Loaded(None)));
             }
-            app.lyrics_fullscreen = None;
+            app.lyrics.fullscreen = None;
             let tree = accessible_frame(&ctx, &mut app, vec![]);
             let close = accessible_node(&tree, &gettext(locale, "Close"), Role::Button);
             accessible_frame(
@@ -3461,7 +3461,7 @@ mod tests {
             app.locale = locale;
             app.show_lyrics_panel = true;
             for fullscreen in [false, true] {
-                app.lyrics_fullscreen = fullscreen.then_some(false);
+                app.lyrics.fullscreen = fullscreen.then_some(false);
                 let view = |app: &mut App, ui: &mut egui::Ui| app.frame_ui(ui);
                 let mut instrumental = sample_lyrics();
                 instrumental.instrumental = true;
@@ -3497,7 +3497,7 @@ mod tests {
                     ),
                 ] {
                     app.install_demo_lyrics(state);
-                    app.lyrics_following = false;
+                    app.lyrics.following = false;
                     view_frame(&ctx, &mut app, vec![], view);
                     let painted = view_frame(&ctx, &mut app, vec![], view);
                     for message in messages {
@@ -8649,7 +8649,7 @@ mod tests {
         app.settings.queue_width = crate::theme::SIDE_PANEL_MIN_WIDTH;
         app.settings.lyrics_width = crate::theme::SIDE_PANEL_MIN_WIDTH;
         app.install_demo_lyrics(Loadable::Loaded(Some(sample_lyrics())));
-        app.lyrics_following = false;
+        app.lyrics.following = false;
 
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
@@ -8854,9 +8854,9 @@ mod tests {
         for fullscreen in [false, true] {
             let (ctx, mut app) = accessible_app(&format!("sung-line-{fullscreen}"));
             app.show_lyrics_panel = true;
-            app.lyrics_fullscreen = Some(fullscreen);
+            app.lyrics.fullscreen = Some(fullscreen);
             app.install_demo_lyrics(Loadable::Loaded(Some(sample_lyrics())));
-            app.lyrics_following = true;
+            app.lyrics.following = true;
             let remote = app.remote.as_mut().unwrap();
             remote.state.is_playing = false;
             remote.state.progress_ms = Some(106_000);
@@ -9018,9 +9018,9 @@ mod tests {
         app.attach(&ctx);
         populate(&mut app);
         app.show_lyrics_panel = true;
-        app.lyrics_fullscreen = Some(false);
+        app.lyrics.fullscreen = Some(false);
         app.install_demo_lyrics(Loadable::Loaded(Some(sample_lyrics())));
-        app.lyrics_following = false;
+        app.lyrics.following = false;
         let mut sizes = Vec::new();
         for (step, position) in [0, 41_000].into_iter().enumerate() {
             let remote = app.remote.as_mut().unwrap();
@@ -9312,9 +9312,9 @@ mod tests {
         app.install_demo_lyrics(Loadable::Loaded(Some(sample_lyrics())));
         app.show_lyrics_panel = true;
         frame(&ctx, &mut app);
-        app.lyrics_fullscreen = Some(false);
+        app.lyrics.fullscreen = Some(false);
         frame(&ctx, &mut app);
-        app.lyrics_fullscreen = None;
+        app.lyrics.fullscreen = None;
         app.show_lyrics_panel = false;
         for dialog in [
             Dialog::Shortcuts,
@@ -9358,7 +9358,7 @@ mod tests {
             frame(&ctx, &mut app);
         }
         assert!(!app.palette.dark);
-        app.lyrics_fullscreen = Some(false);
+        app.lyrics.fullscreen = Some(false);
         frame(&ctx, &mut app);
         app.backend.shutdown();
         let _ = std::fs::remove_dir_all(root);

@@ -45,8 +45,9 @@ use fastframe_now_playing::{
     Repeat as MediaRepeat, State as MediaState, Track as MediaTrack,
 };
 use state::{
-    AssumedContext, ForYouInputs, ForYouState, HeldUpdate, PendingRemoteVolume, PlaybackHolds,
-    ProxyState, QueueShufflePending, QueueSync, TrackConfirmation, TrackIntent, UpdateState,
+    AssumedContext, ForYouInputs, ForYouState, HeldUpdate, LyricsState, PendingRemoteVolume,
+    PlaybackHolds, ProxyState, QueueShufflePending, QueueSync, TrackConfirmation, TrackIntent,
+    UpdateState,
 };
 
 const REMOTE_POLL_ACTIVE: Duration = Duration::from_secs(4);
@@ -603,31 +604,15 @@ pub struct App {
     /// Bumped when the account changes, so an answer for the last one is
     /// dropped.
     friends_generation: Latest,
-    pub lyrics_fullscreen: Option<bool>,
-    pub lyrics_fullscreen_seen: bool,
-    lyrics_fullscreen_restoring: Option<bool>,
-    lyrics_restore_maximized: bool,
-    pub lyrics_backdrop: crate::images::LyricsBackdrop,
+    /// The lyrics shown, their request, and the panel and fullscreen state.
+    pub(crate) lyrics: LyricsState,
     pub softened_covers: crate::images::SoftenedCovers,
-    /// The track the lyrics below are for.
-    pub lyrics_uri: Option<String>,
-    /// `Loaded(None)` when no lyrics are available.
-    pub lyrics: Loadable<Option<crate::lyrics::Lyrics>>,
-    lyrics_request: Latest,
-    lyrics_query: Option<crate::lyrics::Query>,
     pub credits: crate::credits::State,
     /// BPM and key readings worked out on demand, by song. See
     /// [`crate::bpm_key`].
     pub bpm_key: crate::bpm_key::State,
     /// The readings remembered across launches.
     bpm_key_cache: crate::bpm_key::Cache,
-    /// Whether the panel follows the current line. Manual scrolling disables
-    /// it until Follow is used or the track changes.
-    pub lyrics_following: bool,
-    /// The line the panel last positioned itself for (`Some(None)` before
-    /// the first line), so it moves once per change; `None` until it has
-    /// positioned itself at all for this track.
-    pub lyrics_line_shown: Option<Option<usize>>,
     pub show_devices: bool,
     pub toasts: Vec<Toast>,
     pub downloads: crate::downloads::State,
@@ -657,9 +642,6 @@ pub struct App {
     /// session file, followed in each logic pass while that window is open,
     /// and given to the next one before it is made.
     pub window_geometry: fastframe_shell::window::Geometry,
-    /// The mode to return the window to when the app closed in
-    /// fullscreen lyrics.
-    session_lyrics_fullscreen_from: Option<crate::settings::WindowMode>,
     /// Where the open dialog drew itself, so its own layout can be held
     /// to the window it has to fit inside.
     pub dialog_rect: Option<egui::Rect>,
@@ -1251,21 +1233,11 @@ impl App {
             friends_in_flight: false,
             friends_fetched_at: None,
             friends_generation: Latest::new(),
-            lyrics_fullscreen: None,
-            lyrics_fullscreen_seen: false,
-            lyrics_fullscreen_restoring: None,
-            lyrics_restore_maximized: false,
-            lyrics_backdrop: Default::default(),
+            lyrics: LyricsState::new(session.lyrics_fullscreen_from),
             softened_covers: Default::default(),
-            lyrics_uri: None,
-            lyrics: Loadable::NotLoaded,
-            lyrics_request: Latest::new(),
-            lyrics_query: None,
             credits: Default::default(),
             bpm_key: Default::default(),
             bpm_key_cache,
-            lyrics_following: true,
-            lyrics_line_shown: None,
             show_devices: false,
             toasts: Vec::new(),
             downloads: crate::downloads::State::default(),
@@ -1286,7 +1258,6 @@ impl App {
                 position: session.window_pos,
                 maximized: session.window_maximized,
             },
-            session_lyrics_fullscreen_from: session.lyrics_fullscreen_from,
             dialog_rect: None,
             last_eviction: Instant::now(),
             frame_now: None,
@@ -1419,7 +1390,7 @@ impl App {
         // from is known, or on Windows, where only fullscreen lyrics make
         // the frameless main window full screen and nothing else could
         // leave it, it was an ordinary window.
-        let lyrics_left = self.session_lyrics_fullscreen_from.take();
+        let lyrics_left = self.lyrics.session_fullscreen_from.take();
         if self.settings.winamp_window {
             // The mini player sizes itself; the big window's geometry
             // waits here for its return. eframe may have restored the big
@@ -3977,7 +3948,7 @@ impl App {
             self.frame_now = None;
             self.ask_group_pick();
             self.on_now_playing_changed();
-            if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+            if self.show_lyrics_panel || self.lyrics.fullscreen.is_some() {
                 // Metadata can arrive without changing the URI or occurrence.
                 self.request_lyrics();
             }
@@ -4430,7 +4401,7 @@ impl App {
         {
             self.refresh_queue(true);
         }
-        if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+        if self.show_lyrics_panel || self.lyrics.fullscreen.is_some() {
             // Fullscreen shows lyrics without the panel flag when the
             // queue column is open; a track change must refresh them.
             self.request_lyrics();
@@ -4490,23 +4461,27 @@ impl App {
             album: now.album_name,
             duration_ms: now.duration_ms,
         };
-        if self.lyrics_uri.as_deref() == Some(now.uri.as_str())
-            && self.lyrics_query.as_ref() == Some(&query)
-            && (self.offline || !matches!(self.lyrics, Loadable::NotLoaded | Loadable::Failed(_)))
+        if self.lyrics.uri.as_deref() == Some(now.uri.as_str())
+            && self.lyrics.query.as_ref() == Some(&query)
+            && (self.offline
+                || !matches!(
+                    self.lyrics.loaded,
+                    Loadable::NotLoaded | Loadable::Failed(_)
+                ))
         {
             return;
         }
-        self.lyrics_uri = Some(now.uri.clone());
-        let request = self.lyrics_request.next();
-        self.lyrics_query = Some(query.clone());
-        self.lyrics_following = true;
-        self.lyrics_line_shown = None;
+        self.lyrics.uri = Some(now.uri.clone());
+        let request = self.lyrics.request.next();
+        self.lyrics.query = Some(query.clone());
+        self.lyrics.following = true;
+        self.lyrics.line_shown = None;
         if now.is_episode || !crate::lyrics::supports_uri(&now.uri) || self.offline {
             self.backend.send(Command::CancelLyrics);
-            self.lyrics = Loadable::Loaded(None);
+            self.lyrics.loaded = Loadable::Loaded(None);
             return;
         }
-        self.lyrics = Loadable::Loading;
+        self.lyrics.loaded = Loadable::Loading;
         let local_file = self.local_file(&now.uri).map(std::path::Path::to_path_buf);
         self.backend.send(Command::Lyrics(Box::new(LyricsRequest {
             request,
@@ -4522,8 +4497,8 @@ impl App {
         request: u64,
         result: Result<Option<crate::lyrics::Lyrics>, String>,
     ) {
-        if self.lyrics_request.is_current(request) && self.lyrics_uri.as_deref() == Some(uri) {
-            self.lyrics = match result {
+        if self.lyrics.request.is_current(request) && self.lyrics.uri.as_deref() == Some(uri) {
+            self.lyrics.loaded = match result {
                 Ok(found) => Loadable::Loaded(found),
                 Err(error) => Loadable::Failed(error),
             };
@@ -4531,17 +4506,17 @@ impl App {
     }
 
     fn clear_lyrics(&mut self) {
-        self.lyrics_request.invalidate();
-        self.lyrics_uri = None;
-        self.lyrics_query = None;
-        self.lyrics = Loadable::NotLoaded;
+        self.lyrics.request.invalidate();
+        self.lyrics.uri = None;
+        self.lyrics.query = None;
+        self.lyrics.loaded = Loadable::NotLoaded;
         self.backend.send(Command::CancelLyrics);
     }
 
     fn retry_missing_lyrics(&mut self) {
-        if !matches!(self.lyrics, Loadable::Loaded(Some(_))) {
+        if !matches!(self.lyrics.loaded, Loadable::Loaded(Some(_))) {
             self.clear_lyrics();
-            if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+            if self.show_lyrics_panel || self.lyrics.fullscreen.is_some() {
                 self.request_lyrics();
             }
         }
@@ -4551,7 +4526,7 @@ impl App {
         self.credits.clear();
         self.frame_now = None;
         self.clear_lyrics();
-        if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+        if self.show_lyrics_panel || self.lyrics.fullscreen.is_some() {
             self.request_lyrics();
         }
     }
@@ -4610,8 +4585,8 @@ impl App {
             self.track_cache.insert(id.clone(), track.clone());
         }
         self.install_demo_lyrics(lyrics);
-        self.lyrics_following = true;
-        self.lyrics_line_shown = None;
+        self.lyrics.following = true;
+        self.lyrics.line_shown = None;
     }
 
     /// Seed lyrics for the current demo song without changing its playback or
@@ -4620,9 +4595,9 @@ impl App {
     pub(crate) fn install_demo_lyrics(&mut self, lyrics: Loadable<Option<crate::lyrics::Lyrics>>) {
         self.frame_now = None;
         let now = self.now_playing();
-        self.lyrics_request.invalidate();
-        self.lyrics_uri = now.as_ref().map(|now| now.uri.clone());
-        self.lyrics_query = now.map(|now| crate::lyrics::Query {
+        self.lyrics.request.invalidate();
+        self.lyrics.uri = now.as_ref().map(|now| now.uri.clone());
+        self.lyrics.query = now.map(|now| crate::lyrics::Query {
             artist: now
                 .artists
                 .first()
@@ -4632,7 +4607,7 @@ impl App {
             album: now.album_name,
             duration_ms: now.duration_ms,
         });
-        self.lyrics = lyrics;
+        self.lyrics.loaded = lyrics;
     }
 
     /// Pushes the Winamp window's always-on-top level to the live window.
@@ -9755,11 +9730,11 @@ impl App {
                             Some(PlayableItem::Track(track.clone())),
                         );
                         self.track_cache.insert(id.clone(), track);
-                        let current_lyrics = self.lyrics_uri.as_deref()
+                        let current_lyrics = self.lyrics.uri.as_deref()
                             == Some(format!("spotify:track:{id}").as_str());
                         self.track_used.insert(id, Instant::now());
                         if current_lyrics
-                            && (self.show_lyrics_panel || self.lyrics_fullscreen.is_some())
+                            && (self.show_lyrics_panel || self.lyrics.fullscreen.is_some())
                         {
                             self.frame_now = None;
                             self.request_lyrics();
@@ -12513,14 +12488,14 @@ impl App {
     }
 
     fn leave_lyrics_fullscreen(&mut self, ctx: &egui::Context) {
-        if let Some(was_fullscreen) = self.lyrics_fullscreen.take() {
+        if let Some(was_fullscreen) = self.lyrics.fullscreen.take() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(was_fullscreen));
-            if self.lyrics_restore_maximized {
+            if self.lyrics.restore_maximized {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
-            self.lyrics_fullscreen_restoring = Some(was_fullscreen);
-            self.lyrics_fullscreen_seen = false;
-            self.lyrics_line_shown = None;
+            self.lyrics.fullscreen_restoring = Some(was_fullscreen);
+            self.lyrics.fullscreen_seen = false;
+            self.lyrics.line_shown = None;
         }
     }
 
@@ -13670,7 +13645,7 @@ impl App {
                 if self.show_lyrics_panel {
                     self.show_queue_panel = false;
                     self.show_friends_panel = false;
-                    self.lyrics_following = true;
+                    self.lyrics.following = true;
                     self.request_lyrics();
                 }
             }
@@ -13686,9 +13661,9 @@ impl App {
                 }
             }
             Action::SetLyricsFullscreen(fullscreen) => {
-                if fullscreen && self.lyrics_fullscreen.is_none() {
-                    self.lyrics_fullscreen =
-                        Some(self.lyrics_fullscreen_restoring.take().unwrap_or_else(|| {
+                if fullscreen && self.lyrics.fullscreen.is_none() {
+                    self.lyrics.fullscreen =
+                        Some(self.lyrics.fullscreen_restoring.take().unwrap_or_else(|| {
                             ctx.input(|input| input.viewport().fullscreen.unwrap_or(false))
                         }));
                     #[cfg(windows)]
@@ -13697,13 +13672,13 @@ impl App {
                         // constrained to the work area, even in fullscreen.
                         // Clear maximization before entering, then restore it
                         // together with the original window mode on exit.
-                        self.lyrics_restore_maximized |= self.lyrics_fullscreen == Some(false)
+                        self.lyrics.restore_maximized |= self.lyrics.fullscreen == Some(false)
                             && ctx.input(|input| input.viewport().maximized.unwrap_or(false));
-                        if self.lyrics_restore_maximized {
+                        if self.lyrics.restore_maximized {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
                         }
                     }
-                    self.lyrics_fullscreen_seen = false;
+                    self.lyrics.fullscreen_seen = false;
                     // The queue flag is preserved: an open side panel becomes
                     // the fullscreen queue column instead of vanishing. The
                     // lyrics panel yields, so normal mode never shows both.
@@ -13711,8 +13686,8 @@ impl App {
                         self.show_lyrics_panel = true;
                     }
                     self.show_friends_panel = false;
-                    self.lyrics_following = true;
-                    self.lyrics_line_shown = None;
+                    self.lyrics.following = true;
+                    self.lyrics.line_shown = None;
                     self.request_lyrics();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                 } else if !fullscreen {
@@ -13722,15 +13697,15 @@ impl App {
             Action::LyricsLineShown(line) => {
                 // Escape or navigation may already have left the view earlier
                 // in this frame. The returning panel still needs to reposition.
-                if self.lyrics_fullscreen.is_some() {
-                    self.lyrics_line_shown = Some(line);
+                if self.lyrics.fullscreen.is_some() {
+                    self.lyrics.line_shown = Some(line);
                 }
             }
             Action::FollowLyrics => {
-                self.lyrics_following = true;
-                self.lyrics_line_shown = None;
+                self.lyrics.following = true;
+                self.lyrics.line_shown = None;
             }
-            Action::PauseLyricsFollow => self.lyrics_following = false,
+            Action::PauseLyricsFollow => self.lyrics.following = false,
             Action::RetryLyrics => {
                 self.clear_lyrics();
                 self.request_lyrics();
@@ -14667,7 +14642,7 @@ impl App {
         }
         if self.settings.winamp_window {
             self.winamp.geometry.remember(ctx);
-        } else if self.lyrics_fullscreen.is_none() && self.lyrics_fullscreen_restoring.is_none() {
+        } else if self.lyrics.fullscreen.is_none() && self.lyrics.fullscreen_restoring.is_none() {
             self.window_geometry.remember(ctx);
         }
     }
@@ -15130,18 +15105,18 @@ impl App {
         } else {
             self.scrolling.apply(ctx);
         }
-        if self.lyrics_fullscreen_restoring.is_some()
-            && self.lyrics_fullscreen_restoring == ctx.input(|input| input.viewport().fullscreen)
-            && (!self.lyrics_restore_maximized
+        if self.lyrics.fullscreen_restoring.is_some()
+            && self.lyrics.fullscreen_restoring == ctx.input(|input| input.viewport().fullscreen)
+            && (!self.lyrics.restore_maximized
                 || ctx.input(|input| input.viewport().maximized == Some(true)))
         {
-            self.lyrics_fullscreen_restoring = None;
-            self.lyrics_restore_maximized = false;
+            self.lyrics.fullscreen_restoring = None;
+            self.lyrics.restore_maximized = false;
         }
-        if self.lyrics_fullscreen.is_some() {
+        if self.lyrics.fullscreen.is_some() {
             if ctx.input(|input| input.viewport().fullscreen.unwrap_or(false)) {
-                self.lyrics_fullscreen_seen = true;
-            } else if self.lyrics_fullscreen_seen {
+                self.lyrics.fullscreen_seen = true;
+            } else if self.lyrics.fullscreen_seen {
                 self.leave_lyrics_fullscreen(ctx);
             }
         }
@@ -15176,7 +15151,7 @@ impl App {
             self.scrolling.stop();
         }
         if autoscroll.stop_following_lyrics {
-            self.lyrics_following = false;
+            self.lyrics.following = false;
         }
         if let Some(offset) = autoscroll.playlist_scroll {
             self.winamp.playlist_scroll = offset;
@@ -15333,10 +15308,10 @@ impl App {
                 queue_open: Some(self.show_queue_panel),
                 queue_tab: Some(self.queue_tab.encode().to_string()),
                 winamp_pos: self.winamp.geometry.position,
-                lyrics_fullscreen_from: self.lyrics_fullscreen.map(|fullscreen| {
+                lyrics_fullscreen_from: self.lyrics.fullscreen.map(|fullscreen| {
                     crate::settings::WindowMode {
                         fullscreen,
-                        maximized: self.lyrics_restore_maximized,
+                        maximized: self.lyrics.restore_maximized,
                     }
                 }),
             };

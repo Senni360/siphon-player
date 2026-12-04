@@ -1389,7 +1389,7 @@ impl App {
             }
             self.tint_for(now.art_small.as_deref().or(now.art_url.as_deref()));
         }
-        if self.show_lyrics_panel || self.lyrics_fullscreen.is_some() {
+        if self.show_lyrics_panel || self.lyrics.fullscreen.is_some() {
             self.request_lyrics();
         }
     }

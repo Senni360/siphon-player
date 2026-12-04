@@ -273,3 +273,48 @@ impl UpdateState {
         }
     }
 }
+
+/// The lyrics shown, the request for them, and how the panel and the
+/// fullscreen view show them.
+pub(crate) struct LyricsState {
+    /// The track the lyrics below are for.
+    pub(crate) uri: Option<String>,
+    /// `Loaded(None)` when no lyrics are available.
+    pub(crate) loaded: Loadable<Option<crate::lyrics::Lyrics>>,
+    pub(super) request: Latest,
+    pub(crate) query: Option<crate::lyrics::Query>,
+    /// Whether the panel follows the current line. Manual scrolling disables
+    /// it until Follow is used or the track changes.
+    pub(crate) following: bool,
+    /// The line the panel last positioned itself for (`Some(None)` before
+    /// the first line), so it moves once per change; `None` until it has
+    /// positioned itself at all for this track.
+    pub(crate) line_shown: Option<Option<usize>>,
+    pub(crate) fullscreen: Option<bool>,
+    pub(crate) fullscreen_seen: bool,
+    pub(super) fullscreen_restoring: Option<bool>,
+    pub(super) restore_maximized: bool,
+    /// The mode to return the window to when the app closed in
+    /// fullscreen lyrics.
+    pub(super) session_fullscreen_from: Option<crate::settings::WindowMode>,
+    pub(crate) backdrop: crate::images::LyricsBackdrop,
+}
+
+impl LyricsState {
+    pub(super) fn new(session_fullscreen_from: Option<crate::settings::WindowMode>) -> Self {
+        Self {
+            uri: None,
+            loaded: Loadable::NotLoaded,
+            request: Latest::new(),
+            query: None,
+            following: true,
+            line_shown: None,
+            fullscreen: None,
+            fullscreen_seen: false,
+            fullscreen_restoring: None,
+            restore_maximized: false,
+            session_fullscreen_from,
+            backdrop: Default::default(),
+        }
+    }
+}

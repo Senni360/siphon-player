@@ -706,13 +706,13 @@ impl App {
                     .collect();
                 json!({ "saved": saved })
             }
-            Phone::Lyrics => match &self.lyrics {
+            Phone::Lyrics => match &self.lyrics.loaded {
                 Loadable::Loading | Loadable::NotLoaded => return None,
                 Loadable::Failed(_) => json!({ "lines": [] }),
                 Loadable::Loaded(lyrics) => {
                     let lyrics = lyrics.as_ref();
                     json!({
-                        "uri": self.lyrics_uri,
+                        "uri": self.lyrics.uri,
                         "synced": lyrics.is_some_and(|found| found.synced),
                         "instrumental": lyrics.is_some_and(|found| found.instrumental),
                         "lines": lyrics.map_or(&[][..], |found| found.lines.as_slice()),

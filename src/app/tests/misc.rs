@@ -127,7 +127,7 @@ fn full_screen_lyrics_drop_the_side_panels_minimum_width() {
 
     app.actions.push(Action::SetLyricsFullscreen(true));
     draw(&ctx, &mut app, false);
-    assert!(app.lyrics_fullscreen.is_some());
+    assert!(app.lyrics.fullscreen.is_some());
     assert_eq!(
         draw(&ctx, &mut app, true),
         Some(crate::window::MAIN_MIN_SIZE[0]),
@@ -137,7 +137,7 @@ fn full_screen_lyrics_drop_the_side_panels_minimum_width() {
 
     app.actions.push(Action::SetLyricsFullscreen(false));
     draw(&ctx, &mut app, true);
-    assert!(app.lyrics_fullscreen.is_none());
+    assert!(app.lyrics.fullscreen.is_none());
     assert_eq!(draw(&ctx, &mut app, false), Some(panels));
     app.backend.shutdown();
 }
@@ -363,7 +363,7 @@ fn autoscroll_updates_the_real_lyrics_and_skinned_playlist_without_changing_play
         if let Loadable::Loaded(queue) = &mut app.queue {
             queue.queue = queue.queue.iter().cycle().take(80).cloned().collect();
         }
-        app.lyrics = Loadable::Loaded(Some(crate::lyrics::Lyrics {
+        app.lyrics.loaded = Loadable::Loaded(Some(crate::lyrics::Lyrics {
             lines: (0..80)
                 .map(|i| crate::lyrics::Line {
                     at_ms: Some(i * 5000),
@@ -428,7 +428,7 @@ fn autoscroll_updates_the_real_lyrics_and_skinned_playlist_without_changing_play
             "real surface, skinned={skinned}"
         );
         if !skinned {
-            assert_eq!(app.lyrics_following, !on);
+            assert_eq!(app.lyrics.following, !on);
         }
         draw(&mut app, vec![press(egui::PointerButton::Middle, false)]);
         for _ in 0..5 {
@@ -448,7 +448,7 @@ fn autoscroll_updates_the_real_lyrics_and_skinned_playlist_without_changing_play
                 "middle-click must not select a row"
             );
         } else {
-            assert_eq!(app.lyrics_following, !on);
+            assert_eq!(app.lyrics.following, !on);
         }
         assert_eq!(app.now_playing().unwrap().uri, playing);
         draw(&mut app, vec![press(egui::PointerButton::Primary, true)]);
@@ -547,20 +547,20 @@ fn choosing_the_custom_title_bar_recreates_only_the_main_window() {
 fn queue_toggle_in_fullscreen_keeps_the_view() {
     let mut app = headless_app();
     let ctx = egui::Context::default();
-    app.lyrics_fullscreen = Some(false);
+    app.lyrics.fullscreen = Some(false);
     app.apply(Action::ToggleQueuePanel, &ctx);
-    assert!(app.lyrics_fullscreen.is_some(), "Q stays in fullscreen");
+    assert!(app.lyrics.fullscreen.is_some(), "Q stays in fullscreen");
     assert!(app.show_queue_panel, "Q opens the queue column");
     app.apply(Action::ToggleQueuePanel, &ctx);
     assert!(!app.show_queue_panel, "Q closes the queue column");
     assert!(
-        app.lyrics_fullscreen.is_some(),
+        app.lyrics.fullscreen.is_some(),
         "closing the column stays in fullscreen"
     );
-    app.lyrics_fullscreen = None;
+    app.lyrics.fullscreen = None;
     app.show_queue_panel = true;
     app.apply(Action::SetLyricsFullscreen(true), &ctx);
-    assert!(app.lyrics_fullscreen.is_some());
+    assert!(app.lyrics.fullscreen.is_some());
     assert!(
         app.show_queue_panel,
         "entering fullscreen keeps the open queue as its column"
@@ -581,7 +581,7 @@ fn entering_fullscreen_keeps_a_single_panel() {
         !app.show_lyrics_panel,
         "an open queue yields the lyrics panel"
     );
-    app.lyrics_fullscreen = None;
+    app.lyrics.fullscreen = None;
     app.show_queue_panel = false;
     app.show_lyrics_panel = false;
     app.apply(Action::SetLyricsFullscreen(true), &ctx);
@@ -666,15 +666,15 @@ fn lyrics_retries_reject_late_answers_for_the_same_uri() {
     });
     app.local.playback = Playback::Playing;
     app.request_lyrics();
-    let first = app.lyrics_request.current();
-    let uri = app.lyrics_uri.clone().unwrap();
+    let first = app.lyrics.request.current();
+    let uri = app.lyrics.uri.clone().unwrap();
     app.apply(Action::RetryLyrics, &egui::Context::default());
-    let current = app.lyrics_request.current();
+    let current = app.lyrics.request.current();
     assert_ne!(first, current);
     app.receive_lyrics(&uri, first, Ok(None));
-    assert!(matches!(app.lyrics, Loadable::Loading));
+    assert!(matches!(app.lyrics.loaded, Loadable::Loading));
     app.receive_lyrics(&uri, current, Err("Fixture failure".into()));
-    assert!(matches!(app.lyrics, Loadable::Failed(_)));
+    assert!(matches!(app.lyrics.loaded, Loadable::Failed(_)));
     app.backend.shutdown();
 }
 
@@ -708,13 +708,13 @@ fn opening_lyrics_preserves_all_installed_demo_read_states() {
     let ctx = egui::Context::default();
     for state in states {
         app.install_demo_track_details(&track, state.clone());
-        let request = app.lyrics_request.current();
+        let request = app.lyrics.request.current();
         app.show_lyrics_panel = false;
         app.apply(Action::ToggleLyricsPanel, &ctx);
         assert_eq!(app.now_playing().unwrap().uri, track.uri);
-        assert_eq!(app.lyrics_request.current(), request);
+        assert_eq!(app.lyrics.request.current(), request);
         assert_eq!(
-            app.lyrics, state,
+            app.lyrics.loaded, state,
             "opening the panel replaced the fixture state"
         );
     }
@@ -775,13 +775,13 @@ fn lyrics_metadata_changes_retry_a_previous_unavailable_result() {
     });
     app.local.playback = Playback::Playing;
     app.request_lyrics();
-    let first = app.lyrics_request.current();
-    let uri = app.lyrics_uri.clone().unwrap();
+    let first = app.lyrics.request.current();
+    let uri = app.lyrics.uri.clone().unwrap();
     app.receive_lyrics(&uri, first, Ok(None));
     app.local.track.as_mut().unwrap().duration_ms = 200_000;
     app.request_lyrics();
-    assert_ne!(first, app.lyrics_request.current());
-    assert!(matches!(app.lyrics, Loadable::Loading));
+    assert_ne!(first, app.lyrics.request.current());
+    assert!(matches!(app.lyrics.loaded, Loadable::Loading));
     app.backend.shutdown();
 }
 
@@ -798,15 +798,15 @@ fn soundcloud_account_reset_discards_credits_and_retries_lyrics() {
     app.local.playback = Playback::Playing;
     let credits_request = app.credits.begin("soundcloud:track:123").unwrap();
     app.request_lyrics();
-    let previous = app.lyrics_request.current();
+    let previous = app.lyrics.request.current();
     app.receive_lyrics("soundcloud:track:123", previous, Ok(None));
     app.reset_soundcloud_collections();
     app.credits
         .finish("soundcloud:track:123", credits_request, Ok(None));
     app.receive_lyrics("soundcloud:track:123", previous, Ok(None));
     assert!(app.credits.get("soundcloud:track:123").is_none());
-    assert!(matches!(app.lyrics, Loadable::Loading));
-    assert_ne!(previous, app.lyrics_request.current());
+    assert!(matches!(app.lyrics.loaded, Loadable::Loading));
+    assert_ne!(previous, app.lyrics.request.current());
     app.backend.shutdown();
 }
 
@@ -992,14 +992,14 @@ fn playback_session_ready_retries_missing_lyrics() {
     });
     app.local.playback = Playback::Playing;
     app.request_lyrics();
-    let previous = app.lyrics_request.current();
-    let uri = app.lyrics_uri.clone().unwrap();
+    let previous = app.lyrics.request.current();
+    let uri = app.lyrics.uri.clone().unwrap();
     app.receive_lyrics(&uri, previous, Ok(None));
     app.handle_playback(LocalPlayback::Ready {
         device_id: "fixture-device".into(),
     });
-    assert_ne!(previous, app.lyrics_request.current());
-    assert!(matches!(app.lyrics, Loadable::Loading));
+    assert_ne!(previous, app.lyrics.request.current());
+    assert!(matches!(app.lyrics.loaded, Loadable::Loading));
     app.backend.shutdown();
 }
 
@@ -1028,7 +1028,7 @@ fn track_change_requests_lyrics_with_fullscreen_queue_open() {
     });
     app.on_now_playing_changed();
     assert_eq!(
-        app.lyrics_uri.as_deref(),
+        app.lyrics.uri.as_deref(),
         Some("spotify:track:b"),
         "fullscreen requests the new track's lyrics"
     );
@@ -1048,16 +1048,16 @@ fn the_lyrics_tab_requests_and_keeps_the_playing_songs_words() {
     });
     app.local.playback = Playback::Playing;
     app.apply(Action::RequestLyrics, &ctx);
-    assert_eq!(app.lyrics_uri.as_deref(), Some("spotify:track:a"));
-    assert!(matches!(app.lyrics, Loadable::Loading));
+    assert_eq!(app.lyrics.uri.as_deref(), Some("spotify:track:a"));
+    assert!(matches!(app.lyrics.loaded, Loadable::Loading));
     // An answer of no words becomes the tab's own state, and asking again
     // for the same song does not look it up a second time.
-    let request = app.lyrics_request.current();
+    let request = app.lyrics.request.current();
     app.receive_lyrics("spotify:track:a", request, Ok(None));
-    assert!(matches!(app.lyrics, Loadable::Loaded(None)));
+    assert!(matches!(app.lyrics.loaded, Loadable::Loaded(None)));
     app.apply(Action::RequestLyrics, &ctx);
     assert_eq!(
-        app.lyrics_request.current(),
+        app.lyrics.request.current(),
         request,
         "the same answer is not asked for twice"
     );
@@ -1284,7 +1284,7 @@ fn a_window_closed_in_fullscreen_lyrics_returns_to_its_previous_mode() {
     ] {
         let mut app = headless_app();
         app.window_geometry.size = Some([1024.0, 768.0]);
-        app.session_lyrics_fullscreen_from = left;
+        app.lyrics.session_fullscreen_from = left;
 
         let ctx = egui::Context::default();
         let mut raw_input = egui::RawInput::default();
@@ -1308,7 +1308,7 @@ fn a_window_closed_in_fullscreen_lyrics_returns_to_its_previous_mode() {
                 .any(|command| matches!(command, InnerSize(_))),
             "{left:?}: the size was the builder's, before the window existed"
         );
-        assert_eq!(app.session_lyrics_fullscreen_from, None);
+        assert_eq!(app.lyrics.session_fullscreen_from, None);
         app.backend.shutdown();
     }
 }
@@ -1367,8 +1367,8 @@ fn saving_from_the_ui_thread_never_waits_for_the_disk() {
 #[test]
 fn the_session_remembers_the_mode_fullscreen_lyrics_left() {
     let mut app = test_app("lyrics-fullscreen-session");
-    app.lyrics_fullscreen = Some(false);
-    app.lyrics_restore_maximized = true;
+    app.lyrics.fullscreen = Some(false);
+    app.lyrics.restore_maximized = true;
     app.save_session();
     app.flush_files();
     let session = SessionState::load(&app.dirs.session_file());
@@ -1380,7 +1380,7 @@ fn the_session_remembers_the_mode_fullscreen_lyrics_left() {
         })
     );
 
-    app.lyrics_fullscreen = None;
+    app.lyrics.fullscreen = None;
     app.save_session();
     app.flush_files();
     let text = std::fs::read_to_string(app.dirs.session_file()).unwrap();
@@ -2868,12 +2868,12 @@ fn lyrics_fullscreen_restores_the_previous_window_mode() {
         let mut output = ctx.run_ui(input, |ui| {
             app.apply(Action::SetLyricsFullscreen(true), ui.ctx());
             assert!(app.show_lyrics_panel);
-            assert_eq!(app.lyrics_fullscreen, Some(was_fullscreen));
+            assert_eq!(app.lyrics.fullscreen, Some(was_fullscreen));
             app.apply(Action::SetLyricsFullscreen(true), ui.ctx());
-            assert_eq!(app.lyrics_fullscreen, Some(was_fullscreen));
+            assert_eq!(app.lyrics.fullscreen, Some(was_fullscreen));
             app.apply(Action::SetLyricsFullscreen(false), ui.ctx());
             assert!(app.show_lyrics_panel);
-            assert_eq!(app.lyrics_fullscreen, None);
+            assert_eq!(app.lyrics.fullscreen, None);
         });
         output.textures_delta.clear();
         let commands: Vec<_> = output.viewport_output[&egui::ViewportId::ROOT]
@@ -2895,8 +2895,8 @@ fn lyrics_fullscreen_restores_the_previous_window_mode() {
 fn native_fullscreen_exit_restores_the_previous_window_mode() {
     for was_fullscreen in [false, true] {
         let mut app = headless_app();
-        app.lyrics_fullscreen = Some(was_fullscreen);
-        app.lyrics_fullscreen_seen = true;
+        app.lyrics.fullscreen = Some(was_fullscreen);
+        app.lyrics.fullscreen_seen = true;
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let mut input = egui::RawInput::default();
@@ -2907,8 +2907,8 @@ fn native_fullscreen_exit_restores_the_previous_window_mode() {
             .fullscreen = Some(false);
         let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
         output.textures_delta.clear();
-        assert_eq!(app.lyrics_fullscreen, None);
-        assert!(!app.lyrics_fullscreen_seen);
+        assert_eq!(app.lyrics.fullscreen, None);
+        assert!(!app.lyrics.fullscreen_seen);
         let commands: Vec<_> = output.viewport_output[&egui::ViewportId::ROOT]
             .commands
             .iter()
@@ -2929,8 +2929,8 @@ fn leaving_lyrics_fullscreen_keeps_window_bounds_until_native_restore() {
     let mut app = headless_app();
     let ctx = egui::Context::default();
     crate::theme::install(&ctx);
-    app.lyrics_fullscreen = Some(false);
-    app.lyrics_fullscreen_seen = true;
+    app.lyrics.fullscreen = Some(false);
+    app.lyrics.fullscreen_seen = true;
     app.window_geometry.size = Some([900.0, 650.0]);
     app.window_geometry.position = Some([100.0, 80.0]);
     // Escape is applied while the viewport still reports the old screen.
@@ -2949,7 +2949,7 @@ fn leaving_lyrics_fullscreen_keeps_window_bounds_until_native_restore() {
             app.remember_geometry(ui.ctx());
         });
         output.textures_delta.clear();
-        assert_eq!(app.lyrics_fullscreen, None);
+        assert_eq!(app.lyrics.fullscreen, None);
         assert_eq!(app.window_geometry.size, Some([900.0, 650.0]));
         assert_eq!(app.window_geometry.position, Some([100.0, 80.0]));
     }
@@ -2975,7 +2975,7 @@ fn leaving_lyrics_fullscreen_keeps_window_bounds_until_native_restore() {
 fn reopening_lyrics_during_native_exit_keeps_the_original_window_mode() {
     let mut app = headless_app();
     let ctx = egui::Context::default();
-    app.lyrics_fullscreen = Some(false);
+    app.lyrics.fullscreen = Some(false);
     let mut input = egui::RawInput::default();
     input
         .viewports
@@ -2987,8 +2987,8 @@ fn reopening_lyrics_during_native_exit_keeps_the_original_window_mode() {
         app.apply(Action::SetLyricsFullscreen(true), ui.ctx());
     });
     output.textures_delta.clear();
-    assert_eq!(app.lyrics_fullscreen, Some(false));
-    assert_eq!(app.lyrics_fullscreen_restoring, None);
+    assert_eq!(app.lyrics.fullscreen, Some(false));
+    assert_eq!(app.lyrics.fullscreen_restoring, None);
     app.backend.shutdown();
 }
 
@@ -3043,7 +3043,7 @@ fn lyrics_fullscreen_clears_and_restores_windows_maximization() {
             app.remember_geometry(ui.ctx());
         });
         output.textures_delta.clear();
-        assert_eq!(app.lyrics_fullscreen_restoring.is_none(), maximized);
+        assert_eq!(app.lyrics.fullscreen_restoring.is_none(), maximized);
         // Maximized keeps the normal size behind it, to restore to.
         assert_eq!(app.window_geometry.size, Some([900.0, 650.0]));
         assert_eq!(app.window_geometry.maximized, maximized);
@@ -3059,7 +3059,7 @@ fn escape_from_fullscreen_repositions_the_returning_lyrics_panel() {
     app.attach(&ctx);
     crate::demo::populate(&mut app);
     crate::demo::apply_flags(&mut app, None, Some("lyrics"));
-    app.lyrics_fullscreen = Some(false);
+    app.lyrics.fullscreen = Some(false);
     let mut input = egui::RawInput {
         screen_rect: Some(egui::Rect::from_min_size(
             egui::Pos2::ZERO,
@@ -3081,9 +3081,9 @@ fn escape_from_fullscreen_repositions_the_returning_lyrics_panel() {
         .fullscreen = Some(true);
     let mut output = ctx.run_ui(input, |ui| app.frame_ui(ui));
     output.textures_delta.clear();
-    assert_eq!(app.lyrics_fullscreen, None);
+    assert_eq!(app.lyrics.fullscreen, None);
     assert_eq!(
-        app.lyrics_line_shown, None,
+        app.lyrics.line_shown, None,
         "the fullscreen line cannot stop the returning panel from positioning itself"
     );
     app.backend.shutdown();
@@ -3099,7 +3099,7 @@ fn closing_lyrics_leaves_fullscreen() {
     });
     output.textures_delta.clear();
     assert!(!app.show_lyrics_panel);
-    assert_eq!(app.lyrics_fullscreen, None);
+    assert_eq!(app.lyrics.fullscreen, None);
     assert!(
         output.viewport_output[&egui::ViewportId::ROOT]
             .commands

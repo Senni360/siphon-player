@@ -105,9 +105,9 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
                 {
                     app.actions.push(Action::SetLyricsFullscreen(true));
                 }
-                let loaded = matches!(&app.lyrics, Loadable::Loaded(Some(_)));
+                let loaded = matches!(&app.lyrics.loaded, Loadable::Loaded(Some(_)));
                 if loaded
-                    && !app.lyrics_following
+                    && !app.lyrics.following
                     && theme::pill_button(
                         ui,
                         &palette,
@@ -116,8 +116,8 @@ pub fn side_panel(app: &mut App, ui: &mut egui::Ui) {
                     )
                     .clicked()
                 {
-                    app.lyrics_following = true;
-                    app.lyrics_line_shown = None;
+                    app.lyrics.following = true;
+                    app.lyrics.line_shown = None;
                 }
             });
         });
@@ -156,7 +156,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
         );
         return;
     };
-    let lyrics = match &app.lyrics {
+    let lyrics = match &app.lyrics.loaded {
         Loadable::NotLoaded | Loadable::Loading => {
             if !app.network_reachable {
                 widgets::empty_state(
@@ -227,7 +227,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
     };
 
     let active = lyrics.active_line(now.position_ms);
-    let follow = app.lyrics_following && app.lyrics_line_shown != Some(active);
+    let follow = app.lyrics.following && app.lyrics.line_shown != Some(active);
     // The line being sung is bold and in the accent colour; every other
     // line is quiet, regular text, the same before and after it has been
     // sung. A line takes 220 ms to light up or fade, as in omarchy-lyrics.
@@ -325,7 +325,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                     && let Some(at_ms) = line.at_ms
                 {
                     app.actions.push(Action::Seek(at_ms));
-                    app.lyrics_following = true;
+                    app.lyrics.following = true;
                 }
                 if is_active && follow {
                     show_sung_line(ui, rect, None);
@@ -334,7 +334,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
             }
             // Words without timing can only be followed by the clock: sit
             // at the part of the text the song is probably at.
-            if app.lyrics_following && !lyrics.synced && now.duration_ms > 0 {
+            if app.lyrics.following && !lyrics.synced && now.duration_ms > 0 {
                 let fraction =
                     (f64::from(now.position_ms) / f64::from(now.duration_ms)).clamp(0.0, 1.0);
                 let content = ui.min_rect();
@@ -358,9 +358,9 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
     if ui.rect_contains_pointer(scroll.inner_rect)
         && ui.input(|input| input.smooth_scroll_delta.y != 0.0)
     {
-        app.lyrics_following = false;
+        app.lyrics.following = false;
     }
-    app.lyrics_line_shown = Some(active);
+    app.lyrics.line_shown = Some(active);
 }
 
 /// How far a line has fallen back, as a strength from 1 down, by how many lines
@@ -430,7 +430,8 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
     // The cover moves aside only for words to read. While they load it
     // stays in the middle, so a song that turns out to have none never
     // moves at all.
-    let words = matches!(&app.lyrics, Loadable::Loaded(Some(lyrics)) if !lyrics.instrumental);
+    let words =
+        matches!(&app.lyrics.loaded, Loadable::Loaded(Some(lyrics)) if !lyrics.instrumental);
     // The queue docks right while its flag is on, in both arrangements.
     // Without it the room below is untouched, preserving the stock layout.
     let gap = 64.0;
@@ -509,7 +510,7 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
         big_cover(app, ui, column, Align::Center);
         // Why there are no words, quietly, under the song, or that they
         // are still being fetched.
-        let (heading, detail) = match &app.lyrics {
+        let (heading, detail) = match &app.lyrics.loaded {
             Loadable::Loaded(Some(_)) => (
                 gettext(app.locale, "Instrumental"),
                 gettext(app.locale, "No timed lyrics for this track."),
@@ -536,7 +537,7 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
             theme::semibold(13.0),
             Color32::from_gray(200),
         );
-        if matches!(app.lyrics, Loadable::Failed(_)) {
+        if matches!(app.lyrics.loaded, Loadable::Failed(_)) {
             let retry = Rect::from_center_size(
                 pos2(column.center().x, heading.bottom() + 24.0),
                 vec2(column.width(), 32.0),
@@ -635,7 +636,8 @@ fn background(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
         .and_then(|now| preferred_backdrop_art(now.art_small, now.art_url));
     let painter = ui.painter().with_clip_rect(rect);
     if let Some(texture) = app
-        .lyrics_backdrop
+        .lyrics
+        .backdrop
         .texture(ui.ctx(), app.backend.art(), art.as_deref())
     {
         painter.image(
@@ -687,9 +689,9 @@ fn fullscreen_header(app: &mut App, ui: &mut egui::Ui) {
             {
                 app.actions.push(Action::SetLyricsFullscreen(false));
             }
-            let loaded = matches!(&app.lyrics, Loadable::Loaded(Some(_)));
+            let loaded = matches!(&app.lyrics.loaded, Loadable::Loaded(Some(_)));
             if loaded
-                && !app.lyrics_following
+                && !app.lyrics.following
                 && theme::pill_button(
                     ui,
                     &palette,
@@ -752,7 +754,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         );
         return;
     };
-    let lyrics = match &app.lyrics {
+    let lyrics = match &app.lyrics.loaded {
         Loadable::NotLoaded | Loadable::Loading => {
             widgets::loading_row(ui, &palette, app.locale);
             return;
@@ -812,8 +814,8 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
             input.smooth_scroll_delta.y != 0.0
                 || (input.pointer.primary_down() && input.pointer.delta().y != 0.0)
         });
-    let following = app.lyrics_following && !manual_scroll;
-    let follow = following && app.lyrics_line_shown != Some(active);
+    let following = app.lyrics.following && !manual_scroll;
+    let follow = following && app.lyrics.line_shown != Some(active);
     let animation = crate::motion::scroll(ui.ctx(), 0.45);
     let size = (ui.available_width() * 0.046).clamp(28.0, 64.0);
     // The line being sung brightens; all lines keep the same font metrics
@@ -936,7 +938,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
         });
     // Scrolling by hand means the reader wants to look elsewhere; the
     // Follow button in the header picks the song back up.
-    if manual_scroll && app.lyrics_following {
+    if manual_scroll && app.lyrics.following {
         app.actions.push(Action::PauseLyricsFollow);
     }
     if now.playing

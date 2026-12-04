@@ -329,8 +329,8 @@ pub fn apply(app: &mut crate::app::App, scenario: Scenario) {
     if let Some(track) = fixture.tracks.first() {
         app.install_demo_track_details(track, fixture.lyrics);
     } else {
-        app.lyrics_uri = None;
-        app.lyrics = fixture.lyrics;
+        app.lyrics.uri = None;
+        app.lyrics.loaded = fixture.lyrics;
     }
     let mut friends = Model::default();
     friends.restored = true;

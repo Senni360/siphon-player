@@ -94,7 +94,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     );
     let mut content = ui.available_rect_before_wrap();
     content.max.y = strip.top();
-    if app.lyrics_fullscreen.is_some() {
+    if app.lyrics.fullscreen.is_some() {
         lyrics::fullscreen(app, ui);
         player_bar::show_in(app, ui, strip);
     } else {
@@ -390,7 +390,7 @@ fn keep_room_for_panels(app: &App, ctx: &Context) {
     if crate::window::fixed_size() {
         return;
     }
-    let panels = app.lyrics_fullscreen.is_none();
+    let panels = app.lyrics.fullscreen.is_none();
     let width = main_min_width(
         topbar::least_width(ctx),
         panels && app.settings.sidebar_visible,
