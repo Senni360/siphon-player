@@ -308,14 +308,6 @@ fn write_reply(out: &mut impl std::io::Write, text: &str) -> i32 {
     }
 }
 
-/// The desktop entry's name, which the window's app id has to match for the
-/// desktop to find its icon: inside a Flatpak the entry is exported under the
-/// sandbox's app id, which Flatpak always sets in `FLATPAK_ID`.
-#[cfg(target_os = "linux")]
-fn desktop_entry() -> String {
-    fastframe_now_playing::desktop_entry(spotifast::brand::SLUG)
-}
-
 /// The `nowplaying` snapshot as one human-readable line.
 fn format_now_playing(snapshot: &str) -> String {
     let mut fields = snapshot.split('\t');
@@ -687,8 +679,6 @@ pub(crate) fn run() -> eframe::Result<()> {
         let options = profile_options(options);
         #[cfg(windows)]
         let thumbbar_enabled = desktop_surfaces && options.viewport.taskbar != Some(false);
-        #[cfg(target_os = "linux")]
-        let hide_from_taskbar = options.viewport.taskbar == Some(false);
         // Without the wgpu feature OpenGL is the only renderer, so there is
         // one try and each of these is asked for once. When it cannot draw,
         // fastframe-graphics says why in a native dialog rather than letting
@@ -733,15 +723,6 @@ pub(crate) fn run() -> eframe::Result<()> {
                         spotifast::window::supports_window_level(display.as_raw());
                     app.taskbar_hiding_supported =
                         spotifast::window::supports_hiding_from_taskbar(display.as_raw());
-                }
-            }
-            // winit hides a taskbar button on Windows only; X11 is
-            // asked here, while the window is still unmapped.
-            #[cfg(target_os = "linux")]
-            if hide_from_taskbar {
-                use raw_window_handle::HasWindowHandle;
-                if let Ok(handle) = cc.window_handle() {
-                    spotifast::window::skip_x11_taskbar(handle.as_raw());
                 }
             }
             app.attach(&cc.egui_ctx);
@@ -918,14 +899,6 @@ fn native_options(
     // mini player its own path, and Shell disables its egui-memory saving too,
     // so it neither reads the main window's geometry nor creates a state file.
     let persistence_path = mini.as_ref().map(|mini| mini.storage_path.clone());
-    #[cfg(target_os = "linux")]
-    let persistence_path = persistence_path.or_else(|| {
-        // Keep the native profile path even when Flatpak supplies its app ID.
-        spotifast::migration::window_state()
-    });
-    #[cfg(target_os = "linux")]
-    let app_id = desktop_entry();
-    #[cfg(not(target_os = "linux"))]
     let app_id = spotifast::brand::SLUG;
     let icon = if cfg!(target_os = "macos") {
         // macOS takes the dock icon from the bundle's .icns, which is the
@@ -955,8 +928,7 @@ fn native_options(
                 .with_min_inner_size(mini.size)
                 .with_max_inner_size(mini.size)
                 .with_window_level(level);
-            // egui applies this native attribute on Windows only; the app
-            // creator asks X11 itself (window::skip_x11_taskbar).
+            // egui applies this native attribute on Windows only.
             let viewport = viewport.with_taskbar(mini.taskbar);
             // Where it was, before the window exists. A position on no
             // connected display is dropped on macOS, and moved back onto one
@@ -1070,19 +1042,9 @@ mod native_window_tests {
             None,
             Geometry::default(),
         );
-        #[cfg(target_os = "linux")]
-        {
-            let id = desktop_entry();
-            assert_eq!(main.viewport.app_id.as_deref(), Some(id.as_str()));
-            assert_eq!(mini.viewport.app_id, main.viewport.app_id);
-            assert_eq!(main.persistence_path, spotifast::migration::window_state());
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            assert_eq!(main.viewport.app_id.as_deref(), Some("siphon"));
-            assert_eq!(mini.viewport.app_id, main.viewport.app_id);
-            assert_eq!(main.persistence_path, None);
-        }
+        assert_eq!(main.viewport.app_id.as_deref(), Some("siphon"));
+        assert_eq!(mini.viewport.app_id, main.viewport.app_id);
+        assert_eq!(main.persistence_path, None);
         assert_eq!(mini.persistence_path, Some(mini_path));
         assert!(main.persist_window);
         assert!(!mini.persist_window);

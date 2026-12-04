@@ -422,26 +422,26 @@ out, or a reconnection that gives up stops it.
 ## What the client stores
 
 - Since 0.8.0, shared and personal Web API grants
-  and the reusable playback credential use the platform credential store:
-  Secret Service on Linux, Keychain on macOS, and Credential Manager on
-  Windows, where a copy encrypted for the Windows account with the Data
-  Protection API also stays in the data folder for when Credential Manager
-  refuses or loses a grant. Since 0.13.4, a portable Windows copy keeps
-  that data folder next to its executable, and the first time it makes
-  one from the installed copy's state it saves those grants again under
-  entries of its own, never moving or deleting the installed copy's
+  and the reusable playback credential are kept out of ordinary state
+  files. On macOS they live in the Keychain. On Windows they live only in
+  files in the data folder, encrypted for the Windows account with the
+  Data Protection API; Credential Manager refused or lost grants on some
+  machines, so it is no longer written. A grant an older version left in
+  Credential Manager, under the current or the pre-rebrand name, is moved
+  once: sealed into the data folder, read back, and only then deleted from
+  Credential Manager. Since 0.13.4, a portable Windows copy keeps that
+  data folder next to its executable, and the first time it makes one
+  from the installed copy's state it saves those grants again in its own
+  folder, never moving or deleting the installed copy's
   ([portable copies](/settings-and-files/#portable-copies)). Librespot retains its reusable credential in
-  memory; Siphon owns persistence. Flatpak can talk to
-  `org.freedesktop.secrets` for this.
+  memory; Siphon owns persistence.
   Version 0.7.1 still uses the older unencrypted files.
   See [migration, sign-out, and storage protection](/settings-and-files/).
 - Downloaded audio and artwork, in the cache directory, within the budget
   you set.
 - On Windows and macOS, desktop media controls load the cover themselves and
   are given a file, so the full-size artwork is downloaded into that cache
-  when a song starts, even when no view on screen is showing it. Linux MPRIS
-  carries the Spotify artwork URL for the desktop to resolve and asks for
-  nothing extra.
+  when a song starts, even when no view on screen is showing it.
 - Positive lyrics, in the cache directory, for a month, written atomically.
   Missing answers are not persisted. External-source lookup and the
   session-only ISRC mapping cache are described in

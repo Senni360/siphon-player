@@ -43,28 +43,14 @@ fn portable() -> fastframe_dirs::Portable {
     }
 }
 
+/// The old Flatpak sandbox's home. Flatpak was Linux-only, which Siphon no
+/// longer builds for, so there is never one; the migration and credential
+/// code that asks keeps its non-Flatpak path.
 pub(crate) fn legacy_flatpak_root() -> Option<PathBuf> {
-    #[cfg(target_os = "linux")]
-    if std::env::var("FLATPAK_ID").as_deref() == Ok(crate::brand::APP_ID) {
-        return std::env::home_dir().map(|home| home.join(".var/app/rocks.spotifast.Spotifast"));
-    }
     None
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn flatpak_profile(root: &std::path::Path) -> AppDirs {
-    AppDirs {
-        config: root.join("config/spotifast"),
-        state: root.join(".local/state/spotifast"),
-        cache: root.join("cache/spotifast"),
-    }
-}
-
 pub(crate) fn legacy_installed() -> AppDirs {
-    #[cfg(target_os = "linux")]
-    if let Some(root) = legacy_flatpak_root() {
-        return flatpak_profile(&root);
-    }
     LEGACY_FOLDERS
         .installed()
         .map_or_else(AppDirs::legacy_fallback, AppDirs::from)
@@ -458,15 +444,6 @@ mod tests {
             std::io::ErrorKind::PermissionDenied
         );
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn flatpak_adopts_the_original_sandbox_instead_of_the_new_xdg_roots() {
-        let root = Path::new("/home/listener/.var/app/rocks.spotifast.Spotifast");
-        let old = flatpak_profile(root);
-        assert_eq!(old.config, root.join("config/spotifast"));
-        assert_eq!(old.state, root.join(".local/state/spotifast"));
-        assert_eq!(old.cache, root.join("cache/spotifast"));
     }
 
     #[test]

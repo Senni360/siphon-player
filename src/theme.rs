@@ -169,14 +169,12 @@ impl fastframe_theme::PaletteBase for Palette {
 pub type ThemePair = fastframe_theme::Pair<Palette>;
 
 /// Adds the desktop's palettes to a normal launch: the eight shared palettes,
-/// installed into the themes folder as files on the first launch, and
-/// Omarchy's on Linux, with the packaged template and hook installed for the
-/// user.
+/// installed into the themes folder as files on the first launch.
 pub fn enable_desktop_themes(catalog: &mut Catalog) {
     catalog.enable_desktop_themes(fastframe_theme::DesktopThemes {
         slug: "siphon",
-        omarchy_template: include_str!("../contrib/omarchy/siphon.json.tpl"),
-        // The template has not changed since it first shipped.
+        // fastframe's base template, which Siphon's own copy always matched.
+        omarchy_template: fastframe_theme::omarchy::BASE_TEMPLATE,
         omarchy_previous_templates: &[],
         presets: true,
     });
@@ -251,7 +249,6 @@ pub const TOP_BAR_HEIGHT: f32 = 56.0;
 pub const CUSTOM_TOP_BAR_HEIGHT: f32 = 48.0;
 
 /// Keep the custom Windows header close to its 36-point caption controls.
-/// Linux's custom title bar keeps the ordinary height.
 pub fn top_bar_height() -> f32 {
     if cfg!(windows) && fastframe_titlebar::enabled() {
         CUSTOM_TOP_BAR_HEIGHT
@@ -337,8 +334,7 @@ fn apply_to_style(style: &mut egui::Style, palette: &Palette) {
     };
     visuals.dark_mode = palette.dark;
     // Glyph coverage, hinting and sub-pixel positions as the desktop draws
-    // them: linear coverage in both themes on Linux, where egui's dark curve
-    // (2c - c²) made text heavier than GTK's.
+    // them.
     text_rendering().apply_to_visuals(visuals);
     visuals.panel_fill = palette.panel;
     visuals.window_fill = palette.overlay;
@@ -1543,24 +1539,6 @@ mod tests {
         assert_eq!(accent_only.overlay, Palette::dark().overlay);
     }
 
-    /// Compared line by line: a Windows checkout may turn the files' line
-    /// endings into CRLF, which no Linux package ships.
-    #[test]
-    fn the_shipped_omarchy_files_are_the_shared_ones() {
-        let lines = |text: &str| text.replace("\r\n", "\n");
-        assert_eq!(
-            lines(include_str!("../contrib/omarchy/siphon-theme")),
-            lines(
-                &fastframe_theme::omarchy::hook_script("siphon")
-                    .replace("/siphon/themes", "/siphonplayer/themes")
-            )
-        );
-        assert_eq!(
-            lines(include_str!("../contrib/omarchy/siphon.json.tpl")),
-            lines(fastframe_theme::omarchy::BASE_TEMPLATE)
-        );
-    }
-
     #[test]
     fn every_catalog_problem_has_a_sentence() {
         let catalog = Catalog::default();
@@ -1571,7 +1549,7 @@ mod tests {
     }
 
     /// A palette replaces egui's visuals, which must not take back the
-    /// desktop's text rendering: on Linux, linear coverage in both themes.
+    /// desktop's text rendering.
     #[test]
     fn palettes_keep_the_desktops_text_rendering() {
         for palette in [Palette::dark(), Palette::light()] {
@@ -1584,12 +1562,6 @@ mod tests {
                 "dark: {}",
                 palette.dark
             );
-            if cfg!(target_os = "linux") {
-                assert_eq!(
-                    options.color_transfer_function,
-                    egui::epaint::FontColorTransferFunction::Off
-                );
-            }
             assert!(options.subpixel_binning);
         }
     }

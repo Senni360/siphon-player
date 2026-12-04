@@ -1,4 +1,4 @@
-// Port of src/downloads/matching.rs. Keep the folding, title readings, gates,
+// Port of src/downloads/matching.rs and the folding in src/text.rs. Keep the folding, title readings, gates,
 // version tags and formula in step with the Rust module; the places where this
 // side is deliberately stricter are noted in the report that came with this
 // port, and the shared fixture test catches drift. A change here without the

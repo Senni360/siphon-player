@@ -1932,17 +1932,10 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 app.settings.theme = crate::settings::ThemeChoice::Dark;
                 app.actions.push(Action::SettingsChanged);
             }
-            // Follow system on a desktop fixed light or dark (Linux), for
-            // shots of the light and dark mode themes.
+            // Follow system, for shots of the light and dark mode themes.
             "system-light" | "system-dark" => {
                 app.settings.theme = crate::settings::ThemeChoice::System;
                 app.settings.custom_theme = None;
-                #[cfg(target_os = "linux")]
-                {
-                    app.system_appearance = Some(crate::appearance::SystemAppearance::fixed(
-                        surface == "system-dark",
-                    ));
-                }
                 app.actions.push(Action::SettingsChanged);
             }
             "song-top-result" => {

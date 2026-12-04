@@ -378,9 +378,6 @@ pub struct App {
     last_settings_save: Instant,
     pub backend: Backend,
     media_controls: Option<MediaControls>,
-    /// The desktop's light or dark preference, for "Follow system".
-    #[cfg(target_os = "linux")]
-    pub(crate) system_appearance: Option<crate::appearance::SystemAppearance>,
     /// The artwork the media controls were last given, and the URL it came
     /// from. Finding the file touches the disk and the controls are synced
     /// every frame, so the answer is kept until the artwork changes.
@@ -1132,13 +1129,6 @@ impl App {
         let media_controls = options
             .media_controls
             .then(|| MediaControls::start(media_app(), move || wake.wake()));
-        #[cfg(target_os = "linux")]
-        let system_appearance = {
-            let wake = waker.clone();
-            options
-                .media_controls
-                .then(|| crate::appearance::SystemAppearance::spawn(move || wake.wake()))
-        };
         #[cfg(target_os = "macos")]
         let media_controls = {
             let mut media_controls = media_controls;
@@ -1214,8 +1204,6 @@ impl App {
             last_settings_save: Instant::now(),
             backend,
             media_controls,
-            #[cfg(target_os = "linux")]
-            system_appearance,
             media_art: None,
             tray,
             tray_wait: None,
@@ -5201,7 +5189,7 @@ impl App {
         );
     }
 
-    /// Adds the desktop's palettes (Omarchy on Linux) for a normal launch.
+    /// Adds the desktop's palettes for a normal launch.
     pub fn enable_desktop_themes(&mut self) {
         theme::enable_desktop_themes(&mut self.custom_themes);
     }
@@ -5271,23 +5259,6 @@ impl App {
     }
 
     fn apply_theme(&mut self, ctx: &egui::Context) {
-        // winit reports no system theme on Linux, so "Follow system" falls
-        // back to what the desktop portal says.
-        #[cfg(target_os = "linux")]
-        if let Some(dark) = self
-            .system_appearance
-            .as_ref()
-            .and_then(crate::appearance::SystemAppearance::dark)
-        {
-            let theme = if dark {
-                egui::Theme::Dark
-            } else {
-                egui::Theme::Light
-            };
-            if ctx.options(|options| options.fallback_theme) != theme {
-                ctx.options_mut(|options| options.fallback_theme = theme);
-            }
-        }
         let dark = ctx.theme() == egui::Theme::Dark;
         let palette = self.custom_palette(dark).unwrap_or_else(|| {
             if dark {
@@ -5466,17 +5437,10 @@ impl App {
     /// is asked until the download lands and the answer remembered after
     /// that; macOS aborts on a remote image that fails to load. The
     /// player bar only ever draws the small cover, so on a miss the full-size
-    /// artwork is fetched here -- the one request the controls add.
-    ///
-    /// MPRIS passes `art_url` to the desktop, which fetches whatever it
-    /// wants: Linux needs no file and downloads nothing extra. A local
-    /// file's cover has no URL the desktop can fetch, so every platform
-    /// gets the copy the art loader keeps of it.
+    /// artwork is fetched here -- the one request the controls add. A local
+    /// file's cover comes from the copy the art loader keeps of it.
     fn media_art_file(&mut self, ctx: &egui::Context, url: &str) -> Option<PathBuf> {
         let local = url.starts_with(crate::local_tags::ART_SCHEME);
-        if cfg!(target_os = "linux") && !local {
-            return None;
-        }
         if let Some((known, file)) = &self.media_art
             && known == url
         {
@@ -14965,15 +14929,8 @@ impl App {
     /// Follows the desktop's wish for less motion, which egui's easing and
     /// the interface's own animations then honour.
     fn sync_motion(&mut self, ctx: &egui::Context) {
-        #[cfg(target_os = "linux")]
-        let desktop = self
-            .system_appearance
-            .as_ref()
-            .and_then(crate::appearance::SystemAppearance::animations);
-        #[cfg(not(target_os = "linux"))]
-        let desktop = None;
         self.motion.set_always(self.settings.reduce_motion);
-        if self.motion.refresh(Instant::now(), desktop) {
+        if self.motion.refresh(Instant::now()) {
             log::debug!("reduce motion: {}", self.motion.reduced());
             crate::motion::apply(ctx, self.motion.reduced());
         }
@@ -17310,10 +17267,7 @@ mod tests {
         app.apply(Action::SetCustomTitlebar(true), &ctx);
         assert!(app.settings.custom_titlebar);
         assert!(app.switch_intent, "the main window is replaced");
-        assert_eq!(
-            fastframe_titlebar::enabled(),
-            cfg!(any(windows, target_os = "linux"))
-        );
+        assert_eq!(fastframe_titlebar::enabled(), cfg!(windows));
 
         app.switch_intent = false;
         app.apply(Action::SetCustomTitlebar(true), &ctx);
@@ -25533,12 +25487,6 @@ mod tests {
 
         let system = |app: &mut App, theme| {
             ctx.options_mut(|options| options.fallback_theme = theme);
-            #[cfg(target_os = "linux")]
-            {
-                app.system_appearance = Some(crate::appearance::SystemAppearance::fixed(
-                    theme == egui::Theme::Dark,
-                ));
-            }
             app.apply_theme(&ctx);
         };
         system(&mut app, egui::Theme::Light);
@@ -25574,31 +25522,6 @@ mod tests {
         show_system_theme(&mut app, &ctx, Some(omarchy.clone()), true);
         app.apply_theme(&ctx);
         assert_eq!(app.palette, omarchy.palette);
-    }
-
-    /// winit reports no system theme on Linux, so "Follow system" takes
-    /// the desktop portal's preference, and a fixed choice ignores it.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn follow_system_uses_the_desktops_preference_on_linux() {
-        let mut app = headless_app();
-        let ctx = egui::Context::default();
-        app.settings.theme = ThemeChoice::System;
-        ctx.set_theme(app.theme_preference());
-        app.system_appearance = Some(crate::appearance::SystemAppearance::fixed(false));
-        app.apply_theme(&ctx);
-        assert_eq!(ctx.theme(), egui::Theme::Light);
-        assert_eq!(app.palette, Palette::light());
-
-        app.system_appearance = Some(crate::appearance::SystemAppearance::fixed(true));
-        app.apply_theme(&ctx);
-        assert_eq!(ctx.theme(), egui::Theme::Dark);
-
-        app.settings.theme = ThemeChoice::Dark;
-        ctx.set_theme(app.theme_preference());
-        app.system_appearance = Some(crate::appearance::SystemAppearance::fixed(false));
-        app.apply_theme(&ctx);
-        assert_eq!(ctx.theme(), egui::Theme::Dark, "a chosen theme wins");
     }
 
     #[test]
@@ -27440,7 +27363,6 @@ mod tests {
     /// checking it, so a URL that does not answer aborts the process. The
     /// sync runs every frame, so the answer is remembered -- which means
     /// emptying the cache has to forget it, or the path outlives the file.
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn the_media_controls_only_hear_about_artwork_that_exists() {
         // #given
@@ -27485,7 +27407,6 @@ mod tests {
 
     /// On a metered connection the media controls go without the large
     /// cover rather than download one for every song.
-    #[cfg(not(target_os = "linux"))]
     #[test]
     fn a_metered_connection_downloads_no_cover_for_the_controls() {
         let mut app = headless_app();
@@ -27626,25 +27547,6 @@ mod tests {
             app.update_download,
             DownloadState::Downloading { .. }
         ));
-    }
-
-    /// MPRIS hands the desktop the artwork URL and reads no file, so the
-    /// controls have nothing to download for it: the full-size cover is
-    /// fetched on the platforms that load the image themselves.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn the_linux_media_controls_are_told_no_file_and_download_nothing() {
-        // #given
-        let mut app = headless_app();
-        let ctx = egui::Context::default();
-        let url = "https://i.scdn.co/image/abc";
-
-        // #then MPRIS is left to the URL alone
-        assert_eq!(app.media_art_file(&ctx, url), None);
-        assert!(
-            app.backend.art().prefetch(&ctx, url),
-            "a download was started for artwork nothing here reads"
-        );
     }
 
     /// Emptying the artwork cache has to let the cover come back. The files
@@ -34928,102 +34830,6 @@ mod tests {
         assert!(app.search.query.is_empty());
         assert!(app.search.committed.is_empty());
         assert!(matches!(app.search.results, Loadable::NotLoaded));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn mpris_search_links_open_search_on_a_private_bus() {
-        use std::time::{Duration, Instant};
-        const CHILD: &str = "SPOTIFAST_SEARCH_PRIVATE_BUS";
-        if std::env::var_os(CHILD).is_none() {
-            let root = crate::test_dirs::temp_dir().join(format!(
-                "spotifast-search-bus-{:016x}",
-                rand::random::<u64>()
-            ));
-            std::fs::create_dir(&root).unwrap();
-            let config = root.join("session.conf");
-            std::fs::write(&config, r#"<busconfig><type>session</type><listen>unix:tmpdir=/tmp</listen><auth>EXTERNAL</auth><policy context="default"><allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/></policy></busconfig>"#).unwrap();
-            let result = std::process::Command::new("dbus-run-session")
-                .arg("--config-file")
-                .arg(config)
-                .arg("--")
-                .arg(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "app::tests::mpris_search_links_open_search_on_a_private_bus",
-                    "--nocapture",
-                ])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            std::fs::remove_dir_all(root).unwrap();
-            assert!(
-                result.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&result.stdout),
-                String::from_utf8_lossy(&result.stderr)
-            );
-            return;
-        }
-        let mut app = headless_app();
-        app.user = Some(User {
-            id: "me".into(),
-            ..User::default()
-        });
-        app.media_controls = Some(MediaControls::start(media_app(), || {}));
-        let client = zbus::blocking::connection::Builder::session()
-            .unwrap()
-            .method_timeout(Duration::from_secs(2))
-            .build()
-            .unwrap();
-        let call = |uri: &str| {
-            client.call_method(
-                Some("org.mpris.MediaPlayer2.siphon"),
-                "/org/mpris/MediaPlayer2",
-                Some("org.mpris.MediaPlayer2.Player"),
-                "OpenUri",
-                &(uri,),
-            )
-        };
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while let Err(error) = call("https://open.spotify.com/search/here%20comes%20the%20sun") {
-            assert!(Instant::now() < deadline, "MPRIS did not start: {error}");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let wait_for_command = |app: &mut App| {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while app.actions.is_empty() {
-                app.handle_media_commands();
-                assert!(
-                    Instant::now() < deadline,
-                    "MPRIS command did not reach the app"
-                );
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        };
-        wait_for_command(&mut app);
-        assert!(matches!(app.actions.as_slice(), [Action::OpenLink(_)]));
-        let schemes: Vec<String> = zbus::blocking::Proxy::new(
-            &client,
-            "org.mpris.MediaPlayer2.siphon",
-            "/org/mpris/MediaPlayer2",
-            "org.mpris.MediaPlayer2",
-        )
-        .unwrap()
-        .get_property("SupportedUriSchemes")
-        .unwrap();
-        assert!(schemes.iter().any(|scheme| scheme == "https"));
-        app.apply_actions(&egui::Context::default());
-        assert_eq!(*app.page(), Page::Search);
-        assert_eq!(app.search.query, "here comes the sun");
-        assert_eq!(app.search.committed, "here comes the sun");
-        assert!(app.now_playing().is_none());
-
-        call("spotify:playlist:unchanged").unwrap();
-        wait_for_command(&mut app);
-        assert!(
-            matches!(app.actions.as_slice(), [Action::PlayContext { uri, offset_uri: None, offset_index: None }] if uri == "spotify:playlist:unchanged")
-        );
     }
 
     /// A playlist shared by invitation takes songs once Spotify's rootlist

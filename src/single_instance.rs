@@ -1,21 +1,20 @@
 //! Single-instance guard and remote-control channel.
 //!
-//! A second instance would duplicate the Spotify Connect device, MPRIS player,
-//! and tray icon. A second launch hands its request to the running instance
+//! A second instance would duplicate the Spotify Connect device, the media
+//! controls and the tray icon. A second launch hands its request to the running instance
 //! and exits.
 //!
 //! The guard is fastframe-instance's slot: an exclusive lock on a file in a
 //! private per-user directory, which the system releases when the process
 //! ends, even after a crash. Requests travel over a socket in that directory
-//! that only the user can open (on Linux and macOS), or on Windows a loopback
+//! that only the user can open (on macOS), or on Windows a loopback
 //! port that answers only requests carrying the random token the running
 //! instance writes beside the lock.
 //!
 //! Clients send one `com.siphon.player:<verb>` line and receive one reply. Commands
 //! enter the same action queue as tray and media-key events. Read commands use
 //! snapshots, so the listener thread never accesses app state. The
-//! `siphon` command-line subcommands are clients of this channel; MPRIS
-//! remains for media keys and desktop players on Linux.
+//! `siphon` command-line subcommands are clients of this channel.
 //!
 //! Clients poll the current snapshot; the app does not push updates.
 //! `play-uri`, `open-link`, and `transfer` validate their free-text arguments
@@ -139,8 +138,7 @@ pub const NOTHING_PLAYING: &str = "stopped";
 /// Device snapshot used before loading and when Spotify reports no devices.
 pub const NO_DEVICES: &str = "[]";
 
-/// Where the running instance's lock and channel live: the per-user
-/// runtime directory on Linux (the app's own inside Flatpak), the user's
+/// Where the running instance's lock and channel live: the user's
 /// private temporary directory on macOS, where a socket path under
 /// Application Support can outgrow the 104 bytes macOS allows with a long
 /// user name, and beside Siphon's per-user state on Windows.
@@ -172,19 +170,6 @@ fn legacy_slot() -> fastframe_instance::Slot {
     const LEGACY: &str = "spotifast";
     #[cfg(not(windows))]
     let slot = fastframe_instance::Slot::new(LEGACY);
-    #[cfg(target_os = "linux")]
-    let slot = if std::env::var_os("FLATPAK_ID").is_some() {
-        // Slot::new uses the running sandbox's ID even for a legacy name.
-        fastframe_instance::Slot::at(
-            slot.dir()
-                .parent()
-                .expect("sandbox slot has a parent")
-                .join("rocks.spotifast.Spotifast"),
-            LEGACY,
-        )
-    } else {
-        slot
-    };
     #[cfg(windows)]
     let slot = fastframe_instance::Slot::at(
         crate::paths::legacy_installed().state.join("instance"),

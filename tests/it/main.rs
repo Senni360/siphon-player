@@ -4,8 +4,5 @@
 
 mod branding;
 mod localization;
-mod omarchy;
 mod packaging_icons;
-mod startup_diagnostics;
-mod tray;
 mod update_launch;

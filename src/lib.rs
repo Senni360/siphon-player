@@ -3,8 +3,6 @@
 pub mod account_cache;
 pub mod api;
 pub mod app;
-#[cfg(target_os = "linux")]
-pub mod appearance;
 pub mod artist_sources;
 pub mod audio_probe;
 pub mod audio_recovery;
@@ -59,6 +57,7 @@ pub mod mixed_playlists;
 pub mod model;
 pub mod motion;
 pub mod new_releases;
+#[cfg(target_os = "macos")]
 pub mod notch;
 pub mod opener;
 pub mod paths;

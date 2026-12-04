@@ -1,5 +1,5 @@
 //! Whether the desktop asks for less motion: Windows' "Animation effects",
-//! macOS's "Reduce motion" and GNOME's "Animations". When it does, the
+//! and macOS's "Reduce motion". When it does, the
 //! interface shows where each animation ends at once: egui's own easing and
 //! scrolling to a place, the reveal of a new theme, the fades that follow
 //! the song, the lyrics, and rows making room for a drag.
@@ -19,8 +19,6 @@ pub struct Motion {
     /// The app's own setting, on top of what the system says.
     always: bool,
     checked: Option<Instant>,
-    /// What the Linux desktop portal said at the last check.
-    desktop: Option<bool>,
 }
 
 impl Motion {
@@ -30,21 +28,16 @@ impl Motion {
     }
 
     /// Asks the system again when the last answer is a second old, and
-    /// answers whether the preference changed. `desktop_animations` is what
-    /// the Linux desktop portal last said about animations, if anything.
-    /// The portal wakes the app when that changes, and nothing asks again
-    /// a second later, so a new answer from it applies at once.
-    pub fn refresh(&mut self, now: Instant, desktop_animations: Option<bool>) -> bool {
-        if desktop_animations == self.desktop
-            && self
-                .checked
-                .is_some_and(|checked| now.duration_since(checked) < RECHECK)
+    /// answers whether the preference changed.
+    pub fn refresh(&mut self, now: Instant) -> bool {
+        if self
+            .checked
+            .is_some_and(|checked| now.duration_since(checked) < RECHECK)
         {
             return false;
         }
         self.checked = Some(now);
-        self.desktop = desktop_animations;
-        self.set(self.always || system_reduced(desktop_animations))
+        self.set(self.always || system_reduced())
     }
 
     /// The app's own setting. A change is looked at on the next refresh.
@@ -106,7 +99,7 @@ pub fn scroll(ctx: &egui::Context, seconds: f32) -> egui::style::ScrollAnimation
 }
 
 #[cfg(windows)]
-fn system_reduced(_desktop_animations: Option<bool>) -> bool {
+fn system_reduced() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
     };
@@ -123,13 +116,13 @@ fn system_reduced(_desktop_animations: Option<bool>) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn system_reduced(_desktop_animations: Option<bool>) -> bool {
+fn system_reduced() -> bool {
     objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn system_reduced(desktop_animations: Option<bool>) -> bool {
-    desktop_animations == Some(false)
+fn system_reduced() -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -140,9 +133,9 @@ mod tests {
     fn the_system_is_asked_at_most_once_a_second() {
         let mut motion = Motion::default();
         let start = Instant::now();
-        motion.refresh(start, None);
+        motion.refresh(start);
         motion.set(true);
-        assert!(!motion.refresh(start + Duration::from_millis(500), None));
+        assert!(!motion.refresh(start + Duration::from_millis(500)));
         assert!(motion.reduced(), "a fresh answer is kept");
     }
 
@@ -152,32 +145,6 @@ mod tests {
         assert!(motion.set(true));
         assert!(!motion.set(true));
         assert!(motion.set(false));
-    }
-
-    #[cfg(not(any(windows, target_os = "macos")))]
-    #[test]
-    fn linux_follows_the_desktops_animations_setting() {
-        assert!(system_reduced(Some(false)));
-        assert!(!system_reduced(Some(true)));
-        assert!(!system_reduced(None));
-    }
-
-    /// The portal wakes the app once when its switch changes; that answer
-    /// applies then, even within a second of the last check.
-    #[cfg(not(any(windows, target_os = "macos")))]
-    #[test]
-    fn a_portal_change_applies_within_the_second() {
-        let mut motion = Motion::default();
-        let start = Instant::now();
-        assert!(!motion.refresh(start, Some(true)));
-        assert!(motion.refresh(start + Duration::from_millis(100), Some(false)));
-        assert!(motion.reduced());
-        assert!(
-            !motion.refresh(start + Duration::from_millis(200), Some(false)),
-            "an unchanged answer waits out the second"
-        );
-        assert!(motion.refresh(start + Duration::from_millis(300), Some(true)));
-        assert!(!motion.reduced());
     }
 
     #[test]

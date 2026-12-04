@@ -1,4 +1,5 @@
-//! Cross-platform notch widget interface.
+//! The MacBook notch widget's commands, state and layout rules, shared by
+//! the app and the AppKit overlay in `mac_notch.rs`. macOS only.
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotchCommand {
@@ -253,19 +254,7 @@ pub fn drain_commands() -> Vec<NotchCommand> {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub use crate::mac_notch::{init, is_active, sync_state};
-
-#[cfg(not(target_os = "macos"))]
-pub fn init() {}
-
-#[cfg(not(target_os = "macos"))]
-pub fn sync_state(_enabled: bool, _is_background: bool, _track: Option<&NotchTrackInfo>) {}
-
-#[cfg(not(target_os = "macos"))]
-pub fn is_active() -> bool {
-    false
-}
 
 #[cfg(test)]
 mod tests {
