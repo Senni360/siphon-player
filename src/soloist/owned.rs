@@ -133,7 +133,10 @@ mod tests {
         let child = output
             .lines()
             .map_while(Result::ok)
-            .find_map(|line| line.strip_prefix(CHILD)?.trim().parse::<u32>().ok())
+            .find_map(|line| {
+                let (_, rest) = line.split_once(CHILD)?;
+                rest.trim().parse::<u32>().ok()
+            })
             .map(Pid::from_u32);
         let Some(child) = child else {
             let _ = parent.kill();
@@ -167,7 +170,7 @@ mod tests {
                 let mut command = tokio::process::Command::from(stand_in_command("child"));
                 command.stdout(Stdio::null());
                 let (child, bond) = runtime.block_on(spawn(command)).unwrap();
-                println!("{CHILD}{}", child.id().unwrap());
+                println!("\n{CHILD}{}", child.id().unwrap());
                 std::io::Write::flush(&mut std::io::stdout()).unwrap();
                 // Killed by the test long before this ends.
                 std::thread::sleep(Duration::from_secs(60));
