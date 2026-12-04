@@ -1,7 +1,9 @@
 //! Encore on a phone uses this computer: the same accounts, library and queue. The
 //! phone leaves commands with the group service, this computer picks them up and
-//! answers them, and it plays the sound. Every song stays with its own source, and no
-//! sign-in ever leaves this computer: only songs, names and pictures do.
+//! answers them, and it plays the sound. Every song stays with its own source, and only
+//! songs, names and pictures leave this computer, with one exception the listener
+//! controls: while the sign-ins setting is on (by default only for the group's owner),
+//! `src/edge/vault.rs` writes the sign-ins to the edge's vault, encrypted.
 
 use std::time::Duration;
 

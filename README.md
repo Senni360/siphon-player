@@ -4,17 +4,17 @@
 
 <h1 align="center">Encore</h1>
 
-<p align="center"><strong>Spotify, native and fast.</strong><br>A lightweight music app for Linux, macOS, and Windows.</p>
+<p align="center"><strong>Spotify, SoundCloud and YouTube in one native player.</strong><br>A private Windows x64 music app for its owner and a few friends.</p>
 
 <p align="center">
-  <a href="https://spotifast.rocks/download/"><strong>Download</strong></a> ·
-  <a href="https://spotifast.rocks/getting-started/">Getting started</a> ·
-  <a href="https://spotifast.rocks/using-spotifast/">User guide</a> ·
+  <a href="docs/_guide/download.md"><strong>Download</strong></a> ·
+  <a href="docs/_guide/getting-started.md">Getting started</a> ·
+  <a href="docs/_guide/using-spotifast.md">User guide</a>
 </p>
 
 <p align="center">
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built_with-Rust-1ed760" alt="Built with Rust"></a>
-  <a href="https://spotifast.rocks/download/"><img src="https://img.shields.io/badge/Linux_%C2%B7_macOS_%C2%B7_Windows-24292f" alt="Linux, macOS, and Windows"></a>
+  <a href="docs/_guide/download.md"><img src="https://img.shields.io/badge/Windows_x64_%C2%B7_Apple_Silicon_on_demand-24292f" alt="Windows x64, with Apple Silicon builds on demand"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-1ed760" alt="MIT license"></a>
 </p>
 
@@ -24,6 +24,18 @@ copyright notices and dependency attributions remain intact in [LICENSE](LICENSE
 The name and nested-U logo match the owner's Siphon browser extension;
 this player keeps its existing interface styling.
 
+Encore plays Spotify, SoundCloud and YouTube side by side in one library, one
+search and one queue. A private group shares finds between friends, runs
+listening parties with a shared queue, and shows what everyone is playing; a
+phone web app at `encore.senni.dev` controls this computer or plays on the
+phone itself.
+
+**Platforms.** Windows x64 is the release target: every release ships a signed
+Windows x64 ZIP that updates itself. An Apple Silicon macOS build can be made on
+demand for a release with the [macOS workflow](.github/workflows/macos.yml); it
+does not update itself yet. Linux and other platforms are unsupported, and their
+code is unverified.
+
 On first launch, empty player folders adopt the old Spotifast settings,
 state and caches, including Spotify credentials, SoundCloud account state,
 mixed playlists and overlays. Existing Siphon data takes precedence. The
@@ -32,26 +44,13 @@ browser helper's `%LOCALAPPDATA%\Siphon` is separate from the player's
 [migration and file locations](docs/_reference/settings-and-files.md#upgrading-from-spotifast).
 Migration failures stop startup for a safe retry. Saved Spotify Connect
 device names and IDs are kept, and the old and new binaries share an
-instance guard. Windows and native Linux login entries move to Siphon;
-macOS and Flatpak login entries need the manual switch described in the guide.
-Upstream links and historical release notes below still describe Spotifast;
-build this fork from source for Siphon.
+instance guard. Windows login entries move to Siphon.
+The upstream Spotifast site and its download, Homebrew and AUR packages
+install upstream Spotifast, not Encore.
 
-The personal fork's [local-sharing and listening-party plan](docs/_reference/local-sharing.md)
-includes an opt-in hosted MP3 diagnostic for desktop and Chromecast, plus a
-[locally tested private-media gateway](services/media-gateway). Sharing,
-parties and local-file Cast playback are not yet supported application features;
-hosting and real-device acceptance remain gated.
-The plan also documents an offline `prepare_shared_recording` command for
-validating one selected MP3 and checking its identity before future uploads.
-An isolated [room queue core](services/party-room) now tests ownership,
-idempotent commands, bounded upload eligibility, durable timeline anchors,
-clock estimation, owner-departure handling and pending queue recovery; it is not
-connected to the app.
-
-Siphon is a Spotify client written in Rust with
+Encore is written in Rust with
 [egui](https://www.egui.rs) and [fastframe](https://fastframe.dev), the
-framework behind a family of native desktop apps. It plays music through
+framework behind a family of native desktop apps. It plays Spotify through
 [librespot](https://github.com/librespot-org/librespot), typically uses
 100–250 MB of RAM, starts in well under a second, and has no browser engine.
 
@@ -214,7 +213,7 @@ refer to upstream Spotifast and do not install this fork.
    [Spotify developer dashboard](https://developer.spotify.com/dashboard),
    create an app with the redirect URI `http://127.0.0.1:8989/login` and
    **Web API** ticked. Spotify requires Premium on the account that creates
-   it. [Getting started](https://spotifast.rocks/getting-started/#make-a-spotify-app)
+   it. [Getting started](docs/_guide/getting-started.md#make-a-spotify-app)
    has the steps.
 2. Paste its Client ID into Siphon and choose **Sign in with Spotify**.
    Approve access in your browser, then return to the app to see your library.
@@ -225,8 +224,8 @@ refer to upstream Spotifast and do not install this fork.
 
 Library access and local playback have separate approvals. Siphon remembers
 both using your computer's protected storage. See
-[Getting started](https://spotifast.rocks/getting-started/) for the full walkthrough
-and [How it connects](https://spotifast.rocks/how-it-connects/) for the details.
+[Getting started](docs/_guide/getting-started.md) for the full walkthrough
+and [How it connects](docs/_reference/how-it-connects.md) for the details.
 
 This fork's SoundCloud and mixed queues use the same local audio output, so
 complete **Set up playback here** before trying either source. If playback
@@ -250,7 +249,7 @@ The spectrum analyser and oscilloscope also work in the collapsed title bar.
   <img src="docs/assets/images/winamp.png" alt="Siphon's Winamp mini player with the built-in skin, equalizer, and playlist" width="320">
 </p>
 
-[Explore the mini player](https://spotifast.rocks/winamp/), including skins,
+[Explore the mini player](docs/_guide/winamp.md), including skins,
 window sizes, controls, and the return to the main player.
 
 ## Music in motion
@@ -263,19 +262,18 @@ window sizes, controls, and the return to the main player.
 
 ## Guides and help
 
-The [upstream guide](https://spotifast.rocks/) describes the original player;
-this fork's updated references live in [docs](docs/).
+The guides and references below live in [docs](docs/).
 
 | You want to… | Read |
 |---|---|
-| Sign in, set up playback, or configure themes, fonts, and proxies | [Getting started](https://spotifast.rocks/getting-started/) |
-| Learn shortcuts, command-line controls, and updates | [Everyday use](https://spotifast.rocks/using-spotifast/) |
-| Find configuration and stored files | [Settings and files](https://spotifast.rocks/settings-and-files/) |
-| Understand scrolling performance and reduce loading delays | [Make it even faster](https://spotifast.rocks/make-it-even-faster/) |
-| Fix "Spotify refused the audio key" or "Spotify is being slow" | [When something goes wrong](https://spotifast.rocks/troubleshooting/) |
-| Understand what is stored and sent | [Privacy](https://spotifast.rocks/privacy/) · [How it connects](https://spotifast.rocks/how-it-connects/) |
-| Check Spotify and librespot limitations | [What Spotify allows](https://spotifast.rocks/what-spotify-allows/) |
-| Understand account risk | [Will my account get banned?](https://spotifast.rocks/what-is-spotifast/#will-my-spotify-account-get-banned) |
+| Sign in, set up playback, or configure themes, fonts, and proxies | [Getting started](docs/_guide/getting-started.md) |
+| Learn shortcuts, command-line controls, and updates | [Everyday use](docs/_guide/using-spotifast.md) |
+| Find configuration and stored files | [Settings and files](docs/_reference/settings-and-files.md) |
+| Understand scrolling performance and reduce loading delays | [Make it even faster](docs/_guide/make-it-even-faster.md) |
+| Fix "Spotify refused the audio key" or "Spotify is being slow" | [When something goes wrong](docs/_guide/troubleshooting.md) |
+| Understand what is stored and sent | [Privacy](docs/_reference/privacy.md) · [How it connects](docs/_reference/how-it-connects.md) |
+| Check Spotify and librespot limitations | [What Spotify allows](docs/_reference/what-spotify-allows.md) |
+| Understand account risk | [Will my account get banned?](docs/_guide/what-is-spotifast.md#will-my-spotify-account-get-banned) |
 
 ## Demo
 

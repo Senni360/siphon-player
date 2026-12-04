@@ -17,8 +17,11 @@ wrong without it.
   app: a song with no match says so in the page.
 - Each listener uses their own Spotify developer app. Never use someone else's
   Client ID.
-- Windows x64 is the only target. Other platforms' code is unverified, so never
-  claim it compiles.
+- Windows x64 is the primary target and the only one `packaging/release.sh`
+  builds. Apple Silicon macOS has an on-demand release workflow
+  (`.github/workflows/macos.yml`) that attaches a Mac build to an existing
+  release. Linux and every other platform are unsupported and their code is
+  unverified, so never claim it compiles.
 
 ## Code
 
@@ -58,7 +61,8 @@ wrong without it.
   `cargo test --all-targets`, adding `-j 2` to the last two if linking runs out
   of memory (`os error 1455`). Add a test when behaviour could quietly regress.
 - Pushing to `main` redeploys the group service in `services/friends` on Vercel.
-  Run its `npm test` when it changes.
+  Run its `npm test` when it changes. Run `npm run check && npm test` in
+  `services/edge` when the phone backend there changes.
 - Discord loads the card's badges from the group service, which serves copies
   of `packaging/icons/encore-badge.*` from `services/friends/assets`. Keep the
   copies identical; the service's badge test checks.
