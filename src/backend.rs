@@ -1545,6 +1545,31 @@ pub enum LocalPlayback {
 /// whichever window exists, instead of an `egui::Context`.
 pub use fastframe_shell::Waker;
 
+/// What the backend was asked to do, recorded for tests in one lock.
+#[cfg(test)]
+#[derive(Default)]
+struct TestSpies {
+    network_statuses: Vec<bool>,
+    playlist_item_requests: Vec<(String, u32, u64)>,
+    playlist_sample_requests: Vec<(String, u32, u64)>,
+    playlist_add_requests: Vec<ApiRequest>,
+    remote_play_requests: Vec<ApiRequest>,
+    remote_shuffle_requests: Vec<ApiRequest>,
+    transfer_requests: Vec<ApiRequest>,
+    queue_requests: Vec<ApiRequest>,
+    queued_tracks: Vec<String>,
+    player_commands: Vec<PlayerCommand>,
+    hybrid_commands: Vec<HybridCommand>,
+    live_requests: Vec<crate::friends::live::Request>,
+    stats_records: Vec<Vec<crate::stats::Play>>,
+    album_type_requests: Vec<Vec<String>>,
+    home_episode_requests: Vec<(Vec<String>, u64)>,
+    library_cache_stores: Vec<crate::account_cache::Cache<Vec<Playlist>>>,
+    playlist_row_removals: Vec<(String, Vec<session_reads::RemovedRow>)>,
+    home_cache_stores: Vec<crate::account_cache::Cache<crate::model::HomeSnapshot>>,
+    top_tracks_requests: Vec<(TopPeriod, u32, bool, u64)>,
+}
+
 /// The interface's handle to the runtime.
 pub struct Backend {
     commands: mpsc::UnboundedSender<Command>,
@@ -1554,44 +1579,7 @@ pub struct Backend {
     thread: Option<std::thread::JoinHandle<()>>,
     offline: bool,
     #[cfg(test)]
-    network_statuses: std::sync::Mutex<Vec<bool>>,
-    #[cfg(test)]
-    playlist_item_requests: std::sync::Mutex<Vec<(String, u32, u64)>>,
-    #[cfg(test)]
-    playlist_sample_requests: std::sync::Mutex<Vec<(String, u32, u64)>>,
-    #[cfg(test)]
-    playlist_add_requests: std::sync::Mutex<Vec<ApiRequest>>,
-    #[cfg(test)]
-    remote_play_requests: std::sync::Mutex<Vec<ApiRequest>>,
-    #[cfg(test)]
-    remote_shuffle_requests: std::sync::Mutex<Vec<ApiRequest>>,
-    #[cfg(test)]
-    transfer_requests: std::sync::Mutex<Vec<ApiRequest>>,
-    #[cfg(test)]
-    queue_requests: std::sync::Mutex<Vec<ApiRequest>>,
-    #[cfg(test)]
-    queued_tracks: std::sync::Mutex<Vec<String>>,
-    #[cfg(test)]
-    player_commands: std::sync::Mutex<Vec<PlayerCommand>>,
-    #[cfg(test)]
-    hybrid_commands: std::sync::Mutex<Vec<HybridCommand>>,
-    #[cfg(test)]
-    live_requests: std::sync::Mutex<Vec<crate::friends::live::Request>>,
-    #[cfg(test)]
-    stats_records: std::sync::Mutex<Vec<Vec<crate::stats::Play>>>,
-    #[cfg(test)]
-    album_type_requests: std::sync::Mutex<Vec<Vec<String>>>,
-    #[cfg(test)]
-    home_episode_requests: std::sync::Mutex<Vec<(Vec<String>, u64)>>,
-    #[cfg(test)]
-    library_cache_stores: std::sync::Mutex<Vec<crate::account_cache::Cache<Vec<Playlist>>>>,
-    #[cfg(test)]
-    playlist_row_removals: std::sync::Mutex<Vec<(String, Vec<session_reads::RemovedRow>)>>,
-    #[cfg(test)]
-    home_cache_stores:
-        std::sync::Mutex<Vec<crate::account_cache::Cache<crate::model::HomeSnapshot>>>,
-    #[cfg(test)]
-    top_tracks_requests: std::sync::Mutex<Vec<(TopPeriod, u32, bool, u64)>>,
+    spies: std::sync::Mutex<TestSpies>,
 }
 
 impl Backend {
@@ -1630,6 +1618,7 @@ impl Backend {
             .name("spotifast-backend".to_string())
             .spawn(move || {
                 runtime.block_on(async move {
+                    prune_art_cache(&worker_art);
                     let mut worker = Worker::new(
                         dirs,
                         engine_config,
@@ -1660,43 +1649,7 @@ impl Backend {
             thread: Some(thread),
             offline: false,
             #[cfg(test)]
-            network_statuses: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            playlist_item_requests: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            playlist_sample_requests: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            playlist_add_requests: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            remote_play_requests: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            remote_shuffle_requests: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            transfer_requests: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            queue_requests: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            queued_tracks: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            player_commands: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            hybrid_commands: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            live_requests: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            stats_records: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            album_type_requests: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            home_episode_requests: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            library_cache_stores: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            playlist_row_removals: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            home_cache_stores: std::sync::Mutex::new(Vec::new()),
-            #[cfg(test)]
-            top_tracks_requests: std::sync::Mutex::new(Vec::new()),
+            spies: std::sync::Mutex::default(),
         }
     }
 
@@ -1741,36 +1694,29 @@ impl Backend {
     pub fn send(&self, command: Command) {
         #[cfg(test)]
         if let Command::Live(request) = &command {
-            self.live_requests.lock().unwrap().push(request.clone());
+            self.spies().live_requests.push(request.clone());
         }
         #[cfg(test)]
         if let Command::StatsRecord { plays, .. } = &command {
-            self.stats_records.lock().unwrap().push(plays.clone());
+            self.spies().stats_records.push(plays.clone());
         }
         #[cfg(test)]
         if let Command::Hybrid(command) = &command {
-            self.hybrid_commands.lock().unwrap().push(command.clone());
+            self.spies().hybrid_commands.push(command.clone());
         }
         #[cfg(test)]
         if let Command::StoreLibraryCache(cache) = &command {
-            self.library_cache_stores
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(cache.clone());
+            self.spies().library_cache_stores.push(cache.clone());
         }
         #[cfg(test)]
         if let Command::RemovePlaylistRows { playlist_id, rows } = &command {
-            self.playlist_row_removals
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            self.spies()
+                .playlist_row_removals
                 .push((playlist_id.clone(), rows.clone()));
         }
         #[cfg(test)]
         if let Command::StoreHomeCache(cache) = &command {
-            self.home_cache_stores
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(cache.clone());
+            self.spies().home_cache_stores.push(cache.clone());
         }
         // The demo has no Spotify, but SoundCloud and YouTube need no account:
         // it reads them for real, so their pages can be tried in it. Tests never do.
@@ -1880,7 +1826,7 @@ impl Backend {
                 | ApiRequest::AddToQueue { .. }
                 | ApiRequest::AddManyToQueue { .. }
         ) {
-            self.queue_requests.lock().unwrap().push(request.clone());
+            self.spies().queue_requests.push(request.clone());
         }
         #[cfg(test)]
         if matches!(
@@ -1890,10 +1836,7 @@ impl Backend {
                 ..
             } | ApiRequest::ShufflePlay { .. }
         ) {
-            self.remote_play_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(request.clone());
+            self.spies().remote_play_requests.push(request.clone());
         }
         #[cfg(test)]
         if matches!(
@@ -1903,14 +1846,11 @@ impl Backend {
                 ..
             }
         ) {
-            self.remote_shuffle_requests
-                .lock()
-                .unwrap()
-                .push(request.clone());
+            self.spies().remote_shuffle_requests.push(request.clone());
         }
         #[cfg(test)]
         if matches!(request, ApiRequest::Transfer { .. }) {
-            self.transfer_requests.lock().unwrap().push(request.clone());
+            self.spies().transfer_requests.push(request.clone());
         }
         #[cfg(test)]
         if matches!(
@@ -1919,10 +1859,7 @@ impl Backend {
                 | ApiRequest::CheckPlaylistDuplicates { .. }
                 | ApiRequest::UpdatePlaylist { .. }
         ) {
-            self.playlist_add_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push(request.clone());
+            self.spies().playlist_add_requests.push(request.clone());
         }
         #[cfg(test)]
         if let ApiRequest::PlaylistItems {
@@ -1931,9 +1868,8 @@ impl Backend {
             generation,
         } = &request
         {
-            self.playlist_item_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            self.spies()
+                .playlist_item_requests
                 .push((id.clone(), *offset, *generation));
         }
         #[cfg(test)]
@@ -1943,20 +1879,16 @@ impl Backend {
             generation,
         } = &request
         {
-            self.playlist_sample_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            self.spies()
+                .playlist_sample_requests
                 .push((id.clone(), *offset, *generation));
         }
         #[cfg(test)]
         if let ApiRequest::HomeEpisodes { shows, generation } = &request {
-            self.home_episode_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push((
-                    shows.iter().map(|show| show.id.clone()).collect(),
-                    *generation,
-                ));
+            self.spies().home_episode_requests.push((
+                shows.iter().map(|show| show.id.clone()).collect(),
+                *generation,
+            ));
         }
         #[cfg(test)]
         if let ApiRequest::TopTracks {
@@ -1966,9 +1898,8 @@ impl Backend {
             generation,
         } = &request
         {
-            self.top_tracks_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
+            self.spies()
+                .top_tracks_requests
                 .push((*period, *offset, *full, *generation));
         }
         self.send(Command::Api(request));
@@ -1978,144 +1909,99 @@ impl Backend {
     pub(crate) fn take_playlist_row_removals(
         &self,
     ) -> Vec<(String, Vec<session_reads::RemovedRow>)> {
-        std::mem::take(
-            &mut *self
-                .playlist_row_removals
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        std::mem::take(&mut self.spies().playlist_row_removals)
     }
 
     #[cfg(test)]
     pub(crate) fn take_library_cache_stores(
         &self,
     ) -> Vec<crate::account_cache::Cache<Vec<Playlist>>> {
-        std::mem::take(
-            &mut *self
-                .library_cache_stores
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        std::mem::take(&mut self.spies().library_cache_stores)
     }
 
     #[cfg(test)]
     pub(crate) fn take_home_cache_stores(
         &self,
     ) -> Vec<crate::account_cache::Cache<crate::model::HomeSnapshot>> {
-        std::mem::take(
-            &mut *self
-                .home_cache_stores
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        std::mem::take(&mut self.spies().home_cache_stores)
     }
 
     #[cfg(test)]
     pub(crate) fn take_home_episode_requests(&self) -> Vec<(Vec<String>, u64)> {
-        std::mem::take(
-            &mut *self
-                .home_episode_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        std::mem::take(&mut self.spies().home_episode_requests)
     }
 
     #[cfg(test)]
     pub(crate) fn take_top_tracks_requests(&self) -> Vec<(TopPeriod, u32, bool, u64)> {
-        std::mem::take(
-            &mut *self
-                .top_tracks_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        std::mem::take(&mut self.spies().top_tracks_requests)
     }
 
     #[cfg(test)]
     pub fn take_playlist_item_requests(&self) -> Vec<(String, u32, u64)> {
-        std::mem::take(
-            &mut *self
-                .playlist_item_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        std::mem::take(&mut self.spies().playlist_item_requests)
     }
 
     #[cfg(test)]
     pub fn take_playlist_sample_requests(&self) -> Vec<(String, u32, u64)> {
-        std::mem::take(
-            &mut *self
-                .playlist_sample_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        std::mem::take(&mut self.spies().playlist_sample_requests)
     }
 
     #[cfg(test)]
     pub fn take_playlist_add_requests(&self) -> Vec<ApiRequest> {
-        std::mem::take(
-            &mut *self
-                .playlist_add_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        std::mem::take(&mut self.spies().playlist_add_requests)
     }
 
     #[cfg(test)]
     pub fn take_remote_play_requests(&self) -> Vec<ApiRequest> {
-        std::mem::take(
-            &mut *self
-                .remote_play_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        std::mem::take(&mut self.spies().remote_play_requests)
     }
 
     #[cfg(test)]
     pub fn take_transfer_requests(&self) -> Vec<ApiRequest> {
-        std::mem::take(&mut *self.transfer_requests.lock().unwrap())
+        std::mem::take(&mut self.spies().transfer_requests)
     }
 
     #[cfg(test)]
     pub fn take_remote_shuffle_requests(&self) -> Vec<ApiRequest> {
-        std::mem::take(&mut *self.remote_shuffle_requests.lock().unwrap())
+        std::mem::take(&mut self.spies().remote_shuffle_requests)
     }
 
     #[cfg(test)]
     pub(crate) fn take_queue_requests(&self) -> Vec<ApiRequest> {
-        std::mem::take(&mut *self.queue_requests.lock().unwrap())
+        std::mem::take(&mut self.spies().queue_requests)
     }
 
     #[cfg(test)]
     pub(crate) fn take_queued_tracks(&self) -> Vec<String> {
-        std::mem::take(&mut *self.queued_tracks.lock().unwrap())
+        std::mem::take(&mut self.spies().queued_tracks)
     }
 
     #[cfg(test)]
     pub(crate) fn take_player_commands(&self) -> Vec<PlayerCommand> {
-        std::mem::take(&mut *self.player_commands.lock().unwrap())
+        std::mem::take(&mut self.spies().player_commands)
     }
 
     #[cfg(test)]
     pub(crate) fn take_live_requests(&self) -> Vec<crate::friends::live::Request> {
-        std::mem::take(&mut *self.live_requests.lock().unwrap())
+        std::mem::take(&mut self.spies().live_requests)
     }
 
     #[cfg(test)]
     pub(crate) fn take_stats_records(&self) -> Vec<Vec<crate::stats::Play>> {
-        std::mem::take(&mut *self.stats_records.lock().unwrap())
+        std::mem::take(&mut self.spies().stats_records)
     }
 
     #[cfg(test)]
     pub(crate) fn take_hybrid_commands(&self) -> Vec<HybridCommand> {
-        std::mem::take(&mut *self.hybrid_commands.lock().unwrap())
+        std::mem::take(&mut self.spies().hybrid_commands)
     }
 
     pub fn player(&self, command: PlayerCommand) {
         #[cfg(test)]
-        self.player_commands.lock().unwrap().push(command.clone());
+        self.spies().player_commands.push(command.clone());
         #[cfg(test)]
         if let PlayerCommand::AddToQueue(uri) = &command {
-            self.queued_tracks.lock().unwrap().push(uri.clone());
+            self.spies().queued_tracks.push(uri.clone());
         }
         self.send(Command::Player(command));
     }
@@ -2124,40 +2010,31 @@ impl Backend {
     /// engine waits for it to come back instead of retrying.
     pub fn network_status(&self, reachable: bool) {
         #[cfg(test)]
-        self.network_statuses
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(reachable);
+        self.spies().network_statuses.push(reachable);
         self.send(Command::NetworkStatus(reachable));
     }
 
     #[cfg(test)]
     pub fn take_network_statuses(&self) -> Vec<bool> {
-        std::mem::take(
-            &mut *self
-                .network_statuses
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        std::mem::take(&mut self.spies().network_statuses)
     }
 
     pub(crate) fn album_types(&self, uris: Vec<String>) {
         #[cfg(test)]
-        self.album_type_requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(uris.clone());
+        self.spies().album_type_requests.push(uris.clone());
         self.send(Command::AlbumTypes(uris));
     }
 
     #[cfg(test)]
     pub(crate) fn take_album_type_requests(&self) -> Vec<Vec<String>> {
-        std::mem::take(
-            &mut *self
-                .album_type_requests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        )
+        std::mem::take(&mut self.spies().album_type_requests)
+    }
+
+    #[cfg(test)]
+    fn spies(&self) -> std::sync::MutexGuard<'_, TestSpies> {
+        self.spies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn poll(&self) -> Vec<Event> {
@@ -2321,6 +2198,21 @@ impl PlaylistHeaderLookup {
     }
 }
 
+/// The most artwork kept on disk between runs.
+const ART_CACHE_LIMIT: u64 = 512 * 1024 * 1024;
+
+/// Trim the artwork cache once per start, off the reactor threads, oldest
+/// first. A cache folder that does not exist yet has nothing to trim.
+fn prune_art_cache(art: &ArtLoader) {
+    let art = art.clone();
+    tokio::task::spawn_blocking(move || match art.prune_disk_cache(ART_CACHE_LIMIT) {
+        Ok(0) => {}
+        Ok(freed) => log::info!("Artwork cache trimmed by {freed} bytes"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => log::warn!("Could not trim the artwork cache: {error}"),
+    });
+}
+
 struct Worker {
     youtube_session: youtube_account::SharedSession,
     youtube_login: Option<tokio::sync::watch::Sender<bool>>,
@@ -2470,7 +2362,11 @@ impl Worker {
     ) -> Self {
         let saved_matches = crate::downloads::saved::Saved::new(dirs.spotify_matches_file());
         Self {
-            hybrid: hybrid::HybridRuntime::default(),
+            hybrid: hybrid::HybridRuntime::new(crate::soundcloud::api::Client::new(
+                http.clone(),
+                None,
+                None,
+            )),
             edge: None,
             edge_allowed: false,
             friends_feed: None,
@@ -2949,7 +2845,7 @@ impl Worker {
                 Command::SoundCloudLibrary(request) => self.soundcloud_library(request),
                 Command::YouTubeAccount(request) => self.youtube_account(request),
                 Command::ForYou(request) => {
-                    let client = self.soundcloud_client().expect("SoundCloud initialized");
+                    let client = self.soundcloud();
                     let http = self.http.client().ok();
                     // Spotify is asked about artists over the playback session only,
                     // so recommendations never spend the Web API's quota.
@@ -3042,16 +2938,15 @@ impl Worker {
                 Command::ArtistLinks => self.artist_links(),
                 Command::FindArtistFor { uri, name } => self.find_artist_for(uri, name),
                 Command::ArtistNews(accounts) => {
-                    if let Some(client) = self.soundcloud_client() {
-                        let events = self.events.clone();
-                        let waker = self.waker.clone();
-                        let today = jiff::Zoned::now().date().to_string();
-                        tokio::spawn(async move {
-                            let news = crate::artist_sources::news(&client, accounts, today).await;
-                            let _ = events.send(Event::ArtistNews(news));
-                            waker.wake();
-                        });
-                    }
+                    let client = self.soundcloud();
+                    let events = self.events.clone();
+                    let waker = self.waker.clone();
+                    let today = jiff::Zoned::now().date().to_string();
+                    tokio::spawn(async move {
+                        let news = crate::artist_sources::news(&client, accounts, today).await;
+                        let _ = events.send(Event::ArtistNews(news));
+                        waker.wake();
+                    });
                 }
                 Command::YouTubeStream {
                     tag,
@@ -3440,10 +3335,7 @@ impl Worker {
                     if request.query.is_empty() {
                         continue;
                     }
-                    let client = self
-                        .soundcloud_client()
-                        .expect("SoundCloud initialized before commands")
-                        .anonymous();
+                    let client = self.soundcloud().anonymous();
                     let path = self.dirs.state.join("soundcloud-client.json");
                     let events = self.events.clone();
                     let waker = self.waker.clone();
@@ -3462,7 +3354,7 @@ impl Worker {
                     );
                 }
                 Command::ResolvePlaylistLink { url, request } => {
-                    let client = self.soundcloud_client().expect("SoundCloud initialized");
+                    let client = self.soundcloud();
                     let path = self.dirs.state.join("soundcloud-client.json");
                     let events = self.events.clone();
                     let waker = self.waker.clone();
@@ -3475,9 +3367,7 @@ impl Worker {
                     });
                 }
                 Command::AddSoundCloudPlaylist { id, request } => {
-                    let client = self
-                        .soundcloud_client()
-                        .expect("SoundCloud initialized before commands");
+                    let client = self.soundcloud();
                     let events = self.events.clone();
                     let waker = self.waker.clone();
                     tokio::spawn(async move {
@@ -3568,7 +3458,7 @@ impl Worker {
                     generation,
                     cursor,
                 } => {
-                    let client = self.soundcloud_client().expect("SoundCloud initialized");
+                    let client = self.soundcloud();
                     let client_path = self.dirs.state.join("soundcloud-client.json");
                     let events = self.events.clone();
                     let waker = self.waker.clone();
@@ -6506,6 +6396,16 @@ fn explain_restricted(response: &mut ApiResponse) {
     }
 }
 
+/// A session-only request that reached Web API routing, which has no route
+/// for it. Logged as the bug it is and answered with an error.
+fn misrouted(what: &str) -> ApiError {
+    log::error!("{what} reached Web API routing; it is handled before it");
+    ApiError::Status {
+        status: 500,
+        message: format!("{what} could not be loaded."),
+    }
+}
+
 /// The device a player command is aimed at, for the commands Connect can carry.
 fn refusable_device(request: &ApiRequest) -> Option<String> {
     match request {
@@ -6744,11 +6644,39 @@ async fn handle_once(
             generation,
             result: routed!(top_artists("medium_term", 20)).map(|page| page.items),
         },
-        ApiRequest::MadeForYou { .. }
-        | ApiRequest::NewReleases { .. }
-        | ApiRequest::NewReleaseTracks { .. }
-        | ApiRequest::HiddenSongs { .. }
-        | ApiRequest::SetHiddenInPlaylist { .. } => unreachable!("handled before Web API routing"),
+        // Each of these returns before Web API routing. Release builds abort
+        // on panic, so a request that slips through answers with an error.
+        ApiRequest::MadeForYou { generation, .. } => {
+            let error = misrouted("Made for you");
+            ApiResponse::MadeForYou {
+                generation,
+                personalized: false,
+                result: Err(error.clone()),
+                top_mixes: Err(error),
+            }
+        }
+        ApiRequest::NewReleases { generation } => ApiResponse::NewReleases {
+            generation,
+            result: Err(misrouted("New releases")),
+        },
+        ApiRequest::NewReleaseTracks { generation, .. } => ApiResponse::NewReleaseTracks {
+            generation,
+            result: Err(misrouted("New release songs")),
+        },
+        ApiRequest::HiddenSongs { generation } => ApiResponse::HiddenSongs {
+            generation,
+            result: Err(misrouted("Hidden songs")),
+        },
+        ApiRequest::SetHiddenInPlaylist {
+            playlist_uri,
+            track_uri,
+            hidden,
+        } => ApiResponse::HiddenInPlaylistSet {
+            playlist_uri,
+            track_uri,
+            hidden,
+            result: Err(misrouted("Hiding a song")),
+        },
         ApiRequest::MyPlaylists { offset, generation } => ApiResponse::MyPlaylists {
             offset,
             generation,

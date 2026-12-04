@@ -47,10 +47,12 @@ pub enum HybridCommand {
     },
 }
 
-#[derive(Default)]
 pub(super) struct HybridRuntime {
     pub(super) account: crate::soundcloud::account::Account,
-    client: Option<Client>,
+    /// Always present: built with the worker, so no SoundCloud path can find
+    /// it missing. `init_soundcloud` swaps in the saved public client ID and
+    /// `install_soundcloud_account` the signed-in token.
+    client: Client,
     pub(super) account_generation: u64,
     pub(super) account_request: u64,
     active_account_request: u64,
@@ -93,6 +95,51 @@ pub(super) struct HybridRuntime {
     catalogue_context: Option<tokio::task::AbortHandle>,
 }
 
+impl HybridRuntime {
+    pub(super) fn new(client: Client) -> Self {
+        Self {
+            account: Default::default(),
+            client,
+            account_generation: Default::default(),
+            account_request: Default::default(),
+            active_account_request: Default::default(),
+            account_lease: Default::default(),
+            engine: Default::default(),
+            tag: Default::default(),
+            track: Default::default(),
+            position_ms: Default::default(),
+            playing: Default::default(),
+            owned: Default::default(),
+            waiting_for_engine: Default::default(),
+            claimed: Default::default(),
+            releasing: Default::default(),
+            pending: Default::default(),
+            player_waiting: Default::default(),
+            owner_generation: Default::default(),
+            player_waiting_generation: Default::default(),
+            streams: Default::default(),
+            preload_uri: Default::default(),
+            restart_pending: Default::default(),
+            shutdown_pending: Default::default(),
+            signout_pending: Default::default(),
+            youtube_load: Default::default(),
+            youtube_preload: Default::default(),
+            youtube_ahead: Default::default(),
+            ahead_uri: Default::default(),
+            youtube_context: Default::default(),
+            youtube_tracks: Default::default(),
+            youtube_links: Default::default(),
+            remote_running: Default::default(),
+            remote_signin: Default::default(),
+            artist_links: Default::default(),
+            youtube_warming: Default::default(),
+            soundcloud_load: Default::default(),
+            soundcloud_preload: Default::default(),
+            catalogue_context: Default::default(),
+        }
+    }
+}
+
 impl Worker {
     pub(super) fn fail_waiting_hybrid(&mut self) {
         if !std::mem::take(&mut self.hybrid.waiting_for_engine) {
@@ -112,7 +159,14 @@ impl Worker {
 
     /// Catalogue adapters clone this handle to share discovery, cooldown and
     /// account scope with playback instead of constructing another client.
+    ///
+    /// Never `None`; the `Option` stays so optional-source callers keep
+    /// their shape. Code that needs the client uses [`Self::soundcloud`].
     pub(super) fn soundcloud_client(&self) -> Option<Client> {
+        Some(self.soundcloud())
+    }
+
+    pub(super) fn soundcloud(&self) -> Client {
         self.hybrid.client.clone()
     }
 
@@ -121,7 +175,7 @@ impl Worker {
         let saved = std::fs::read_to_string(self.dirs.state.join("soundcloud-client.json"))
             .ok()
             .and_then(|s| serde_json::from_str::<String>(&s).ok());
-        self.hybrid.client = Some(Client::new(self.http.clone(), saved, None));
+        self.hybrid.client = Client::new(self.http.clone(), saved, None);
     }
 
     pub(super) fn connect_soundcloud(
@@ -135,7 +189,7 @@ impl Worker {
             connect::Input,
         };
         let connection = Connection::begin(&self.credentials);
-        let client = self.soundcloud_client().expect("SoundCloud initialized");
+        let client = self.soundcloud();
         let commands = self.commands.clone();
         let events = self.events.clone();
         let waker = self.waker.clone();
@@ -184,9 +238,7 @@ impl Worker {
     pub(super) fn restore_soundcloud_account(&self) {
         let connection = crate::soundcloud::account::Connection::begin(&self.credentials);
         let path = self.dirs.soundcloud_account_file();
-        let client = self
-            .soundcloud_client()
-            .expect("SoundCloud initialized before commands");
+        let client = self.soundcloud();
         let commands = self.commands.clone();
         tokio::spawn(async move {
             let state =
@@ -271,22 +323,18 @@ impl Worker {
         }
         self.hybrid.active_account_request = request;
         self.hybrid.account_lease = Some(self.credentials.lease(CredentialSlot::SoundCloud));
-        let id = self.hybrid.client.as_ref().and_then(Client::client_id);
-        if let Some(previous) = &self.hybrid.client {
-            previous.revoke();
-        }
+        let id = self.hybrid.client.client_id();
+        self.hybrid.client.revoke();
         let generation = self.hybrid.account_generation.wrapping_add(1);
         let commands = self.commands.clone();
-        self.hybrid.client = Some(
-            Client::new(
-                self.http.clone(),
-                id,
-                account.token().map(|s| s.expose().to_owned()),
-            )
-            .on_session_expired(move || {
-                let _ = commands.send(Command::SoundCloudSessionExpired(generation));
-            }),
-        );
+        self.hybrid.client = Client::new(
+            self.http.clone(),
+            id,
+            account.token().map(|s| s.expose().to_owned()),
+        )
+        .on_session_expired(move || {
+            let _ = commands.send(Command::SoundCloudSessionExpired(generation));
+        });
         self.hybrid.account_generation = generation;
         self.hybrid.streams.clear();
         self.hybrid.preload_uri = None;
@@ -830,7 +878,7 @@ impl Worker {
             return;
         }
         let account_generation = self.hybrid.account_generation;
-        let client = self.hybrid.client.as_ref().unwrap().clone();
+        let client = self.soundcloud();
         let commands = self.commands.clone();
         let path = self.dirs.state.join("soundcloud-client.json");
         let task = tokio::spawn(async move {
@@ -1005,7 +1053,7 @@ impl Worker {
             return;
         }
         let account_generation = self.hybrid.account_generation;
-        let client = self.hybrid.client.as_ref().unwrap().clone();
+        let client = self.soundcloud();
         let api = Arc::clone(&self.api);
         let engine = self.engine.clone();
         let commands = self.commands.clone();
@@ -1362,7 +1410,7 @@ mod tests {
             super::super::authorization_tests::worker("soundcloud-resolver-cancel");
         runtime.block_on(async {
             let mut server = HangingApi::new().await;
-            worker.hybrid.client = Some(server.client());
+            worker.hybrid.client = server.client();
             let tag = PlaybackTag {
                 generation: 1,
                 occurrence: crate::hybrid_queue::EntryId(1),
@@ -1436,7 +1484,7 @@ mod tests {
             super::super::authorization_tests::worker("soundcloud-context-cancel");
         runtime.block_on(async {
             let mut server = HangingApi::new().await;
-            worker.hybrid.client = Some(server.client());
+            worker.hybrid.client = server.client();
             worker.resolve_hybrid_context(1, "soundcloud:track:30".into());
             assert_eq!(server.request().await, "/tracks/30");
             worker.resolve_hybrid_context(2, "soundcloud:track:31".into());
@@ -1507,7 +1555,7 @@ mod tests {
             super::super::authorization_tests::worker("soundcloud-resolver-drop");
         runtime.block_on(async {
             let mut server = HangingApi::new().await;
-            worker.hybrid.client = Some(server.client());
+            worker.hybrid.client = server.client();
             let tag = PlaybackTag {
                 generation: 1,
                 occurrence: crate::hybrid_queue::EntryId(1),
@@ -1719,8 +1767,8 @@ mod tests {
         let (runtime, mut worker, events) =
             super::super::authorization_tests::worker("hybrid-playback-setup");
         runtime.block_on(async {
-            // Deliberately no SoundCloud client: this must fail before any
-            // resolver access, for Spotify and SoundCloud alike.
+            // No reachable SoundCloud: this must fail before any resolver
+            // access, for Spotify and SoundCloud alike.
             for uri in ["spotify:track:a", "soundcloud:track:7"] {
                 let tag = PlaybackTag {
                     generation: 1,
