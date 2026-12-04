@@ -4134,7 +4134,9 @@ impl Worker {
             // no longer be read goes too, logged rather than shown, since
             // nothing it could say is anything the listener can act on. A
             // load that finds nothing, as at every start after the first,
-            // has nothing to retire and touches no store.
+            // has nothing to retire and touches no store, unless the old
+            // plaintext file is still on disk behind the revocation marker
+            // because an earlier removal failed: that one is tried again.
             let retire = match result {
                 Ok(loaded) => {
                     if let Some(error) = &loaded.warning {
@@ -4146,7 +4148,7 @@ impl Worker {
                     log::warn!("could not read the old shared Spotify grant: {error}");
                     true
                 }
-            };
+            } || self.credentials.has_legacy_shared_file();
             if retire {
                 if let Err(error) = self.credentials.revoke(CredentialSlot::Shared) {
                     log::warn!("could not retire the old shared Spotify grant: {error}");
@@ -10298,6 +10300,39 @@ mod authorization_tests {
             .block_on(worker.credentials.lease(CredentialSlot::Shared).load())
             .unwrap();
         assert!(reread.grant.is_none());
+        assert!(!worker.signed_in);
+        assert!(
+            !events
+                .try_iter()
+                .any(|event| matches!(event, Event::Error(_))),
+            "nothing is shown about a retired grant"
+        );
+        let _ = std::fs::remove_dir_all(worker.dirs.state.parent().unwrap());
+    }
+
+    /// An old plaintext shared grant an earlier removal left behind its
+    /// revocation marker is removed at the next start, quietly. The marker
+    /// hides it from the load, so only the file on disk says it is there.
+    #[test]
+    fn a_retired_shared_file_left_behind_its_marker_is_removed_at_start() {
+        let (runtime, mut worker, events) = worker("retired-shared-file-left-behind");
+        let _entered = runtime.enter();
+        worker.credentials.revoke(CredentialSlot::Shared).unwrap();
+        assert!(retired_grant_marker(&worker).exists());
+        let legacy = worker.dirs.shared_web_token_file();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, b"{}").unwrap();
+        let lease = worker.credentials.lease(CredentialSlot::Shared);
+        worker.restore_pending[CredentialSlot::Shared.index()] = true;
+        let loaded = runtime.block_on(lease.load());
+        assert!(
+            matches!(&loaded, Ok(loaded) if loaded.grant.is_none() && loaded.warning.is_none()),
+            "the marker hides the file from the load"
+        );
+        worker.on_credentials_restored(CredentialSlot::Shared, lease, loaded);
+        assert!(!worker.restore_pending[CredentialSlot::Shared.index()]);
+        assert!(!legacy.exists(), "the leftover file is removed");
+        assert!(retired_grant_marker(&worker).exists(), "the marker stays");
         assert!(!worker.signed_in);
         assert!(
             !events
