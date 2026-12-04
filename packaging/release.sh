@@ -26,10 +26,7 @@ public=$(openssl pkey -in "$KEY" -pubout -outform DER | tail -c 32 | od -An -tx1
 test "$public" = "$(tr -d ' \r\n' < assets/update-public-key.hex)" || die "$KEY is not the key the app trusts"
 
 # There is no CI, so the release runs the same checks as a push to main.
-cargo fmt --all -- --check || die "run cargo fmt --all"
-cargo clippy --all-targets -j 2 -- -D warnings || die "clippy found warnings"
-cargo test --all-targets -j 2 || die "tests failed"
-(cd services/friends && npm test) || die "the group service's tests failed"
+SIPHON_JOBS=2 packaging/check.sh --all || die "the checks failed"
 
 # A failed build leaves nothing behind to clean up by hand.
 trap 'git checkout -q -- Cargo.toml Cargo.lock' ERR
