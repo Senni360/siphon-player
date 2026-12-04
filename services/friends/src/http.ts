@@ -2,6 +2,11 @@ import { httpsUrl, sourceUrl } from './urls.js';
 
 export class HttpError extends Error { constructor(public status: number, message: string, public retryAfter?: number) { super(message); } }
 export const fail = (status: number, message: string, retryAfter?: number): never => { throw new HttpError(status, message, retryAfter); };
+/** Stored JSON, or null when it is missing or unreadable, so bad data never throws. */
+export function parsed<T>(value: string | null): T | null {
+  if (value === null) return null;
+  try { return JSON.parse(value) as T; } catch { return null; }
+}
 export const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), {
   status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' },
 });

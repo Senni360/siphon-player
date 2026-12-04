@@ -1,6 +1,6 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { body, fail, https, json, text, validateUrl } from './http.js';
+import { body, fail, https, json, parsed, text, validateUrl } from './http.js';
 import type { Rights, Storage, User } from './storage.js';
 
 // Live state is small, short-lived and written often, so it stays out of the
@@ -35,10 +35,6 @@ const presenceKey = (id: string) => `presence:${id}`;
 const STATS_PERIODS = ['month', 'all'];
 const statsKey = (id: string, period: string) => `stats:${id}:${period}`;
 const STATS_SECONDS: Record<string, number> = { month: 40 * 86400, all: 400 * 86400 };
-function parsed<T>(value: string | null): T | null {
-  if (value === null) return null;
-  try { return JSON.parse(value) as T; } catch { return null; }
-}
 const backgroundKey = (id: string) => `background:${id}`;
 const BACKGROUND_PREVIEW = 3;
 function position(value: unknown): number {

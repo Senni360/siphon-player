@@ -3,7 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { MAX_POSTS, MAX_RECIPIENTS, MAX_REPLIES, MAX_USERS, StorageFullError } from './storage.js';
 import { badge, plainBadge } from './badge.js';
 import { audioRoute, type AudioStore } from './audio.js';
-import { HttpError, body, fail, https, json, text, validateUrl } from './http.js';
+import { HttpError, body, fail, https, json, parsed, text, validateUrl } from './http.js';
 import { createLive, song } from './live.js';
 import { createRemote } from './remote.js';
 import { FIRST_GROUP, admitPending, fullRights, groupById, groupRoute, keepDevices, manages, memberOf, memberRights, mergeUsers, removeMember, requestGroup, withGroups } from './groups.js';
@@ -301,8 +301,11 @@ export function createService(storage: Storage, inviteCode: string, ask: Ask = n
         const code = text(input.code, 'code', 20).toUpperCase().replace(/[^A-Z0-9]/g, '');
         const device = text(input.device, 'device', 60, true) || 'Phone';
         const [held] = await storage.liveRead([linkKey(code)], signal);
-        if (!held) return fail(404, "That code isn't right, or it ran out. Make a new one on your computer.");
-        const link = JSON.parse(held) as { user_id: string; client_id?: string };
+        const link = parsed<{ user_id?: unknown; client_id?: string }>(held);
+        if (!link || typeof link !== 'object' || typeof link.user_id !== 'string') {
+          if (held) await storage.liveDelete(linkKey(code), signal);
+          return fail(404, "That code isn't right, or it ran out. Make a new one on your computer.");
+        }
         await storage.liveDelete(linkKey(code), signal);
         const secret = randomBytes(32).toString('hex');
         const name = await change(storage, s => {
@@ -311,7 +314,7 @@ export function createService(storage: Storage, inviteCode: string, ask: Ask = n
           return account.display_name;
         }, signal);
         roster = null;
-        return json({ user_id: link.user_id, display_name: name, secret, client_id: link.client_id ?? null }, 201);
+        return json({ user_id: link.user_id, display_name: name, secret, client_id: typeof link.client_id === 'string' ? link.client_id : null }, 201);
       }
       const bearer = request.headers.get('authorization');
       if (!bearer || !/^Bearer [a-f0-9]{64}$/.test(bearer)) return fail(401, 'Sign in to the group');
@@ -537,10 +540,11 @@ export function createService(storage: Storage, inviteCode: string, ask: Ask = n
         const row = (state.playlists ?? []).find(p => p.id === sharedList[1] && p.group_id === group.id);
         if (!row || !seenByReader(row, user.user_id)) return fail(404, 'Playlist not found');
         const [stored] = await storage.liveRead([playlistKey(row.id)], signal);
-        if (stored === null) return fail(404, 'Playlist not found');
+        const items = parsed<unknown>(stored);
+        if (stored === null || !Array.isArray(items)) return fail(404, 'Playlist not found');
         // Being opened keeps a list from expiring.
         await storage.livePut(playlistKey(row.id), stored, PLAYLIST_SECONDS, signal);
-        return json({ id: row.id, name: row.name, items: JSON.parse(stored) });
+        return json({ id: row.id, name: row.name, items });
       }
       if (sharedList && method === 'DELETE') {
         await memberChange(storage, secret_hash, (s, current) => {

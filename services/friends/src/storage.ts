@@ -193,7 +193,7 @@ export class MemoryStorage implements Storage {
   async liveCas(key: string, previous: number, value: string, seconds: number, signal?: AbortSignal) {
     signal?.throwIfAborted();
     const old = this.liveValue(key);
-    if ((old === null ? 0 : (JSON.parse(old) as { revision: number }).revision) !== previous) return false;
+    if (liveRevision(old) !== previous) return false;
     await this.livePut(key, value, seconds);
     return true;
   }
@@ -215,6 +215,15 @@ export class MemoryStorage implements Storage {
   }
 }
 
+/** A live document's revision. One that can't be read counts as absent, so a write can replace it. */
+function liveRevision(old: string | null): unknown {
+  if (old === null) return 0;
+  try {
+    const value = JSON.parse(old) as { revision?: unknown } | null;
+    return value && typeof value === 'object' ? value.revision : 0;
+  } catch { return 0; }
+}
+
 const CAS = `local old = redis.call('GET', KEYS[1])
 local revision = 0
 if old then revision = cjson.decode(old).revision end
@@ -222,7 +231,10 @@ if revision ~= tonumber(ARGV[1]) then return 0 end
 redis.call('SET', KEYS[1], ARGV[2]); return 1`;
 const LIVE_CAS = `local old = redis.call('GET', KEYS[1])
 local revision = 0
-if old then revision = cjson.decode(old).revision end
+if old then
+  local ok, value = pcall(cjson.decode, old)
+  if ok and type(value) == 'table' then revision = value.revision end
+end
 if revision ~= tonumber(ARGV[1]) then return 0 end
 redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3]); return 1`;
 const LIMIT = `local n = redis.call('INCR', KEYS[1])
@@ -267,7 +279,8 @@ export class RedisStorage implements Storage {
       await reader.cancel().catch(() => {});
       throw error;
     } finally { signal.removeEventListener('abort', cancel); reader.releaseLock(); }
-    const value = JSON.parse(Buffer.concat(chunks, size).toString('utf8')) as { result?: unknown; error?: unknown } | null;
+    let value: { result?: unknown; error?: unknown } | null;
+    try { value = JSON.parse(Buffer.concat(chunks, size).toString('utf8')) as typeof value; } catch { throw new Error('Storage unavailable'); }
     if (!value || typeof value !== 'object' || 'error' in value || !('result' in value)) throw new Error('Storage unavailable');
     return value.result;
   }
@@ -275,7 +288,10 @@ export class RedisStorage implements Storage {
     const result = await this.command(['GET', `${this.prefix}:state`], signal);
     if (result === null) return empty();
     if (typeof result !== 'string' || Buffer.byteLength(result) > MAX_STATE_BYTES) throw new Error('Invalid stored group');
-    return storedState(JSON.parse(result));
+    let stored: unknown;
+    // Never read a broken group as empty: the next write would replace everyone's data.
+    try { stored = JSON.parse(result); } catch { throw new Error('Invalid stored group'); }
+    return storedState(stored);
   }
   async compareAndSet(previous: number, next: State, signal?: AbortSignal) {
     signal?.throwIfAborted();

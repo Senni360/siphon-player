@@ -1,4 +1,4 @@
-import { body, fail, json, text } from './http.js';
+import { body, fail, json, parsed, text } from './http.js';
 import { MAX_MESSAGE_BYTES, type Storage, type User } from './storage.js';
 
 // A phone uses Encore on the listener's computer through here: it leaves commands,
@@ -44,12 +44,17 @@ const toPhone = (user: string) => `remote:${user}:to-phone`;
 
 interface Inbox { revision: number; items: unknown[] }
 
-const parsed = (stored: string | null) => stored ? JSON.parse(stored) as unknown : null;
+/** An unreadable inbox reads as empty, and the next write replaces it. */
+function inboxOf(stored: string | null): Inbox {
+  const inbox = parsed<Partial<Inbox>>(stored);
+  if (!inbox || typeof inbox !== 'object' || !Number.isSafeInteger(inbox.revision) || !Array.isArray(inbox.items)) return { revision: 0, items: [] };
+  return inbox as Inbox;
+}
 
 export function createRemote(storage: Storage, clock: () => number = Date.now) {
   async function read(user: string, signal: AbortSignal): Promise<Inbox> {
     const [stored] = await storage.liveRead([inboxKey(user)], signal);
-    return stored ? JSON.parse(stored) as Inbox : { revision: 0, items: [] };
+    return inboxOf(stored);
   }
 
   async function write(user: string, change: (inbox: Inbox) => void, signal: AbortSignal): Promise<Inbox> {
@@ -124,7 +129,7 @@ export function createRemote(storage: Storage, clock: () => number = Date.now) {
     // what the phone itself is playing.
     if (path === '/live/remote/poll' && method === 'GET') {
       const [stored, wanted, phone] = await storage.liveRead([inboxKey(me), wantedKey(me), phoneKey(me)], signal);
-      const held = stored ? (JSON.parse(stored) as Inbox).items : [];
+      const held = inboxOf(stored).items;
       let commands: unknown[] = [];
       if (held.length) {
         await write(me, inbox => { commands = inbox.items; inbox.items = []; }, signal);
@@ -202,7 +207,8 @@ export function createRemote(storage: Storage, clock: () => number = Date.now) {
       }
       if (method === 'GET') {
         const [stored] = await storage.liveRead([replyKey(me, reply[1])], signal);
-        return json(stored ? { ready: true, reply: JSON.parse(stored) as unknown } : { ready: false });
+        const answer = parsed<unknown>(stored);
+        return json(answer !== null ? { ready: true, reply: answer } : { ready: false });
       }
     }
     return null;
