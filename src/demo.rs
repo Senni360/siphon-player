@@ -12661,7 +12661,7 @@ mod tests {
         click(&mut app, "Done", Role::Button);
 
         // #then the song is in the mix, still liked, and the list closed
-        assert_eq!(in_mix(&app), [now.clone()]);
+        assert_eq!(in_mix(&app), std::slice::from_ref(&now));
         assert_eq!(app.is_saved(&now), Some(true));
         let tree = accessible_frame(&ctx, &mut app, vec![]);
         assert!(
