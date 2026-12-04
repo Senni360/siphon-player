@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use serde::Deserialize;
 
 use crate::api::models::{ArtistRef, Track};
+use crate::text::{FoldOptions, fold};
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(crate) struct Candidate {
@@ -309,81 +310,19 @@ pub(super) fn youtube_url(text: &str) -> Option<String> {
     Some(format!("https://www.youtube.com/watch?v={id}"))
 }
 
-/// Accented letters grouped under the letter they are read as, so an upload
-/// that drops the diacritics still says the same name. Covers the Latin
-/// blocks; letters from other scripts are left alone.
-const ACCENT_GROUPS: &[(&str, &str)] = &[
-    ("a", "àáâãäåāăąǎǟǡǻȁȃȧḁạảấầẩẫậắằẳẵặɑ"),
-    ("ae", "æ"),
-    ("b", "ḃḅḇƀ"),
-    ("c", "çćĉċčḉ"),
-    ("d", "ďḋḍḏḑḓđð"),
-    ("e", "èéêëēĕėęěȅȇȩḕḗḙḛḝẹẻẽếềểễệ"),
-    ("f", "ḟ"),
-    ("g", "ĝğġģǧǵḡ"),
-    ("h", "ĥȟḣḥḧḩḫẖħ"),
-    ("i", "ìíîïĩīĭįİǐȉȋḭḯỉịıɨ"),
-    ("j", "ĵǰ"),
-    ("k", "ķǩḱḳḵ"),
-    ("l", "ĺļľḷḹḻḽł"),
-    ("m", "ḿṁṃ"),
-    ("n", "ñńņňǹṅṇṉṋŋ"),
-    ("o", "òóôõöōŏőơǒǫǭȍȏȫȭȯȱṍṏṑṓọỏốồổỗộớờởỡợø"),
-    ("oe", "œ"),
-    ("p", "ṕṗ"),
-    ("r", "ŕŗřȑȓṙṛṝṟ"),
-    ("s", "śŝşšșṡṣṥṧṩʂ"),
-    ("ss", "ß"),
-    ("t", "ţťțṫṭṯṱẗŧ"),
-    ("th", "þ"),
-    ("u", "ùúûüũūŭůűųưǔǖǘǚǜȕȗṳṵṷṹṻụủứừửữựʉ"),
-    ("v", "ṽṿ"),
-    ("w", "ŵẁẃẅẇẉẘ"),
-    ("x", "ẋẍ"),
-    ("y", "ýÿŷȳẏẙỳỵỷỹ"),
-    ("z", "źżžẑẓẕƶ"),
-];
+/// The fold the gates compare: the base fold of `crate::text`, with `$`, `&`
+/// and emoji kept so they still separate words. `services/edge/src/matcher.mjs`
+/// folds the same way.
+const FOLD: FoldOptions = FoldOptions::KEEP_SYMBOLS;
 
-fn accent_base(c: char) -> Option<&'static str> {
-    ACCENT_GROUPS
-        .iter()
-        .find(|(_, letters)| letters.contains(c))
-        .map(|(base, _)| *base)
-}
-
-/// Fold a title or name to the form the gates compare: compatibility forms
-/// unified, apostrophes removed, diacritics dropped, lowercase, everything
-/// else kept so `$`, `&` and emoji still separate words.
-fn fold(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '\'' | '\u{2018}' | '\u{2019}' | '\u{02BC}' | '\u{00B4}' | '`' => continue,
-            '\u{FF01}'..='\u{FF5E}' => {
-                if let Some(ascii) = char::from_u32(c as u32 - 0xFEE0) {
-                    out.extend(ascii.to_lowercase());
-                }
-                continue;
-            }
-            '\u{3000}' => {
-                out.push(' ');
-                continue;
-            }
-            _ => {}
-        }
-        for lower in c.to_lowercase() {
-            if let Some(base) = accent_base(lower) {
-                out.push_str(base);
-            } else {
-                out.push(lower);
-            }
-        }
-    }
-    out
-}
+/// [`FOLD`] with `$` read as `s`.
+const FOLD_DOLLAR_AS_S: FoldOptions = FoldOptions {
+    dollar_as_s: true,
+    ..FOLD
+};
 
 fn tokens_of(text: &str) -> Vec<String> {
-    fold(text)
+    fold(text, FOLD)
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .map(str::to_owned)
@@ -397,8 +336,7 @@ fn set(tokens: impl IntoIterator<Item = String>) -> BTreeSet<String> {
 /// The same words with `$` read as `s`, used only when the primary spelling
 /// does not line up: `$uicideboy$` and `Suicideboys` are one name.
 fn secondary_tokens(text: &str) -> Vec<String> {
-    fold(text)
-        .replace('$', "s")
+    fold(text, FOLD_DOLLAR_AS_S)
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .map(str::to_owned)
@@ -643,7 +581,7 @@ fn strip_credit_tail(part: &str) -> &str {
         starts.push((start, part.len()));
     }
     for (start, end) in starts {
-        let word = fold(&part[start..end]);
+        let word = fold(&part[start..end], FOLD);
         if CREDIT_TAIL.contains(&word.as_str()) {
             return part[..start].trim_end();
         }
@@ -773,9 +711,9 @@ fn publisher_credit(primary: &BTreeSet<String>, candidate: &Candidate) -> bool {
     if primary.is_empty() {
         return false;
     }
-    let uploader = fold(&candidate.uploader).trim().to_owned();
+    let uploader = fold(&candidate.uploader, FOLD).trim().to_owned();
     candidate.credits.iter().any(|credit| {
-        let folded = fold(credit).trim().to_owned();
+        let folded = fold(credit, FOLD).trim().to_owned();
         !folded.is_empty()
             && folded != uploader
             && coverage(primary, &set(tokens_of(credit))) >= 1.0
@@ -806,7 +744,10 @@ const INFLECTION_PENALTY: f64 = 0.01;
 /// Folded, with every space and punctuation mark taken out: "Playboi Carti"
 /// is "playboicarti".
 fn account_key(text: &str) -> String {
-    fold(text).chars().filter(|c| c.is_alphanumeric()).collect()
+    fold(text, FOLD)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
 }
 
 fn same_account(left: &str, right: &str) -> bool {
@@ -852,11 +793,11 @@ fn inflected_title(wanted: &[String], actual: &[String]) -> bool {
 }
 
 fn symbols_only_artist(wanted: &str, candidate: &Candidate) -> bool {
-    let raw = fold(wanted).trim().to_owned();
+    let raw = fold(wanted, FOLD).trim().to_owned();
     if raw.is_empty() {
         return false;
     }
-    let same = |text: &str| fold(text).trim() == raw;
+    let same = |text: &str| fold(text, FOLD).trim() == raw;
     same(&candidate.uploader)
         || same(&candidate.title)
         || candidate.credits.iter().any(|credit| same(credit))

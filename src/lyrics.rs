@@ -16,6 +16,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 
+use crate::text::{FoldOptions, fold};
+
 const API: &str = "https://lrclib.net/api";
 /// Lyrics do not change; a cached answer is good for this long.
 const CACHE_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -618,50 +620,17 @@ pub fn clean_artist(artist: &str) -> String {
     }
 }
 
-/// Lowercase, accents folded, punctuation gone, one space between words.
+/// Lowercase, accents folded, apostrophes dropped, `&` read as "and", other
+/// punctuation gone, one space between words.
+const NORMALIZED: FoldOptions = FoldOptions {
+    amp_as_and: true,
+    non_alnum_to_space: true,
+    collapse_spaces: true,
+    ..FoldOptions::KEEP_SYMBOLS
+};
+
 fn normalize(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut space = false;
-    for c in text.chars() {
-        let folded = fold(c);
-        if folded == '\'' || folded == '’' || folded == '`' {
-            continue;
-        }
-        if folded == '&' {
-            for word in [' ', 'a', 'n', 'd', ' '] {
-                push_normalized(&mut out, &mut space, word);
-            }
-            continue;
-        }
-        push_normalized(&mut out, &mut space, folded);
-    }
-    out.trim().to_string()
-}
-
-fn push_normalized(out: &mut String, space: &mut bool, c: char) {
-    if c.is_alphanumeric() {
-        out.extend(c.to_lowercase());
-        *space = false;
-    } else if !*space {
-        out.push(' ');
-        *space = true;
-    }
-}
-
-/// The plain letter behind the Latin accents titles most often carry.
-fn fold(c: char) -> char {
-    match c {
-        'À'..='Å' | 'à'..='å' => 'a',
-        'Ç' | 'ç' => 'c',
-        'È'..='Ë' | 'è'..='ë' => 'e',
-        'Ì'..='Ï' | 'ì'..='ï' => 'i',
-        'Ñ' | 'ñ' => 'n',
-        'Ò'..='Ö' | 'Ø' | 'ò'..='ö' | 'ø' => 'o',
-        'Ù'..='Ü' | 'ù'..='ü' => 'u',
-        'Ý' | 'ý' | 'ÿ' => 'y',
-        'ß' => 's',
-        _ => c,
-    }
+    fold(text, NORMALIZED)
 }
 
 fn loose_match(left: &str, right: &str) -> bool {

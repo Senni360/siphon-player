@@ -15,6 +15,7 @@ use crate::api::models::{Album, Track};
 use crate::model::SourceCard;
 use crate::soundcloud::api::Client;
 use crate::soundcloud::models;
+use crate::text::{FoldOptions, fold};
 use crate::youtube::Resolver;
 use crate::youtube::browse;
 
@@ -192,34 +193,20 @@ impl Links {
     }
 }
 
-/// Lowercased, accents off, `$` read as the S it stands for, and anything else that
-/// isn't a letter or digit a space.
-fn fold(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for character in text.chars() {
-        for lower in character.to_lowercase() {
-            out.push(match lower {
-                'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' | 'ā' => 'a',
-                'é' | 'è' | 'ë' | 'ê' | 'ē' => 'e',
-                'í' | 'ì' | 'ï' | 'î' | 'ī' => 'i',
-                'ó' | 'ò' | 'ö' | 'ô' | 'õ' | 'ø' | 'ō' => 'o',
-                'ú' | 'ù' | 'ü' | 'û' | 'ū' => 'u',
-                'ç' => 'c',
-                'ñ' => 'n',
-                'ß' => 's',
-                '$' => 's',
-                // Dropped, not spaced: don't -> dont.
-                '\'' | '’' | '‘' | '`' => continue,
-                other if other.is_alphanumeric() => other,
-                _ => ' ',
-            });
-        }
-    }
-    out
-}
+/// Lowercased, accents off, apostrophes dropped (don't -> dont), `$` read as the S
+/// it stands for, and anything else that isn't a letter or digit a space, one per
+/// character.
+const FOLD: FoldOptions = FoldOptions {
+    dollar_as_s: true,
+    non_alnum_to_space: true,
+    ..FoldOptions::KEEP_SYMBOLS
+};
 
 fn tokens(text: &str) -> Vec<String> {
-    fold(text).split_whitespace().map(str::to_owned).collect()
+    fold(text, FOLD)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
 }
 
 /// Words around a name that don't make it another name.
@@ -518,12 +505,12 @@ fn words_and_breaks(title: &str) -> Vec<(String, bool)> {
     let mut broken = true;
     let mut next_broken = false;
     for character in title.chars() {
-        let folded = fold(&character.to_string());
+        let folded = fold(&character.to_string(), FOLD);
         let spacing = character.is_whitespace();
         if !folded.trim().is_empty() {
             word.push_str(folded.trim());
-        } else if matches!(character, '\'' | '’' | '‘' | '`') {
-            // Part of the word it's in.
+        } else if folded.is_empty() {
+            // An apostrophe the fold dropped, part of the word it's in.
         } else {
             if !word.is_empty() {
                 words.push((std::mem::take(&mut word), broken));
