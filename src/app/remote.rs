@@ -37,6 +37,14 @@ pub struct Remote {
     pub there: Option<PlayingThere>,
 }
 
+#[cfg(test)]
+impl Remote {
+    /// The picture the phone was last told.
+    pub(super) fn told(&self) -> Option<&Snapshot> {
+        self.last_state.as_ref().map(|(snapshot, _)| snapshot)
+    }
+}
+
 /// Longer than this without word from the phone, and what it played is forgotten.
 const THERE_FORGOTTEN_MS: i64 = 120_000;
 /// How long a press here shows on the phone's song before the phone agrees.
@@ -361,17 +369,25 @@ impl App {
             }
             ctx.request_repaint_after(Duration::from_millis(250));
         }
-        // Whether or not anyone is watching the relay, the phone may still be
-        // in the edge room. Keep looking so a pause here reaches it at once.
-        ctx.request_repaint_after(STATE_LOOK);
-        if self
+        // Everything the phone is shown changes in a frame here: a press, or
+        // a backend event, which wakes the app. So nothing needs looking for on
+        // a timer but the picture told again every `STATE_AT_LEAST`, which is
+        // how a phone on the relay or in the edge room knows this computer is
+        // there. While a phone watches the relay, a slow look stays on as a
+        // safety net.
+        if self.phone.watched {
+            ctx.request_repaint_after(STATE_LOOK);
+        }
+        if let Some(left) = self
             .phone
             .last_try
-            .is_some_and(|at| at.elapsed() < STATE_EVERY)
+            .map(|at| STATE_EVERY.saturating_sub(at.elapsed()))
+            .filter(|left| !left.is_zero())
         {
-            // Looked just now: look again as soon as allowed, so a change made
-            // in between isn't left for the slow look.
-            ctx.request_repaint_after(STATE_EVERY);
+            // Looked just now, and this frame may carry a change: look once
+            // more as soon as allowed rather than leave it for the heartbeat.
+            // That look asks for the heartbeat again.
+            ctx.request_repaint_after(left);
             return;
         }
         self.phone.last_try = Some(Instant::now());
@@ -394,6 +410,9 @@ impl App {
                     .send(Command::Edge(crate::edge::Request::State(value)));
             }
             self.phone.last_state = Some((snapshot, Instant::now()));
+        }
+        if let Some((_, at)) = &self.phone.last_state {
+            ctx.request_repaint_after(STATE_AT_LEAST.saturating_sub(at.elapsed()));
         }
     }
 

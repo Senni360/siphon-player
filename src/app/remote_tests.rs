@@ -445,3 +445,97 @@ fn a_phone_asks_which_songs_are_liked() {
     assert!(super::remote::fair_question(&ask(&["spotify:track:liked"])));
     assert!(!super::remote::fair_question(&ask(&["https://evil.example/x"])));
 }
+
+/// A fresh context, and the repaint delays it is asked for. egui only reports
+/// a request sooner than any before it, so each look gets its own.
+type Wakes = std::sync::Arc<std::sync::Mutex<Vec<Duration>>>;
+
+fn remote_wakes() -> (egui::Context, Wakes) {
+    let ctx = egui::Context::default();
+    let wakes: Wakes = Default::default();
+    let seen = std::sync::Arc::clone(&wakes);
+    ctx.set_request_repaint_callback(move |info| seen.lock().unwrap().push(info.delay));
+    (ctx, wakes)
+}
+
+fn soonest(wakes: &Wakes) -> Option<Duration> {
+    wakes.lock().unwrap().iter().copied().min()
+}
+
+#[test]
+fn a_paused_unwatched_computer_wakes_only_to_say_it_is_there() {
+    use crate::remote::{STATE_AT_LEAST, STATE_EVERY, STATE_LOOK};
+    let mut app = test_app("remote-idle-wakes");
+    app.settings.phone_linked = true;
+    let (first, first_wakes) = remote_wakes();
+    let (again, again_wakes) = remote_wakes();
+    let (later, later_wakes) = remote_wakes();
+
+    app.remote_tick(&first);
+    assert!(app.phone.told().is_some(), "the phone is told at once");
+    let wake = soonest(&first_wakes);
+    assert!(
+        wake.is_some_and(|wake| wake > STATE_LOOK && wake <= STATE_AT_LEAST),
+        "only the heartbeat that tells the phone this computer is there: {wake:?}"
+    );
+
+    // Any press or event runs a frame, so one straight after looks once more
+    // as soon as allowed...
+    app.remote_tick(&again);
+    let wake = soonest(&again_wakes);
+    assert!(wake.is_some_and(|wake| wake <= STATE_EVERY), "{wake:?}");
+
+    // ...and that look, finding nothing new, leaves only the heartbeat.
+    std::thread::sleep(STATE_EVERY);
+    app.remote_tick(&later);
+    let wake = soonest(&later_wakes);
+    assert!(
+        wake.is_some_and(|wake| wake > STATE_LOOK && wake <= STATE_AT_LEAST),
+        "no look every second, and no spin every {STATE_EVERY:?}: {wake:?}"
+    );
+    app.backend.shutdown();
+}
+
+#[test]
+fn a_change_made_just_after_a_look_reaches_the_phone_within_moments() {
+    use crate::remote::STATE_EVERY;
+    let mut app = test_app("remote-change-wakes");
+    app.settings.phone_linked = true;
+    let (first, _) = remote_wakes();
+    let (changed, changed_wakes) = remote_wakes();
+    let (trailing, _) = remote_wakes();
+
+    app.remote_tick(&first);
+    assert!(app.phone.told().is_some_and(|told| told.next.is_empty()));
+    app.queue = Loadable::Loaded(Queue {
+        currently_playing: None,
+        queue: vec![undo_row("spotify:track:next")],
+    });
+    app.remote_tick(&changed);
+    assert!(
+        app.phone.told().is_some_and(|told| told.next.is_empty()),
+        "too soon after the last look"
+    );
+    let wake = soonest(&changed_wakes);
+    assert!(wake.is_some_and(|wake| wake <= STATE_EVERY), "{wake:?}");
+
+    std::thread::sleep(STATE_EVERY);
+    app.remote_tick(&trailing);
+    let told = app.phone.told().expect("told");
+    assert_eq!(told.next.len(), 1, "the change reached the phone");
+    assert_eq!(told.next[0].uri, "spotify:track:next");
+    app.backend.shutdown();
+}
+
+#[test]
+fn a_phone_watching_the_relay_keeps_the_slow_look() {
+    use crate::remote::STATE_LOOK;
+    let mut app = test_app("remote-watched-wakes");
+    app.settings.phone_linked = true;
+    app.remote_event(crate::backend::remote::RemoteEvent::Watched(true));
+    let (ctx, wakes) = remote_wakes();
+    app.remote_tick(&ctx);
+    let wake = soonest(&wakes);
+    assert!(wake.is_some_and(|wake| wake <= STATE_LOOK), "{wake:?}");
+    app.backend.shutdown();
+}
