@@ -60,6 +60,11 @@ export function configuredAudioStore(env: NodeJS.ProcessEnv): AudioStore | null 
 
 const pathnameOf = (song: Pick<SharedAudio, 'id' | 'ext'>) => `audio/${song.id}.${song.ext}`;
 
+/** Deletes the files behind songs whose rows are already gone. */
+export async function removeSongFiles(store: AudioStore | null, songs: SharedAudio[]) {
+  if (store && songs.length) await store.remove(songs.map(pathnameOf));
+}
+
 /** The month's name, which starts the download count afresh when it changes. */
 export const monthOf = (time: number) => new Date(time).toISOString().slice(0, 7);
 

@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 
 import { setTimeout as delay } from 'node:timers/promises';
 import { MAX_POSTS, MAX_RECIPIENTS, MAX_REPLIES, MAX_USERS, StorageFullError } from './storage.js';
 import { badge, plainBadge } from './badge.js';
-import { audioRoute, type AudioStore } from './audio.js';
+import { audioRoute, removeSongFiles, type AudioStore } from './audio.js';
 import { HttpError, body, fail, https, json, parsed, text, validateUrl } from './http.js';
 import { createLive, song } from './live.js';
 import { createRemote } from './remote.js';
@@ -353,7 +353,7 @@ export function createService(storage: Storage, inviteCode: string, ask: Ask = n
       const reads = method === 'GET';
       if (!await storage.limit(`user:${user.user_id}:${reads ? 'read' : 'write'}`, reads ? 120 : 60, 60, signal)) return fail(429, 'Too many requests', 60);
       signal.throwIfAborted();
-      const scoped = await groupRoute(request, path, user, state, secret_hash, update => memberChange(storage, secret_hash, update, signal).finally(() => { roster = null; }), signal, code => timingSafeEqual(Buffer.from(hash(code)), Buffer.from(hash(inviteCode))));
+      const scoped = await groupRoute(request, path, user, state, secret_hash, update => memberChange(storage, secret_hash, update, signal).finally(() => { roster = null; }), signal, code => timingSafeEqual(Buffer.from(hash(code)), Buffer.from(hash(inviteCode))), songs => removeSongFiles(audioStore, songs));
       if (scoped) return scoped;
       if (path === '/me' && method === 'GET') return json({ user_id: user.user_id, display_name: user.display_name });
       if (path === '/me' && method === 'PATCH') {
@@ -362,15 +362,18 @@ export function createService(storage: Storage, inviteCode: string, ask: Ask = n
         return json({ user_id: user.user_id, display_name });
       }
       if (path === '/me' && method === 'DELETE') {
-        await memberChange(storage, secret_hash, (s, current) => {
-          for (const group of withGroups(s)) if (memberOf(group, current.user_id)) removeMember(s, group, current.user_id);
+        const goneSongs = await memberChange(storage, secret_hash, (s, current) => {
+          const songs = withGroups(s).filter(group => memberOf(group, current.user_id)).flatMap(group => removeMember(s, group, current.user_id));
           s.users = s.users.filter(u => u.user_id !== current.user_id);
           for (const post of s.posts) {
             post.likes = post.likes.filter(id => id !== current.user_id);
             if (post.affinity) delete post.affinity[current.user_id];
           }
+          return songs;
         }, signal);
         roster = null;
+        // The account is gone already; a song file left behind must not undo that answer.
+        await removeSongFiles(audioStore, goneSongs).catch(() => {});
         // Everything live expires by itself; this only makes it immediate.
         await live.forget(user, state.users, signal).catch(() => {});
         return json({ ok: true });

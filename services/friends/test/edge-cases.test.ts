@@ -163,16 +163,41 @@ test('a member of a full group can rejoin it with its invite', {
   assert.equal(again.body.members.length, MAX_USERS);
 });
 
-test('deleting a group takes its shared audio rows with it', {
-  todo: 'groups.ts deleteGroup() drops posts and playlists but leaves state.audio rows (and their blob files) behind',
-}, async () => {
+test('deleting a group takes its shared audio rows with it', async () => {
   const w = world();
   const ana = await w.signIn('ana');
   const { body: group } = await w.call(ana.secret, 'POST', '/groups', { name: 'G' });
-  await sharedSong(w, ana, group.id);
+  const { body: other } = await w.call(ana.secret, 'POST', '/groups', { name: 'Other' });
+  const song = await sharedSong(w, ana, group.id);
+  const kept = await sharedSong(w, ana, other.id);
   assert.equal((await w.call(ana.secret, 'DELETE', `/groups/${group.id}`)).status, 200);
   const after = await w.storage.read();
-  assert.equal(after.audio!.length, 0, 'no rows point at a group that no longer exists');
+  assert.deepEqual(after.audio!.map(row => row.id), [kept.id], 'no rows point at a group that no longer exists');
+  assert.deepEqual(w.fake.removed, [song.pathname], 'its file goes too, and only its file');
+});
+
+test('the last member leaving a group takes its shared songs and their files', async () => {
+  const w = world();
+  const ana = await w.signIn('ana');
+  const { body: group } = await w.call(ana.secret, 'POST', '/groups', { name: 'G' });
+  const song = await sharedSong(w, ana, group.id);
+  assert.equal((await w.call(ana.secret, 'POST', `/groups/${group.id}/leave`)).status, 200);
+  assert.equal((await w.storage.read()).audio!.length, 0);
+  assert.deepEqual(w.fake.removed, [song.pathname]);
+});
+
+test('deleting an account takes the shared songs of the groups it leaves empty', async () => {
+  const w = world();
+  const ana = await w.signIn('ana');
+  const ben = await w.signIn('ben');
+  const { body: alone } = await w.call(ana.secret, 'POST', '/groups', { name: 'Alone' });
+  const { body: shared } = await w.call(ana.secret, 'POST', '/groups', { name: 'Shared' });
+  assert.equal((await w.call(ben.secret, 'POST', '/groups/join', { code: shared.invite })).status, 200);
+  const gone = await sharedSong(w, ana, alone.id);
+  const kept = await sharedSong(w, ana, shared.id);
+  assert.equal((await w.call(ana.secret, 'DELETE', '/me')).status, 200);
+  assert.deepEqual((await w.storage.read()).audio!.map(row => row.id), [kept.id], 'a group that lives on keeps its songs');
+  assert.deepEqual(w.fake.removed, [gone.pathname]);
 });
 
 test('the last member leaving a group deletes it, and its old invite stops working', async () => {

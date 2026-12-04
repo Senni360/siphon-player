@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { fail, json, text, body as readBody } from './http.js';
-import { MAX_USERS, type Device, type Group, type Member, type Rights, type SharedPlaylist, type State, type User } from './storage.js';
+import { MAX_USERS, type Device, type Group, type Member, type Rights, type SharedAudio, type SharedPlaylist, type State, type User } from './storage.js';
 
 // The group that existed before accounts did. Requests that name no group mean
 // this one, so a client from before groups keeps working untouched.
@@ -61,18 +61,23 @@ function succeed(group: Group) {
   if (next) { next.role = 'owner'; next.rights = fullRights(); }
 }
 
-export function removeMember(state: State, group: Group, user: string) {
+/** Returns the shared songs that went with the group when its last member left. */
+export function removeMember(state: State, group: Group, user: string): SharedAudio[] {
   group.members = group.members.filter(m => m.user_id !== user);
   if (group.owner_id === user) succeed(group);
-  if (!group.members.length && group.id !== FIRST_GROUP) deleteGroup(state, group.id);
+  if (!group.members.length && group.id !== FIRST_GROUP) return deleteGroup(state, group.id).audio;
+  return [];
 }
 
-export function deleteGroup(state: State, id: string): SharedPlaylist[] {
+/** Takes the group and everything shared in it. The caller deletes the song files. */
+export function deleteGroup(state: State, id: string): { playlists: SharedPlaylist[]; audio: SharedAudio[] } {
   state.groups = withGroups(state).filter(g => g.id !== id);
   state.posts = state.posts.filter(p => (p.group_id ?? FIRST_GROUP) !== id);
-  const gone = (state.playlists ?? []).filter(p => p.group_id === id);
+  const playlists = (state.playlists ?? []).filter(p => p.group_id === id);
   state.playlists = (state.playlists ?? []).filter(p => p.group_id !== id);
-  return gone;
+  const audio = (state.audio ?? []).filter(song => song.group_id === id);
+  if (state.audio) state.audio = state.audio.filter(song => song.group_id !== id);
+  return { playlists, audio };
 }
 
 /** One person joined from two devices before accounts: everything of `from` becomes `into`'s. */
@@ -164,9 +169,11 @@ export function spotifyIdOf(value: unknown): string {
 }
 
 type Change = <T>(update: (state: State, user: User) => T) => Promise<T>;
+/** Deletes the files of shared songs whose rows are already gone. */
+export type RemoveSongs = (songs: SharedAudio[]) => Promise<void>;
 
 /** `/account` and `/groups`. Null when the path is neither. */
-export async function groupRoute(request: Request, path: string, user: User, state: State, currentHash: string, change: Change, signal: AbortSignal, isDeploymentInvite: (code: string) => boolean = () => false): Promise<Response | null> {
+export async function groupRoute(request: Request, path: string, user: User, state: State, currentHash: string, change: Change, signal: AbortSignal, isDeploymentInvite: (code: string) => boolean = () => false, removeSongs: RemoveSongs = async () => {}): Promise<Response | null> {
   const method = request.method;
   const body = () => readBody(request, signal);
   const me = user.user_id;
@@ -252,9 +259,10 @@ export async function groupRoute(request: Request, path: string, user: User, sta
       const { group, member } = open(s, current);
       if (member.role !== 'owner') return fail(403, 'Only the owner can delete the group');
       if (group.id === FIRST_GROUP) return fail(409, 'This group cannot be deleted');
-      return deleteGroup(s, group.id).map(p => p.id);
+      return deleteGroup(s, group.id);
     });
-    return json({ ok: true, playlists: gone });
+    await removeSongs(gone.audio);
+    return json({ ok: true, playlists: gone.playlists.map(p => p.id) });
   }
   if (verb === 'invite' && !target && method === 'POST') {
     return json(await change((s, current) => {
@@ -272,10 +280,11 @@ export async function groupRoute(request: Request, path: string, user: User, sta
     }));
   }
   if (verb === 'leave' && !target && method === 'POST') {
-    await change((s, current) => {
+    const gone = await change((s, current) => {
       const { group } = open(s, current);
-      removeMember(s, group, current.user_id);
+      return removeMember(s, group, current.user_id);
     });
+    await removeSongs(gone);
     return json({ ok: true });
   }
   if (verb === 'owner' && !target && method === 'POST') {
