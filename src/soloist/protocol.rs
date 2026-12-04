@@ -105,6 +105,9 @@ struct VolumeAsks {
     /// Sent or about to be, or taken. A failed ask falls back to `taken`.
     newest: Option<VolumeAsk>,
     taken: Option<VolumeAsk>,
+    /// An ask Soloist restarted under: the level its next player restores,
+    /// however long that player takes to come up.
+    stranded: Option<u8>,
 }
 /// Soloist moved to another port between dispatch and send. The new one is
 /// restored to the listener's level, so an ask that fails this way stands.
@@ -148,7 +151,26 @@ impl Client {
             serial: asked.serial,
         };
         asked.newest = Some(ask);
+        asked.stranded = None;
         ask
+    }
+    /// Soloist restarted under `ask`, unless a newer one has replaced it:
+    /// its level is the listener's, for the next player to restore.
+    fn strand_volume(&self, ask: VolumeAsk) {
+        let mut asked = self.asked_volume.lock().unwrap_or_else(|e| e.into_inner());
+        if asked.newest == Some(ask) {
+            asked.stranded = Some(ask.level);
+        }
+    }
+    /// The level of an ask Soloist restarted under, once: the event loop
+    /// keeps it as the listener's level, so the restore sends it and not the
+    /// older one, with no window to beat.
+    pub fn take_stranded_volume(&self) -> Option<u8> {
+        self.asked_volume
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stranded
+            .take()
     }
     /// Soloist took `ask`: a later failed ask falls back to it.
     fn took_volume(&self, ask: VolumeAsk) {
@@ -267,7 +289,7 @@ impl Client {
                 if let Some(noted) = noted {
                     match &result {
                         Ok(()) => self.took_volume(noted),
-                        Err(error) if error.is::<Restarted>() => {}
+                        Err(error) if error.is::<Restarted>() => self.strand_volume(noted),
                         Err(_) => self.withdraw_volume(noted),
                     }
                 }
@@ -764,6 +786,12 @@ mod tests {
         };
         assert!(result.is_err());
         assert_eq!(client.recent_volume(asked), Some(55));
+        // The next player restores it however long it takes to come up:
+        // the level is handed over once, outside the ask's short window.
+        let much_later = asked + super::super::volume::LISTENER_ASK * 10;
+        assert_eq!(client.recent_volume(much_later), None);
+        assert_eq!(client.take_stranded_volume(), Some(55));
+        assert_eq!(client.take_stranded_volume(), None);
         // A Soloist that cannot be reached takes the ask back.
         client.listening(Some(0));
         let Some(ApiResponse::Remote { result, .. }) = client.dispatch(&request).await else {

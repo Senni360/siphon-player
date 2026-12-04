@@ -644,6 +644,12 @@ async fn process(
                     }
                     idle = !active || player_idle;
                     let now = Instant::now();
+                    // An ask the last player restarted under is the listener's
+                    // level now, so the restore below sends it.
+                    if let Some(level) = client.take_stranded_volume() && Some(level) != *kept {
+                        *kept = Some(level);
+                        notify(Update::Volume(level));
+                    }
                     let (send, chosen) = volume.observe(&message, logged_in && active, *kept, client.recent_volume(now), now);
                     if let Some(level) = send {
                         reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"set_volume", "volume":level})).await?;
