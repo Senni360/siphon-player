@@ -5,7 +5,7 @@ use egui::{Align, CornerRadius, Frame, Layout, Margin, Rect, Stroke, Vec2, pos2}
 use crate::app::App;
 use crate::backend::{AuthStatus, SignInProblem};
 use crate::i18n::gettext;
-use crate::model::Action;
+use crate::model::{Action, ProxyForm, SettingChange};
 use crate::settings::ProxyMode;
 use crate::theme;
 
@@ -428,8 +428,9 @@ fn client_id_field(app: &mut App, ui: &mut egui::Ui) {
         .inner;
     if response.changed() {
         let trimmed = client_id.trim().to_string();
-        app.settings.web_client_id = (!trimmed.is_empty()).then_some(trimmed);
-        app.mark_settings_dirty();
+        app.actions.push(Action::Setting(SettingChange::WebClientId(
+            (!trimmed.is_empty()).then_some(trimmed),
+        )));
     }
     let typed = client_id.trim();
     if !typed.is_empty() && !crate::auth::looks_like_client_id(typed) {
@@ -621,6 +622,8 @@ fn card_rect(rect: Rect, width: f32, base: f32, content: Option<f32>, room: f32)
 
 fn proxy_fields(ui: &mut egui::Ui, app: &mut App) {
     let palette = app.palette;
+    // The mode as chosen this frame, ahead of its action.
+    let mut mode = app.settings.proxy_mode;
     let mut changed = false;
     let mut apply = false;
     ui.horizontal(|ui| {
@@ -644,32 +647,43 @@ fn proxy_fields(ui: &mut egui::Ui, app: &mut App) {
                 &palette,
                 None,
                 &choice.label(app.locale),
-                app.settings.proxy_mode == choice,
+                mode == choice,
             )
             .clicked()
-                && app.settings.proxy_mode != choice
+                && mode != choice
             {
-                app.settings.proxy_mode = choice;
+                // The mode goes first, so Apply below reads it.
+                app.actions
+                    .push(Action::Setting(SettingChange::ProxyMode(choice)));
+                mode = choice;
                 changed = true;
                 apply = !choice.is_manual();
             }
         }
     });
-    if app.settings.proxy_mode.is_manual() {
+    if mode.is_manual() {
         ui.add_space(10.0);
+        let mut form = ProxyForm {
+            host: app.settings.proxy_host.clone(),
+            port: app.settings.proxy_port.clone(),
+            username: app.settings.proxy_username.clone(),
+            password: app.settings.proxy_password.clone(),
+        };
         if super::widgets::proxy_manual_form(
             ui,
             &palette,
             app.locale,
-            &mut app.settings.proxy_host,
-            &mut app.settings.proxy_port,
-            &mut app.settings.proxy_username,
-            &mut app.settings.proxy_password,
+            &mut form.host,
+            &mut form.port,
+            &mut form.username,
+            &mut form.password,
         ) {
+            app.actions
+                .push(Action::Setting(SettingChange::ProxyForm(form)));
             changed = true;
         }
         ui.add_space(6.0);
-        super::widgets::proxy_scope_note(ui, &palette, app.locale, app.settings.proxy_mode);
+        super::widgets::proxy_scope_note(ui, &palette, app.locale, mode);
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if theme::pill_button(ui, &palette, &gettext(app.locale, "Apply settings"), true)
@@ -681,7 +695,6 @@ fn proxy_fields(ui: &mut egui::Ui, app: &mut App) {
     }
     if changed {
         app.actions.push(Action::ProxyEdited);
-        app.mark_settings_dirty();
     }
     if apply {
         app.actions.push(Action::ApplyProxy);

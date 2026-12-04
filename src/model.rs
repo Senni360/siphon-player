@@ -1523,14 +1523,15 @@ impl Toast {
     }
 }
 
-/// One setting changed on the Settings page.
+/// One setting changed on the Settings page or the sign-in page.
 ///
 /// `Debug` is written by hand: actions are formatted into test messages and
-/// logs, and the Client ID and the proxy password must never show there.
+/// logs, and the Client ID and the proxy's sign-in must never show there.
 #[derive(Clone)]
 pub enum SettingChange {
-    /// The personal Spotify app's Client ID, trimmed and not empty.
-    WebClientId(String),
+    /// The personal Spotify app's Client ID, trimmed and not empty. `None`
+    /// clears it, which only the sign-in page's field does.
+    WebClientId(Option<String>),
     DeviceName(String),
     /// The audio output's buffer, which only Windows offers.
     AudioBufferMs(u32),
@@ -1577,7 +1578,7 @@ impl std::fmt::Debug for SettingChange {
 /// What a redacted value prints as.
 const HIDDEN: &str = "<hidden>";
 
-/// The manual proxy form's fields. `Debug` hides the password.
+/// The manual proxy form's fields. `Debug` hides the username and password.
 #[derive(Clone)]
 pub struct ProxyForm {
     pub host: String,
@@ -1591,7 +1592,7 @@ impl std::fmt::Debug for ProxyForm {
         f.debug_struct("ProxyForm")
             .field("host", &self.host)
             .field("port", &self.port)
-            .field("username", &self.username)
+            .field("username", &HIDDEN)
             .field("password", &HIDDEN)
             .finish()
     }

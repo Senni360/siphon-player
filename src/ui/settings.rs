@@ -656,7 +656,7 @@ fn account_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
                 } else {
                     ui.data_mut(|data| data.remove_temp::<String>(draft_id));
                     app.actions
-                        .push(Action::Setting(SettingChange::WebClientId(trimmed)));
+                        .push(Action::Setting(SettingChange::WebClientId(Some(trimmed))));
                 }
             }
         });

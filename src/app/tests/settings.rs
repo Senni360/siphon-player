@@ -1215,7 +1215,7 @@ fn a_setting_change_updates_its_setting_and_saves_it() {
         app.apply(Action::Setting(change), &ctx);
         assert!(app.settings_dirty, "the change is saved");
     };
-    apply(&mut app, SettingChange::WebClientId("client".into()));
+    apply(&mut app, SettingChange::WebClientId(Some("client".into())));
     assert_eq!(app.settings.web_client_id.as_deref(), Some("client"));
     apply(&mut app, SettingChange::DeviceName("Desk".into()));
     assert_eq!(app.settings.device_name, "Desk");
@@ -1355,12 +1355,12 @@ fn a_proxy_mode_chosen_before_apply_is_the_one_applied() {
 }
 
 /// Actions are formatted into logs and test messages; the Client ID
-/// and the proxy password never show there.
+/// and the proxy's username and password never show there.
 #[test]
 fn a_setting_change_hides_secrets_when_formatted() {
     let client = format!(
         "{:?}",
-        Action::Setting(SettingChange::WebClientId("secret-client-id".into()))
+        Action::Setting(SettingChange::WebClientId(Some("secret-client-id".into())))
     );
     assert!(!client.contains("secret-client-id"), "{client}");
     assert!(client.contains("<hidden>"), "{client}");
@@ -1369,10 +1369,11 @@ fn a_setting_change_hides_secrets_when_formatted() {
         [Action::Setting(SettingChange::ProxyForm(ProxyForm {
             host: "proxy.example".into(),
             port: "8080".into(),
-            username: "listener".into(),
+            username: "secret-listener".into(),
             password: "secret-password".into(),
         }))]
     );
+    assert!(!form.contains("secret-listener"), "{form}");
     assert!(!form.contains("secret-password"), "{form}");
     assert!(form.contains("<hidden>"), "{form}");
     assert!(

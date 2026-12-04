@@ -4956,11 +4956,11 @@ impl App {
         }
     }
 
-    /// Applies a setting changed on the Settings page, which draws its
+    /// Applies a setting changed on the Settings or sign-in page, which draws its
     /// controls from the settings and only asks for the change.
     fn apply_setting(&mut self, change: SettingChange, ctx: &egui::Context) {
         match change {
-            SettingChange::WebClientId(id) => self.settings.web_client_id = Some(id),
+            SettingChange::WebClientId(id) => self.settings.web_client_id = id,
             SettingChange::DeviceName(name) => self.settings.device_name = name,
             SettingChange::AudioBufferMs(ms) => self.settings.audio_buffer_ms = ms,
             SettingChange::Switch(switch, on) => {
