@@ -5,7 +5,7 @@ use egui::{Align, CornerRadius, Frame, Layout, Margin, Stroke, Vec2};
 use crate::api::models::pick_image;
 use crate::app::App;
 use crate::i18n::{gettext, ngettext, pgettext};
-use crate::model::{Action, Dialog};
+use crate::model::{Action, Dialog, ProxyForm, SettingChange, SettingSwitch};
 use crate::settings::{ProxyMode, ThemeChoice};
 use crate::theme::{self, Icon, Palette};
 
@@ -366,9 +366,29 @@ fn local_files_detail(app: &App) -> String {
     }
 }
 
+/// A switch for one setting. It draws the setting's value and queues a
+/// change as an action, so nothing is written while the page draws.
+/// Returns whether it was switched.
+fn setting_switch(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    label: &str,
+    which: SettingSwitch,
+) -> bool {
+    let mut on = which.get(&app.settings);
+    let switched = widgets::switch(ui, palette, label, &mut on).changed();
+    if switched {
+        app.actions
+            .push(Action::Setting(SettingChange::Switch(which, on)));
+    }
+    switched
+}
+
 /// What the sections of the page share while it draws: how it looks, what is
-/// searched for, and what their controls changed, which `show` records once
-/// every section has drawn.
+/// searched for, and the changes still waiting to be applied, which `show`
+/// records once every section has drawn. The settings themselves change
+/// through `Action::Setting`, after the page draws.
 struct SettingsView<'a> {
     palette: Palette,
     locale: crate::i18n::Locale,
@@ -378,8 +398,6 @@ struct SettingsView<'a> {
     built_in: bool,
     /// Some section matched the search.
     any_visible: bool,
-    /// A setting changed, so the settings are saved.
-    changed: bool,
     /// A setting changed that playback applies only once it restarts.
     playback_dirty: bool,
     /// A manual proxy setting changed and is not applied yet.
@@ -438,7 +456,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         needle: &needle,
         built_in,
         any_visible: false,
-        changed: false,
         playback_dirty: ui
             .data(|data| data.get_temp::<bool>(dirty_id))
             .unwrap_or(false),
@@ -471,9 +488,6 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     ui.data_mut(|data| data.insert_temp(dirty_id, view.playback_dirty));
     ui.data_mut(|data| data.insert_temp(proxy_dirty_id, view.proxy_dirty));
-    if view.changed {
-        app.actions.push(Action::SettingsChanged);
-    }
 }
 
 /// Account: who is signed in, and the accounts Encore can play from.
@@ -552,7 +566,6 @@ fn account_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
         return;
     }
     view.any_visible = true;
-    let mut changed = false;
     section(ui, &palette, &account, |ui| {
         if row_matches(needle, &format!("{sign_out} {account}"), "") {
             ui.horizontal(|ui| {
@@ -642,8 +655,8 @@ fn account_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
                     ui.data_mut(|data| data.insert_temp(draft_id, client_id.clone()));
                 } else {
                     ui.data_mut(|data| data.remove_temp::<String>(draft_id));
-                    app.settings.web_client_id = Some(trimmed);
-                    changed = true;
+                    app.actions
+                        .push(Action::Setting(SettingChange::WebClientId(trimmed)));
                 }
             }
         });
@@ -705,7 +718,6 @@ fn account_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
             }
         });
     });
-    view.changed |= changed;
 }
 
 /// Devices: this computer as a player, and the phones linked to it.
@@ -820,9 +832,9 @@ fn devices_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
         return;
     }
     view.any_visible = true;
-    let mut changed = false;
     section(ui, &palette, &devices, |ui| {
         filtered_row(ui, &palette, needle, &devices, &devices_rows[0], |ui| {
+            let mut device_name = app.settings.device_name.clone();
             let response = Frame::new()
                 .fill(palette.surface)
                 .stroke(theme::field_stroke(&palette))
@@ -832,7 +844,7 @@ fn devices_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
                     widgets::text_edit(
                         ui,
                         locale,
-                        egui::TextEdit::singleline(&mut app.settings.device_name)
+                        egui::TextEdit::singleline(&mut device_name)
                             .password(app.settings.streamer_mode)
                             .font(theme::regular(14.0))
                             .frame(egui::Frame::NONE)
@@ -841,7 +853,8 @@ fn devices_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
                 })
                 .inner;
             if response.changed() {
-                changed = true;
+                app.actions
+                    .push(Action::Setting(SettingChange::DeviceName(device_name)));
                 playback_dirty = true;
             }
         });
@@ -855,8 +868,8 @@ fn devices_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
                     if theme::soft_button(ui, &palette, None, &label, current == ms).clicked()
                         && current != ms
                     {
-                        app.settings.audio_buffer_ms = ms;
-                        changed = true;
+                        app.actions
+                            .push(Action::Setting(SettingChange::AudioBufferMs(ms)));
                         playback_dirty = true;
                     }
                 }
@@ -874,16 +887,13 @@ fn devices_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
             );
         }
         filtered_row(ui, &palette, needle, &devices, &devices_rows[3], |ui| {
-            if widgets::switch(
+            setting_switch(
+                app,
                 ui,
                 &palette,
                 &keep_playing,
-                &mut app.settings.keep_playing_in_background,
-            )
-            .changed()
-            {
-                changed = true;
-            }
+                SettingSwitch::KeepPlayingInBackground,
+            );
         });
         {
             use crate::settings::TrayIcon;
@@ -917,8 +927,8 @@ fn devices_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
                         .clicked()
                             && app.settings.tray_icon != icon
                         {
-                            app.settings.tray_icon = icon;
-                            changed = true;
+                            app.actions
+                                .push(Action::Setting(SettingChange::TrayIcon(icon)));
                         }
                     };
                     if ui.available_width() >= choices_width {
@@ -943,29 +953,23 @@ fn devices_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
         // Applied by the app's next pass (App::sync_dock_icon).
         #[cfg(target_os = "macos")]
         filtered_row(ui, &palette, needle, &devices, &devices_rows[5], |ui| {
-            if widgets::switch(
+            setting_switch(
+                app,
                 ui,
                 &palette,
                 &show_in_dock,
-                &mut app.settings.mac_show_in_dock,
-            )
-            .changed()
-            {
-                changed = true;
-            }
+                SettingSwitch::MacShowInDock,
+            );
         });
         #[cfg(target_os = "macos")]
         filtered_row(ui, &palette, needle, &devices, &devices_rows[6], |ui| {
-            if widgets::switch(
+            setting_switch(
+                app,
                 ui,
                 &palette,
                 &gettext(locale, "MacBook notch widget"),
-                &mut app.settings.mac_notch_widget,
-            )
-            .changed()
-            {
-                changed = true;
-            }
+                SettingSwitch::MacNotchWidget,
+            );
         });
         let phone_visible = devices_rows[7].matches(needle, &devices)
             || devices_rows[8].matches(needle, &devices)
@@ -986,32 +990,23 @@ fn devices_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
             super::group_account::linked_devices(app, ui, &mut actions);
             app.actions.extend(actions);
             filtered_row(ui, &palette, needle, &devices, &devices_rows[9], |ui| {
-                if widgets::switch(
+                // The change also forgets the replies half-done.
+                setting_switch(
+                    app,
                     ui,
                     &palette,
                     &gettext(locale, "Use my server while this computer is off"),
-                    &mut app.settings.edge_enabled,
-                )
-                .changed()
-                {
-                    changed = true;
-                    // Switched off: forget the replies half-done, since
-                    // nothing is waiting to hear them any more.
-                    app.edge.vault = None;
-                    app.edge.uploads = None;
-                }
+                    SettingSwitch::EdgeEnabled,
+                );
             });
             filtered_row(ui, &palette, needle, &devices, &devices_rows[10], |ui| {
-                if widgets::switch(
+                setting_switch(
+                    app,
                     ui,
                     &palette,
                     &gettext(locale, "Play my local files on my phone"),
-                    &mut app.settings.local_files_on_phone,
-                )
-                .changed()
-                {
-                    changed = true;
-                }
+                    SettingSwitch::LocalFilesOnPhone,
+                );
             });
             let mut vault_signins = app.vault_signins_enabled().unwrap_or(false);
             filtered_row(ui, &palette, needle, &devices, &devices_rows[11], |ui| {
@@ -1026,13 +1021,12 @@ fn devices_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
                 )
                 .changed()
                 {
-                    changed = true;
-                    app.settings.vault_signins = Some(vault_signins);
+                    app.actions
+                        .push(Action::Setting(SettingChange::VaultSignins(vault_signins)));
                 }
             });
         }
     });
-    view.changed |= changed;
     view.playback_dirty = playback_dirty;
 }
 
@@ -1133,7 +1127,6 @@ fn playback_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_
         return;
     }
     view.any_visible = true;
-    let mut changed = false;
     section(ui, &palette, &playback, |ui| {
         filtered_row(ui, &palette, needle, &playback, &playback_rows[0], |ui| {
             if let Some(label) = &action {
@@ -1179,8 +1172,8 @@ fn playback_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_
                         .clicked()
                         && app.settings.bitrate != kbps
                     {
-                        app.settings.bitrate = kbps;
-                        changed = true;
+                        app.actions
+                            .push(Action::Setting(SettingChange::Bitrate(kbps)));
                         playback_dirty = true;
                     }
                 };
@@ -1204,27 +1197,23 @@ fn playback_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_
             },
         );
         filtered_row(ui, &palette, needle, &playback, &playback_rows[2], |ui| {
-            if widgets::switch(
+            if setting_switch(
+                app,
                 ui,
                 &palette,
                 &normalize_volume,
-                &mut app.settings.normalisation,
-            )
-            .changed()
-            {
-                changed = true;
+                SettingSwitch::Normalisation,
+            ) {
                 playback_dirty = true;
             }
         });
         filtered_row(ui, &palette, needle, &playback, &playback_rows[3], |ui| {
-            if widgets::switch(ui, &palette, &autoplay, &mut app.settings.autoplay).changed() {
-                changed = true;
+            if setting_switch(app, ui, &palette, &autoplay, SettingSwitch::Autoplay) {
                 playback_dirty = true;
             }
         });
         filtered_row(ui, &palette, needle, &playback, &playback_rows[4], |ui| {
-            if widgets::switch(ui, &palette, &gapless, &mut app.settings.gapless).changed() {
-                changed = true;
+            if setting_switch(app, ui, &palette, &gapless, SettingSwitch::Gapless) {
                 playback_dirty = true;
             }
         });
@@ -1236,8 +1225,8 @@ fn playback_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_
                 let never = gettext(locale, "Never");
                 let off = app.settings.beat_key_after_secs.is_none();
                 if theme::soft_button(ui, &palette, None, &never, off).changed() && !off {
-                    app.settings.beat_key_after_secs = None;
-                    changed = true;
+                    app.actions
+                        .push(Action::Setting(SettingChange::BeatKeyAfterSecs(None)));
                 }
                 let mut seconds = app.settings.beat_key_after_secs.unwrap_or(10);
                 let moved = ui
@@ -1254,8 +1243,10 @@ fn playback_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_
                     })
                     .inner;
                 if moved {
-                    app.settings.beat_key_after_secs = Some(seconds);
-                    changed = true;
+                    app.actions
+                        .push(Action::Setting(SettingChange::BeatKeyAfterSecs(Some(
+                            seconds,
+                        ))));
                 }
             });
         });
@@ -1282,7 +1273,6 @@ fn playback_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_
             });
         }
     });
-    view.changed |= changed;
     view.playback_dirty = playback_dirty;
 }
 
@@ -1472,7 +1462,6 @@ fn downloads_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'
         return;
     }
     view.any_visible = true;
-    let mut changed = false;
     section(ui, &palette, &downloads, |ui| {
         let folder_width = theme::soft_button_width(ui, &choose_folder) + 16.0;
         filtered_row_sized(
@@ -1524,8 +1513,10 @@ fn downloads_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'
                         .clicked()
                         && current_format != *value
                     {
-                        app.settings.download_format = Some((*value).into());
-                        changed = true;
+                        app.actions
+                            .push(Action::Setting(SettingChange::DownloadFormat(
+                                (*value).into(),
+                            )));
                     }
                 }
             },
@@ -1549,17 +1540,16 @@ fn downloads_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'
                         .clicked()
                         && current_quality != *value
                     {
-                        app.settings.download_quality = Some((*value).into());
-                        changed = true;
+                        app.actions
+                            .push(Action::Setting(SettingChange::DownloadQuality(
+                                (*value).into(),
+                            )));
                     }
                 }
             },
         );
         filtered_row(ui, &palette, needle, &downloads, &downloads_rows[3], |ui| {
-            if widgets::switch(ui, &palette, &drag_tray, &mut app.settings.download_tray).changed()
-            {
-                changed = true;
-            }
+            setting_switch(app, ui, &palette, &drag_tray, SettingSwitch::DownloadTray);
         });
         let remove_folder = gettext(locale, "Remove");
         let has_folder = app.settings.local_files_folder().is_some();
@@ -1610,10 +1600,7 @@ fn downloads_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'
             // The control area lays out right-to-left: add the rightmost item first.
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                if widgets::switch(ui, &palette, &audio_cache, &mut app.settings.audio_cache)
-                    .changed()
-                {
-                    changed = true;
+                if setting_switch(app, ui, &palette, &audio_cache, SettingSwitch::AudioCache) {
                     playback_dirty = true;
                 }
                 if app.settings.audio_cache {
@@ -1629,8 +1616,8 @@ fn downloads_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'
                         .clicked()
                             && app.settings.audio_cache_mb != mb
                         {
-                            app.settings.audio_cache_mb = mb;
-                            changed = true;
+                            app.actions
+                                .push(Action::Setting(SettingChange::AudioCacheMb(mb)));
                             playback_dirty = true;
                         }
                     }
@@ -1665,7 +1652,6 @@ fn downloads_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'
         });
         filtered_row(ui, &palette, needle, &downloads, &downloads_rows[8], |_| {});
     });
-    view.changed |= changed;
     view.playback_dirty = playback_dirty;
 }
 
@@ -1781,7 +1767,6 @@ fn appearance_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<
         return;
     }
     view.any_visible = true;
-    let mut changed = false;
     section(ui, &palette, &appearance, |ui| {
         // Wide enough for the theme's two buttons side by side.
         let theme_buttons_width = theme::soft_button_width(ui, &theme_guide)
@@ -1890,16 +1875,13 @@ fn appearance_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<
             &appearance,
             &appearance_rows[3],
             |ui| {
-                if widgets::switch(
+                setting_switch(
+                    app,
                     ui,
                     &palette,
                     &accent_from_art,
-                    &mut app.settings.accent_from_art,
-                )
-                .changed()
-                {
-                    changed = true;
-                }
+                    SettingSwitch::AccentFromArt,
+                );
             },
         );
         filtered_row(
@@ -1909,16 +1891,13 @@ fn appearance_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<
             &appearance,
             &appearance_rows[4],
             |ui| {
-                if widgets::switch(
+                setting_switch(
+                    app,
                     ui,
                     &palette,
                     &sidebar_compact,
-                    &mut app.settings.sidebar_compact,
-                )
-                .changed()
-                {
-                    changed = true;
-                }
+                    SettingSwitch::SidebarCompact,
+                );
             },
         );
         filtered_row(
@@ -1928,16 +1907,13 @@ fn appearance_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<
             &appearance,
             &appearance_rows[5],
             |ui| {
-                if widgets::switch(
+                setting_switch(
+                    app,
                     ui,
                     &palette,
                     &tracklist_compact,
-                    &mut app.settings.tracklist_compact,
-                )
-                .changed()
-                {
-                    changed = true;
-                }
+                    SettingSwitch::TracklistCompact,
+                );
             },
         );
         filtered_row(
@@ -1963,9 +1939,7 @@ fn appearance_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<
                         zoom = (zoom - 0.1).max(0.5);
                     }
                     if (zoom - app.settings.zoom).abs() > 0.001 {
-                        app.settings.zoom = zoom;
-                        ui.ctx().set_zoom_factor(zoom);
-                        app.mark_settings_dirty();
+                        app.actions.push(Action::Setting(SettingChange::Zoom(zoom)));
                     }
                 });
             },
@@ -1978,16 +1952,13 @@ fn appearance_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<
                 &appearance,
                 &appearance_rows[7],
                 |ui| {
-                    if widgets::switch(
+                    setting_switch(
+                        app,
                         ui,
                         &palette,
                         &middle_click,
-                        &mut app.settings.middle_click_autoscroll,
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                    }
+                        SettingSwitch::MiddleClickAutoscroll,
+                    );
                 },
             );
         }
@@ -2014,14 +1985,10 @@ fn appearance_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<
             &appearance_rows[9],
             |ui| {
                 let label = gettext(locale, "Reduce motion");
-                if widgets::switch(ui, &palette, &label, &mut app.settings.reduce_motion).changed()
-                {
-                    changed = true;
-                }
+                setting_switch(app, ui, &palette, &label, SettingSwitch::ReduceMotion);
             },
         );
     });
-    view.changed |= changed;
 }
 
 /// Privacy: what other people can see.
@@ -2050,12 +2017,9 @@ fn privacy_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
         return;
     }
     view.any_visible = true;
-    let mut changed = false;
     section(ui, &palette, &privacy, |ui| {
         filtered_row(ui, &palette, needle, &privacy, &privacy_rows[0], |ui| {
-            if widgets::switch(ui, &palette, &streamer, &mut app.settings.streamer_mode).changed() {
-                changed = true;
-            }
+            setting_switch(app, ui, &palette, &streamer, SettingSwitch::StreamerMode);
         });
         filtered_row(ui, &palette, needle, &privacy, &privacy_rows[1], |ui| {
             let mut shown = app.settings.discord_presence;
@@ -2064,7 +2028,6 @@ fn privacy_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
             }
         });
     });
-    view.changed |= changed;
 }
 
 /// Network: the proxy every request goes through.
@@ -2088,7 +2051,6 @@ fn network_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
         return;
     }
     view.any_visible = true;
-    let mut changed = false;
     ui.push_id("proxy-settings", |ui| {
         section(ui, &palette, &network, |ui| {
             widgets::setting_row(
@@ -2116,8 +2078,9 @@ fn network_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
                     .clicked()
                         && app.settings.proxy_mode != choice
                     {
-                        app.settings.proxy_mode = choice;
-                        changed = true;
+                        // The mode goes first, so Apply below reads it.
+                        app.actions
+                            .push(Action::Setting(SettingChange::ProxyMode(choice)));
                         app.actions.push(Action::ProxyEdited);
                         if choice.is_manual() {
                             proxy_dirty = true;
@@ -2130,16 +2093,23 @@ fn network_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
             });
             ui.add_space(10.0);
             if app.settings.proxy_mode.is_manual() {
+                let mut form = ProxyForm {
+                    host: app.settings.proxy_host.clone(),
+                    port: app.settings.proxy_port.clone(),
+                    username: app.settings.proxy_username.clone(),
+                    password: app.settings.proxy_password.clone(),
+                };
                 if widgets::proxy_manual_form(
                     ui,
                     &palette,
                     app.locale,
-                    &mut app.settings.proxy_host,
-                    &mut app.settings.proxy_port,
-                    &mut app.settings.proxy_username,
-                    &mut app.settings.proxy_password,
+                    &mut form.host,
+                    &mut form.port,
+                    &mut form.username,
+                    &mut form.password,
                 ) {
-                    changed = true;
+                    app.actions
+                        .push(Action::Setting(SettingChange::ProxyForm(form)));
                     app.actions.push(Action::ProxyEdited);
                     proxy_dirty = true;
                 }
@@ -2171,7 +2141,6 @@ fn network_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
             }
         });
     });
-    view.changed |= changed;
     view.proxy_dirty = proxy_dirty;
 }
 
@@ -2212,31 +2181,24 @@ fn updates_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
         return;
     }
     view.any_visible = true;
-    let mut changed = false;
     section(ui, &palette, &updates, |ui| {
         filtered_row(ui, &palette, needle, &updates, &updates_rows[0], |ui| {
-            if widgets::switch(
+            setting_switch(
+                app,
                 ui,
                 &palette,
                 &update_checks,
-                &mut app.settings.check_for_updates,
-            )
-            .changed()
-            {
-                changed = true;
-            }
+                SettingSwitch::CheckForUpdates,
+            );
         });
         filtered_row(ui, &palette, needle, &updates, &updates_rows[1], |ui| {
-            if widgets::switch(
+            setting_switch(
+                app,
                 ui,
                 &palette,
                 &download_updates,
-                &mut app.settings.download_updates_automatically,
-            )
-            .changed()
-            {
-                changed = true;
-            }
+                SettingSwitch::DownloadUpdatesAutomatically,
+            );
         });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(8.0);
@@ -2267,7 +2229,6 @@ fn updates_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
             }
         });
     });
-    view.changed |= changed;
 }
 
 /// About: what this is, and where its code lives.
@@ -2764,6 +2725,128 @@ mod tests {
                 .any(|action| matches!(action, Action::DeleteEqPreset(name) if name == "AirPods"))
         );
         app.backend.shutdown();
+    }
+
+    /// A switch on the page asks for its change and leaves the settings as
+    /// they were while the page draws; the app applies it afterwards.
+    #[test]
+    fn a_switch_queues_its_setting_and_leaves_the_settings_alone_while_drawing() {
+        use crate::model::{Action, SettingChange, SettingSwitch};
+        use egui::accesskit::{Action as AccessibleAction, ActionRequest, Role, TreeId};
+        let root = crate::test_dirs::temp_dir().join(format!(
+            "spotifast-settings-switch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        let mut app = crate::app::App::new(
+            &crate::backend::Waker::default(),
+            crate::paths::AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            crate::settings::Settings::default(),
+            crate::app::AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+                autostart: false,
+            },
+        );
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        crate::theme::install(&ctx);
+        let frame = |app: &mut crate::app::App, events| {
+            app.actions.clear();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut view = super::SettingsView {
+                        palette: app.palette,
+                        locale: app.locale,
+                        needle: "",
+                        built_in: true,
+                        any_visible: false,
+                        playback_dirty: false,
+                        proxy_dirty: false,
+                    };
+                    super::privacy_section(app, ui, &mut view);
+                },
+            );
+            output.textures_delta.clear();
+            output.platform_output.accesskit_update.unwrap()
+        };
+        let tree = frame(&mut app, vec![]);
+        let switch = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == Role::CheckBox && node.label() == Some("Streamer mode")
+            })
+            .map(|(id, _)| *id)
+            .expect("the Streamer mode switch");
+        let before = app.settings.streamer_mode;
+        frame(
+            &mut app,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                target_tree: TreeId::ROOT,
+                target_node: switch,
+                action: AccessibleAction::Click,
+                data: None,
+            })],
+        );
+        assert_eq!(
+            app.settings.streamer_mode, before,
+            "drawing the page changes no setting"
+        );
+        assert!(
+            app.actions.iter().any(|action| matches!(
+                action,
+                Action::Setting(SettingChange::Switch(SettingSwitch::StreamerMode, on))
+                    if *on != before
+            )),
+            "{:?}",
+            app.actions
+        );
+        app.backend.shutdown();
+    }
+
+    /// The page's controls ask for setting changes through actions; none
+    /// writes a setting itself while the page draws.
+    #[test]
+    fn the_page_writes_no_setting_while_it_draws() {
+        let source = include_str!("settings.rs");
+        let page = &source[..source.find("\nmod tests {").expect("the tests")];
+        let needle = ["app", ".settings"].concat();
+        let borrowed = format!("&mut {needle}");
+        assert!(
+            !page.contains(&borrowed),
+            "a control borrows the settings to write them"
+        );
+        for (number, line) in page.lines().enumerate() {
+            for (at, _) in line.match_indices(&format!("{needle}.")) {
+                let rest = &line[at + needle.len() + 1..];
+                let field = rest
+                    .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .unwrap_or(rest.len());
+                let after = rest[field..].trim_start();
+                let assigns = (after.starts_with('=') && !after.starts_with("=="))
+                    || ["+=", "-=", "*=", "/=", "|=", "&=", "^="]
+                        .iter()
+                        .any(|operator| after.starts_with(operator));
+                assert!(!assigns, "line {} writes a setting: {line}", number + 1);
+            }
+        }
     }
 
     #[test]

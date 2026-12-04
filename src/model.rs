@@ -1523,6 +1523,155 @@ impl Toast {
     }
 }
 
+/// One setting changed on the Settings page.
+///
+/// `Debug` is written by hand: actions are formatted into test messages and
+/// logs, and the Client ID and the proxy password must never show there.
+#[derive(Clone)]
+pub enum SettingChange {
+    /// The personal Spotify app's Client ID, trimmed and not empty.
+    WebClientId(String),
+    DeviceName(String),
+    /// The audio output's buffer, which only Windows offers.
+    AudioBufferMs(u32),
+    /// A setting that is on or off.
+    Switch(SettingSwitch, bool),
+    TrayIcon(crate::settings::TrayIcon),
+    VaultSignins(bool),
+    Bitrate(u16),
+    /// How long a song plays before its beat is read, or never.
+    BeatKeyAfterSecs(Option<u8>),
+    DownloadFormat(String),
+    DownloadQuality(String),
+    AudioCacheMb(u64),
+    /// The interface's zoom, which applies at once.
+    Zoom(f32),
+    ProxyMode(crate::settings::ProxyMode),
+    /// The manual proxy's fields as typed; a draft until Apply.
+    ProxyForm(ProxyForm),
+}
+
+impl std::fmt::Debug for SettingChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::WebClientId(_) => f.debug_tuple("WebClientId").field(&HIDDEN).finish(),
+            Self::DeviceName(name) => f.debug_tuple("DeviceName").field(name).finish(),
+            Self::AudioBufferMs(ms) => f.debug_tuple("AudioBufferMs").field(ms).finish(),
+            Self::Switch(switch, on) => f.debug_tuple("Switch").field(switch).field(on).finish(),
+            Self::TrayIcon(icon) => f.debug_tuple("TrayIcon").field(icon).finish(),
+            Self::VaultSignins(on) => f.debug_tuple("VaultSignins").field(on).finish(),
+            Self::Bitrate(kbps) => f.debug_tuple("Bitrate").field(kbps).finish(),
+            Self::BeatKeyAfterSecs(secs) => f.debug_tuple("BeatKeyAfterSecs").field(secs).finish(),
+            Self::DownloadFormat(format) => f.debug_tuple("DownloadFormat").field(format).finish(),
+            Self::DownloadQuality(quality) => {
+                f.debug_tuple("DownloadQuality").field(quality).finish()
+            }
+            Self::AudioCacheMb(mb) => f.debug_tuple("AudioCacheMb").field(mb).finish(),
+            Self::Zoom(zoom) => f.debug_tuple("Zoom").field(zoom).finish(),
+            Self::ProxyMode(mode) => f.debug_tuple("ProxyMode").field(mode).finish(),
+            Self::ProxyForm(form) => f.debug_tuple("ProxyForm").field(form).finish(),
+        }
+    }
+}
+
+/// What a redacted value prints as.
+const HIDDEN: &str = "<hidden>";
+
+/// The manual proxy form's fields. `Debug` hides the password.
+#[derive(Clone)]
+pub struct ProxyForm {
+    pub host: String,
+    pub port: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for ProxyForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyForm")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &HIDDEN)
+            .finish()
+    }
+}
+
+/// The settings the Settings page turns on and off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingSwitch {
+    KeepPlayingInBackground,
+    /// macOS only.
+    MacShowInDock,
+    /// macOS only.
+    MacNotchWidget,
+    EdgeEnabled,
+    LocalFilesOnPhone,
+    Normalisation,
+    Autoplay,
+    Gapless,
+    DownloadTray,
+    AudioCache,
+    AccentFromArt,
+    SidebarCompact,
+    TracklistCompact,
+    MiddleClickAutoscroll,
+    ReduceMotion,
+    StreamerMode,
+    CheckForUpdates,
+    DownloadUpdatesAutomatically,
+}
+
+impl SettingSwitch {
+    /// Whether the setting is on.
+    pub fn get(self, settings: &crate::settings::Settings) -> bool {
+        match self {
+            Self::KeepPlayingInBackground => settings.keep_playing_in_background,
+            Self::MacShowInDock => settings.mac_show_in_dock,
+            Self::MacNotchWidget => settings.mac_notch_widget,
+            Self::EdgeEnabled => settings.edge_enabled,
+            Self::LocalFilesOnPhone => settings.local_files_on_phone,
+            Self::Normalisation => settings.normalisation,
+            Self::Autoplay => settings.autoplay,
+            Self::Gapless => settings.gapless,
+            Self::DownloadTray => settings.download_tray,
+            Self::AudioCache => settings.audio_cache,
+            Self::AccentFromArt => settings.accent_from_art,
+            Self::SidebarCompact => settings.sidebar_compact,
+            Self::TracklistCompact => settings.tracklist_compact,
+            Self::MiddleClickAutoscroll => settings.middle_click_autoscroll,
+            Self::ReduceMotion => settings.reduce_motion,
+            Self::StreamerMode => settings.streamer_mode,
+            Self::CheckForUpdates => settings.check_for_updates,
+            Self::DownloadUpdatesAutomatically => settings.download_updates_automatically,
+        }
+    }
+
+    /// The setting itself, to turn on or off.
+    pub fn field(self, settings: &mut crate::settings::Settings) -> &mut bool {
+        match self {
+            Self::KeepPlayingInBackground => &mut settings.keep_playing_in_background,
+            Self::MacShowInDock => &mut settings.mac_show_in_dock,
+            Self::MacNotchWidget => &mut settings.mac_notch_widget,
+            Self::EdgeEnabled => &mut settings.edge_enabled,
+            Self::LocalFilesOnPhone => &mut settings.local_files_on_phone,
+            Self::Normalisation => &mut settings.normalisation,
+            Self::Autoplay => &mut settings.autoplay,
+            Self::Gapless => &mut settings.gapless,
+            Self::DownloadTray => &mut settings.download_tray,
+            Self::AudioCache => &mut settings.audio_cache,
+            Self::AccentFromArt => &mut settings.accent_from_art,
+            Self::SidebarCompact => &mut settings.sidebar_compact,
+            Self::TracklistCompact => &mut settings.tracklist_compact,
+            Self::MiddleClickAutoscroll => &mut settings.middle_click_autoscroll,
+            Self::ReduceMotion => &mut settings.reduce_motion,
+            Self::StreamerMode => &mut settings.streamer_mode,
+            Self::CheckForUpdates => &mut settings.check_for_updates,
+            Self::DownloadUpdatesAutomatically => &mut settings.download_updates_automatically,
+        }
+    }
+}
+
 /// Actions emitted while drawing and applied afterward to avoid borrow conflicts.
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -1904,6 +2053,9 @@ pub enum Action {
     DownloadUpdate,
     InstallUpdate,
     SettingsChanged,
+    /// A control on the Settings page changed one setting. Applied after
+    /// the page draws, and then saved like [`Action::SettingsChanged`].
+    Setting(SettingChange),
     SetTheme(crate::settings::ThemeChoice),
     /// Draw the interface in this language from the next frame on.
     SetLanguage(crate::settings::LanguageChoice),

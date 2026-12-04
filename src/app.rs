@@ -5055,6 +5055,46 @@ impl App {
         }
     }
 
+    /// Applies a setting changed on the Settings page, which draws its
+    /// controls from the settings and only asks for the change.
+    fn apply_setting(&mut self, change: SettingChange, ctx: &egui::Context) {
+        match change {
+            SettingChange::WebClientId(id) => self.settings.web_client_id = Some(id),
+            SettingChange::DeviceName(name) => self.settings.device_name = name,
+            SettingChange::AudioBufferMs(ms) => self.settings.audio_buffer_ms = ms,
+            SettingChange::Switch(switch, on) => {
+                *switch.field(&mut self.settings) = on;
+                if switch == SettingSwitch::EdgeEnabled {
+                    // Forget the replies half-done, since nothing is
+                    // waiting to hear them any more.
+                    self.edge.vault = None;
+                    self.edge.uploads = None;
+                }
+            }
+            SettingChange::TrayIcon(icon) => self.settings.tray_icon = icon,
+            SettingChange::VaultSignins(on) => self.settings.vault_signins = Some(on),
+            SettingChange::Bitrate(kbps) => self.settings.bitrate = kbps,
+            SettingChange::BeatKeyAfterSecs(secs) => self.settings.beat_key_after_secs = secs,
+            SettingChange::DownloadFormat(format) => self.settings.download_format = Some(format),
+            SettingChange::DownloadQuality(quality) => {
+                self.settings.download_quality = Some(quality);
+            }
+            SettingChange::AudioCacheMb(mb) => self.settings.audio_cache_mb = mb,
+            SettingChange::Zoom(zoom) => {
+                self.settings.zoom = zoom;
+                ctx.set_zoom_factor(zoom);
+            }
+            SettingChange::ProxyMode(mode) => self.settings.proxy_mode = mode,
+            SettingChange::ProxyForm(form) => {
+                self.settings.proxy_host = form.host;
+                self.settings.proxy_port = form.port;
+                self.settings.proxy_username = form.username;
+                self.settings.proxy_password = form.password;
+            }
+        }
+        self.apply(Action::SettingsChanged, ctx);
+    }
+
     fn request_proxy(&mut self, sign_in: bool) {
         let config = match self.settings.proxy_config() {
             Ok(config) => config,
@@ -13938,6 +13978,7 @@ impl App {
             Action::OpenThemesFolder => {
                 self.backend.send(Command::OpenThemesFolder);
             }
+            Action::Setting(change) => self.apply_setting(change, ctx),
             Action::SettingsChanged => {
                 self.settings_dirty = true;
                 // The beat reading reads its waiting time from the shared
@@ -33298,6 +33339,182 @@ mod tests {
             assert_eq!(app.applied_proxy, crate::settings::ProxyConfig::Off);
             assert!(app.settings.proxy_password.is_empty());
         }
+    }
+
+    /// Each change the Settings page asks for lands in its setting, and
+    /// the settings are then saved.
+    #[test]
+    fn a_setting_change_updates_its_setting_and_saves_it() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        let apply = |app: &mut App, change: SettingChange| {
+            app.settings_dirty = false;
+            app.apply(Action::Setting(change), &ctx);
+            assert!(app.settings_dirty, "the change is saved");
+        };
+        apply(&mut app, SettingChange::WebClientId("client".into()));
+        assert_eq!(app.settings.web_client_id.as_deref(), Some("client"));
+        apply(&mut app, SettingChange::DeviceName("Desk".into()));
+        assert_eq!(app.settings.device_name, "Desk");
+        apply(&mut app, SettingChange::AudioBufferMs(200));
+        assert_eq!(app.settings.audio_buffer_ms, 200);
+        apply(
+            &mut app,
+            SettingChange::TrayIcon(crate::settings::TrayIcon::Black),
+        );
+        assert_eq!(app.settings.tray_icon, crate::settings::TrayIcon::Black);
+        apply(&mut app, SettingChange::VaultSignins(true));
+        assert_eq!(app.settings.vault_signins, Some(true));
+        apply(&mut app, SettingChange::Bitrate(96));
+        assert_eq!(app.settings.bitrate, 96);
+        apply(&mut app, SettingChange::BeatKeyAfterSecs(Some(25)));
+        assert_eq!(app.settings.beat_key_after_secs, Some(25));
+        apply(&mut app, SettingChange::BeatKeyAfterSecs(None));
+        assert_eq!(app.settings.beat_key_after_secs, None);
+        apply(&mut app, SettingChange::DownloadFormat("flac".into()));
+        assert_eq!(app.settings.download_format.as_deref(), Some("flac"));
+        apply(&mut app, SettingChange::DownloadQuality("192".into()));
+        assert_eq!(app.settings.download_quality.as_deref(), Some("192"));
+        apply(&mut app, SettingChange::AudioCacheMb(512));
+        assert_eq!(app.settings.audio_cache_mb, 512);
+        apply(
+            &mut app,
+            SettingChange::ProxyMode(crate::settings::ProxyMode::Socks),
+        );
+        assert_eq!(app.settings.proxy_mode, crate::settings::ProxyMode::Socks);
+        apply(
+            &mut app,
+            SettingChange::ProxyForm(ProxyForm {
+                host: "proxy.example".into(),
+                port: "1080".into(),
+                username: "me".into(),
+                password: "dummy-password".into(),
+            }),
+        );
+        assert_eq!(
+            (
+                app.settings.proxy_host.as_str(),
+                app.settings.proxy_port.as_str(),
+                app.settings.proxy_username.as_str(),
+                app.settings.proxy_password.as_str(),
+            ),
+            ("proxy.example", "1080", "me", "dummy-password")
+        );
+        for switch in [
+            SettingSwitch::KeepPlayingInBackground,
+            SettingSwitch::MacShowInDock,
+            SettingSwitch::MacNotchWidget,
+            SettingSwitch::EdgeEnabled,
+            SettingSwitch::LocalFilesOnPhone,
+            SettingSwitch::Normalisation,
+            SettingSwitch::Autoplay,
+            SettingSwitch::Gapless,
+            SettingSwitch::DownloadTray,
+            SettingSwitch::AudioCache,
+            SettingSwitch::AccentFromArt,
+            SettingSwitch::SidebarCompact,
+            SettingSwitch::TracklistCompact,
+            SettingSwitch::MiddleClickAutoscroll,
+            SettingSwitch::ReduceMotion,
+            SettingSwitch::StreamerMode,
+            SettingSwitch::CheckForUpdates,
+            SettingSwitch::DownloadUpdatesAutomatically,
+        ] {
+            let on = !switch.get(&app.settings);
+            apply(&mut app, SettingChange::Switch(switch, on));
+            assert_eq!(switch.get(&app.settings), on, "{switch:?}");
+        }
+    }
+
+    /// Turning the phone's server on or off forgets the replies it had
+    /// half-done.
+    #[test]
+    fn switching_the_phone_server_forgets_its_half_done_replies() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        for on in [true, false] {
+            app.edge.vault = Some(true);
+            app.edge.uploads = Some(true);
+            app.apply(
+                Action::Setting(SettingChange::Switch(SettingSwitch::EdgeEnabled, on)),
+                &ctx,
+            );
+            assert_eq!(app.settings.edge_enabled, on);
+            assert_eq!((app.edge.vault, app.edge.uploads), (None, None));
+        }
+    }
+
+    /// Zoom applies to the window at once, not only at the next start.
+    #[test]
+    fn a_zoom_change_applies_to_the_window() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.apply(Action::Setting(SettingChange::Zoom(1.5)), &ctx);
+        assert!((app.settings.zoom - 1.5).abs() < 1e-6);
+        // egui takes a new zoom at the start of the next pass.
+        let mut output = ctx.run_ui(Default::default(), |_| {});
+        output.textures_delta.clear();
+        assert!(
+            (ctx.zoom_factor() - 1.5).abs() < 1e-6,
+            "{}",
+            ctx.zoom_factor()
+        );
+    }
+
+    /// The page queues the mode before Apply, so Apply sends the new mode
+    /// rather than the one before it.
+    #[test]
+    fn a_proxy_mode_chosen_before_apply_is_the_one_applied() {
+        let ctx = egui::Context::default();
+        let mut app = test_app("proxy-mode-setting");
+        app.backend.set_offline(true);
+        app.settings.proxy_host = "127.0.0.1".into();
+        app.settings.proxy_port = "8080".into();
+        app.actions.extend([
+            Action::Setting(SettingChange::ProxyMode(crate::settings::ProxyMode::Http)),
+            Action::ProxyEdited,
+            Action::ApplyProxy,
+        ]);
+        app.apply_actions(&ctx);
+        let request = app.proxy_request.current();
+        let mut sent = Settings::default();
+        app.pending_proxy_preferences
+            .get(&request)
+            .expect("Apply asked for the proxy")
+            .apply_to(&mut sent);
+        assert_eq!(sent.proxy_mode, crate::settings::ProxyMode::Http);
+        assert_eq!(
+            (sent.proxy_host.as_str(), sent.proxy_port.as_str()),
+            ("127.0.0.1", "8080")
+        );
+        app.backend.shutdown();
+    }
+
+    /// Actions are formatted into logs and test messages; the Client ID
+    /// and the proxy password never show there.
+    #[test]
+    fn a_setting_change_hides_secrets_when_formatted() {
+        let client = format!(
+            "{:?}",
+            Action::Setting(SettingChange::WebClientId("secret-client-id".into()))
+        );
+        assert!(!client.contains("secret-client-id"), "{client}");
+        assert!(client.contains("<hidden>"), "{client}");
+        let form = format!(
+            "{:?}",
+            [Action::Setting(SettingChange::ProxyForm(ProxyForm {
+                host: "proxy.example".into(),
+                port: "8080".into(),
+                username: "listener".into(),
+                password: "secret-password".into(),
+            }))]
+        );
+        assert!(!form.contains("secret-password"), "{form}");
+        assert!(form.contains("<hidden>"), "{form}");
+        assert!(
+            form.contains("proxy.example"),
+            "the rest stays readable: {form}"
+        );
     }
 
     #[test]
