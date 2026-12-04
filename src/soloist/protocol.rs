@@ -91,41 +91,83 @@ struct Endpoint {
     device: Option<Device>,
     active: bool,
 }
-/// A level asked for and when, with the ask it replaced.
-type VolumeAsk = ((u8, Instant), Option<(u8, Instant)>);
+/// A level asked for, when, and which ask it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct VolumeAsk {
+    level: u8,
+    at: Instant,
+    serial: u64,
+}
+/// The listener's volume asks: the newest one, and the newest Soloist took.
+#[derive(Default)]
+struct VolumeAsks {
+    serial: u64,
+    /// Sent or about to be, or taken. A failed ask falls back to `taken`.
+    newest: Option<VolumeAsk>,
+    taken: Option<VolumeAsk>,
+}
+/// Soloist moved to another port between dispatch and send. The new one is
+/// restored to the listener's level, so an ask that fails this way stands.
+#[derive(Debug)]
+struct Restarted;
+impl std::fmt::Display for Restarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Soloist restarted before this command could be sent")
+    }
+}
+impl std::error::Error for Restarted {}
 #[derive(Clone, Default)]
 pub struct Client {
     endpoint: Arc<RwLock<Endpoint>>,
     /// Soloist acknowledgements have command names, not request IDs.
     serial: Arc<tokio::sync::Mutex<()>>,
-    /// The last level the listener asked Soloist for, and when.
-    asked_volume: Arc<Mutex<Option<(u8, Instant)>>>,
+    /// The levels the listener asked Soloist for, and when.
+    asked_volume: Arc<Mutex<VolumeAsks>>,
 }
 impl Client {
     /// The level the listener asked Soloist for within
     /// [`super::volume::LISTENER_ASK`] of `now`, if any. Soloist reporting it
     /// is the listener's choice, never a level to send back.
     pub fn recent_volume(&self, now: Instant) -> Option<u8> {
-        let asked = *self.asked_volume.lock().unwrap_or_else(|e| e.into_inner());
+        let asked = self.asked_volume.lock().unwrap_or_else(|e| e.into_inner());
         asked
-            .filter(|(_, at)| now.saturating_duration_since(*at) < super::volume::LISTENER_ASK)
-            .map(|(level, _)| level)
+            .newest
+            .filter(|ask| now.saturating_duration_since(ask.at) < super::volume::LISTENER_ASK)
+            .map(|ask| ask.level)
     }
     /// Notes the listener's ask before it is sent, so the report that
     /// answers it, which can reach the event connection before the
-    /// acknowledgement does, is already the listener's. Returns the ask and
-    /// the one it replaced, for [`Self::withdraw_volume`].
+    /// acknowledgement does, is already the listener's. Returns the ask, for
+    /// [`Self::took_volume`] or [`Self::withdraw_volume`].
     fn note_volume(&self, level: u8) -> VolumeAsk {
-        let ask = (level.min(100), Instant::now());
         let mut asked = self.asked_volume.lock().unwrap_or_else(|e| e.into_inner());
-        (ask, asked.replace(ask))
+        asked.serial += 1;
+        let ask = VolumeAsk {
+            level: level.min(100),
+            at: Instant::now(),
+            serial: asked.serial,
+        };
+        asked.newest = Some(ask);
+        ask
+    }
+    /// Soloist took `ask`: a later failed ask falls back to it.
+    fn took_volume(&self, ask: VolumeAsk) {
+        let mut asked = self.asked_volume.lock().unwrap_or_else(|e| e.into_inner());
+        if asked.taken.is_none_or(|taken| taken.serial < ask.serial) {
+            asked.taken = Some(ask);
+        }
+        if asked.newest.is_none_or(|newest| newest.serial < ask.serial) {
+            asked.newest = Some(ask);
+        }
     }
     /// Takes back an ask Soloist never took, unless a newer one has replaced
-    /// it, so a failed send does not hold off its reports.
-    fn withdraw_volume(&self, (ask, before): VolumeAsk) {
+    /// it, so a failed send does not hold off its reports. The newest ask
+    /// Soloist took counts again, never another that is still on its way or
+    /// failed too.
+    fn withdraw_volume(&self, ask: VolumeAsk) {
         let mut asked = self.asked_volume.lock().unwrap_or_else(|e| e.into_inner());
-        if *asked == Some(ask) {
-            *asked = before;
+        if asked.newest == Some(ask) {
+            asked.newest = asked.taken;
         }
     }
     pub fn bind(&self, device: Option<Device>) {
@@ -219,18 +261,19 @@ impl Client {
                     for command in commands {
                         self.rpc_unlocked(port, command, None).await?;
                     }
-                    Ok(())
+                    anyhow::Ok(())
                 }
-                .await
-                .map_err(failure);
-                if result.is_err()
-                    && let Some(noted) = noted
-                {
-                    self.withdraw_volume(noted);
+                .await;
+                if let Some(noted) = noted {
+                    match &result {
+                        Ok(()) => self.took_volume(noted),
+                        Err(error) if error.is::<Restarted>() => {}
+                        Err(_) => self.withdraw_volume(noted),
+                    }
                 }
                 Some(ApiResponse::Remote {
                     action: action.clone(),
-                    result,
+                    result: result.map_err(failure),
                 })
             }
             // Adding remains on the existing serialized queue writer, so an
@@ -249,7 +292,7 @@ impl Client {
         response_type: Option<&str>,
     ) -> Result<Value> {
         if self.endpoint.read().unwrap_or_else(|e| e.into_inner()).port != Some(port) {
-            bail!("Soloist restarted before this command could be sent");
+            return Err(Restarted.into());
         }
         tokio::time::timeout(Duration::from_secs(5), async {
             let mut socket = connect(port).await?;
@@ -658,6 +701,71 @@ mod tests {
             percent: 70,
             request: 1,
         });
+        let Some(ApiResponse::Remote { result, .. }) = client.dispatch(&request).await else {
+            panic!("the volume was not dispatched");
+        };
+        assert!(result.is_err());
+        assert_eq!(client.recent_volume(asked), None);
+    }
+    #[test]
+    fn a_failed_ask_falls_back_only_to_one_soloist_took() {
+        let client = Client::default();
+        let now = Instant::now();
+        // Two asks on their way, both failing in either order.
+        for newest_first in [false, true] {
+            let first = client.note_volume(40);
+            let second = client.note_volume(60);
+            let (a, b) = if newest_first {
+                (second, first)
+            } else {
+                (first, second)
+            };
+            client.withdraw_volume(a);
+            client.withdraw_volume(b);
+            assert_eq!(client.recent_volume(now), None);
+        }
+        // With one Soloist took before them, that one counts again.
+        let taken = client.note_volume(25);
+        client.took_volume(taken);
+        let first = client.note_volume(40);
+        let second = client.note_volume(60);
+        client.withdraw_volume(second);
+        assert_eq!(client.recent_volume(now), Some(25));
+        client.withdraw_volume(first);
+        assert_eq!(client.recent_volume(now), Some(25));
+    }
+    #[tokio::test]
+    async fn an_ask_soloist_restarted_under_still_stands() {
+        let client = Client::default();
+        client.listening(Some(0));
+        client.bind(Some(Device {
+            id: Some("soloist".into()),
+            ..Default::default()
+        }));
+        let asked = Instant::now();
+        let request = remote(RemoteAction::Volume {
+            percent: 55,
+            request: 1,
+        });
+        // Soloist restarts on another port while the ask waits its turn.
+        let held = client.serial.clone().lock_owned().await;
+        let sending = tokio::spawn({
+            let client = client.clone();
+            let request = request.clone();
+            async move { client.dispatch(&request).await }
+        });
+        while client.recent_volume(asked).is_none() {
+            tokio::task::yield_now().await;
+        }
+        client.listening(Some(1));
+        drop(held);
+        let Some(ApiResponse::Remote { result, .. }) = sending.await.unwrap() else {
+            panic!("the volume was not dispatched");
+        };
+        assert!(result.is_err());
+        assert_eq!(client.recent_volume(asked), Some(55));
+        // A Soloist that cannot be reached takes the ask back.
+        client.listening(Some(0));
         let Some(ApiResponse::Remote { result, .. }) = client.dispatch(&request).await else {
             panic!("the volume was not dispatched");
         };
