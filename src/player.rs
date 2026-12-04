@@ -547,14 +547,24 @@ impl StallHold {
     /// Whether `event` is the held request's and so hidden.
     fn hides(&self, event: &PlayerEvent) -> bool {
         self.held
-            && event
-                .get_play_request_id()
+            && event_request_id(event)
                 .is_some_and(|id| self.held_request.is_none_or(|held| held == id))
     }
 
     /// Whether a song sounding now is a stall's recovery, counted once.
     fn take_recovery(&mut self) -> bool {
         std::mem::take(&mut self.recovering)
+    }
+}
+
+/// Returns the play request an event belongs to, including `PositionChanged`
+/// which pinned librespot leaves out of `PlayerEvent::get_play_request_id`.
+fn event_request_id(event: &PlayerEvent) -> Option<u64> {
+    match event {
+        PlayerEvent::PositionChanged {
+            play_request_id, ..
+        } => Some(*play_request_id),
+        _ => event.get_play_request_id(),
     }
 }
 
@@ -1902,7 +1912,7 @@ async fn run_events(
             }
             continue;
         }
-        if let (Some(current), Some(incoming)) = (play_request_id, event.get_play_request_id())
+        if let (Some(current), Some(incoming)) = (play_request_id, event_request_id(&event))
             && current != incoming
         {
             continue;
@@ -1983,11 +1993,7 @@ async fn run_hybrid_events(
             request = Some(*play_request_id);
             continue;
         }
-        if request.is_none()
-            || event
-                .get_play_request_id()
-                .is_some_and(|id| Some(id) != request)
-        {
+        if request.is_none() || event_request_id(&event).is_some_and(|id| Some(id) != request) {
             continue;
         }
         if let PlayerEvent::TrackChanged { audio_item } = &event
@@ -3012,16 +3018,14 @@ mod tests {
 
         hold.follow_request(8);
         assert!(!hold.held(), "the pickup ends the hold");
-        let (snapshot, recovered) = apply_watched(
-            &mut state,
-            &mut hold,
-            PlayerEvent::Loading {
-                play_request_id: 8,
-                track_id: uri(),
-                position_ms: shown.position_ms,
-            },
-        );
-        assert!(snapshot.is_some() && !recovered);
+        let loading = PlayerEvent::Loading {
+            play_request_id: 8,
+            track_id: uri(),
+            position_ms: shown.position_ms,
+        };
+        assert!(!hold.hides(&loading), "the reload's loading is not hidden");
+        let (snapshot, recovered) = apply_watched(&mut state, &mut hold, loading);
+        assert!(snapshot.is_none() && !recovered);
         let (snapshot, recovered) =
             apply_watched(&mut state, &mut hold, playing(8, shown.position_ms));
         assert!(snapshot.is_some());
