@@ -10,7 +10,7 @@
   "scripts": {
     "start": "node src/index.mjs",
     "test": "node --test test/*.test.mjs",
-    "check": "node --check src/index.mjs && node --check src/server.mjs && node --check src/live.mjs && node --check src/sync.mjs && node --check src/media.mjs && node --check src/resolve.mjs && node --check src/matcher.mjs && node --check src/search.mjs && node --check src/cache.mjs && node --check src/uploads.mjs && node --check src/unplayable.mjs && node --check src/vault.mjs && node --check src/spotify.mjs && node --check src/soundcloud.mjs && node --check src/library.mjs && node --check src/ttlcache.mjs"
+    "check": "node -e \"const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process');let n=0,bad=0;for(const d of ['src','test'])for(const f of fs.readdirSync(d,{recursive:true}).sort())if(f.endsWith('.mjs')){n++;if(cp.spawnSync(process.execPath,['--check',path.join(d,f)],{stdio:'inherit'}).status!==0)bad++}console.log('node --check: '+n+' files, '+bad+' failed');process.exitCode=bad||n===0?1:0\""
   },
   "dependencies": {
     "ws": "^8.22.1"
