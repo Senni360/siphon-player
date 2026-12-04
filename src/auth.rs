@@ -74,6 +74,19 @@ const REQUEST_LINE_LIMIT: u64 = 8 * 1024;
 /// Refresh this long before the access token expires.
 const REFRESH_MARGIN: Duration = Duration::from_secs(90);
 
+/// What a query value keeps as is: ASCII letters, digits and `-_.~`, the
+/// unreserved characters of RFC 3986. Everything else, space included, is
+/// percent-encoded.
+const UNRESERVED: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+fn encode_query_value(value: &str) -> String {
+    percent_encoding::utf8_percent_encode(value, UNRESERVED).to_string()
+}
+
 /// One OAuth application identity and what it is asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grant {
@@ -186,8 +199,8 @@ pub fn begin(grant: Grant) -> Flow {
     let url = format!(
         "{AUTHORIZE_URL}?client_id={}&response_type=code&redirect_uri={}&code_challenge_method=S256&code_challenge={challenge}&state={state}&scope={}{show_dialog}",
         grant.client_id,
-        urlencoding::encode(&grant.redirect_uri()),
-        urlencoding::encode(&grant.scopes.join(" "))
+        encode_query_value(&grant.redirect_uri()),
+        encode_query_value(&grant.scopes.join(" "))
     );
     Flow {
         verifier,
@@ -282,7 +295,8 @@ fn parse_request_line(line: &str, expected_state: &str) -> Result<String> {
     let mut error = None;
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let value = urlencoding::decode(value)
+        let value = percent_encoding::percent_decode_str(value)
+            .decode_utf8()
             .map(|value| value.into_owned())
             .unwrap_or_else(|_| value.to_string());
         match key {
@@ -639,10 +653,14 @@ mod tests {
             flow.url
                 .contains("client_id=0123456789abcdef0123456789abcdef")
         );
-        assert!(flow.url.contains(&format!(
-            "redirect_uri={}",
-            urlencoding::encode(&personal_redirect_uri())
-        )));
+        assert!(
+            flow.url
+                .contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8989%2Flogin&")
+        );
+        assert!(
+            flow.url
+                .contains("scope=ugc-image-upload%20playlist-modify-private%20")
+        );
         assert!(!flow.url.contains("show_dialog=true"));
         let playback = begin(Grant::playback());
         assert!(

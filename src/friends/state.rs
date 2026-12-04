@@ -876,11 +876,18 @@ impl Runtime {
                 super::account::set_current_group(account.groups.first().map(|g| g.id.clone()));
                 Update::Account(Box::new(account))
             }
-            Action::Leave
+            // Leave, Join and ConnectWithToken returned above, the model keeps
+            // DismissSecret, and the backend turns ConnectSpotify into
+            // ConnectWithToken. One that slips through is a routing mistake:
+            // log it and change nothing rather than take the app down.
+            unrouted @ (Action::Leave
             | Action::Join { .. }
             | Action::DismissSecret
             | Action::ConnectSpotify
-            | Action::ConnectWithToken(_) => unreachable!(),
+            | Action::ConnectWithToken(_)) => {
+                log::error!("{unrouted:?} reached the Friends runtime and was ignored");
+                Update::Changed
+            }
         };
         Ok(update)
     }

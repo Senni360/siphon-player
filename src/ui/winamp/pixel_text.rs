@@ -36,7 +36,7 @@ static FACES: LazyLock<Vec<(&'static [u8], u32)>> = LazyLock::new(|| {
         Some(face) => vec![(&face.bytes, face.index)],
         None => vec![(fastframe_fonts::INTER, 0)],
     };
-    faces.push((include_bytes!("../../../assets/fonts/NotoEmoji.ttf"), 0));
+    faces.push((crate::theme::NOTO_EMOJI, 0));
     for fallback in fastframe_fonts::system::fallbacks() {
         faces.push((fallback.bytes, fallback.index));
     }

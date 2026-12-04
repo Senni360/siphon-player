@@ -2767,31 +2767,6 @@ fn contributors_text(locale: Locale, named: &[String], others: usize) -> String 
     }
 }
 
-#[allow(dead_code)]
-fn playlist_dialog(app: &mut App, playlist: &Playlist) {
-    app.actions.push(Action::ShowDialog(Dialog::EditPlaylist {
-        cover: Default::default(),
-        id: playlist.id.clone(),
-        name: playlist.name.clone(),
-        description: playlist.description.clone().unwrap_or_default(),
-        public: playlist.public,
-    }));
-}
-
-#[allow(dead_code)]
-fn rect_after(ui: &egui::Ui, height: f32) -> Rect {
-    let cursor = ui.cursor();
-    Rect::from_min_size(
-        pos2(cursor.left(), cursor.top()),
-        vec2(ui.available_width(), height),
-    )
-}
-
-#[allow(dead_code)]
-fn palette_of(app: &App) -> Palette {
-    app.palette
-}
-
 /// Public SoundCloud collections reuse selection, sorting, menus and dragging.
 pub fn soundcloud(app: &mut App, ui: &mut egui::Ui, uri: &str) {
     let Some(state) = app.soundcloud_pages.get(uri) else {
