@@ -4870,7 +4870,8 @@ impl App {
             if (self.show_queue_panel || matches!(self.page(), Page::Queue) || playlist_open)
                 && !self.queue.is_loading()
                 && self
-                    .queue_fetched_at
+                    .queue_sync
+                    .fetched_at
                     .is_none_or(|at| at.elapsed() > Duration::from_secs(20))
             {
                 self.refresh_queue(false);
@@ -11505,7 +11506,8 @@ impl App {
             return;
         }
         if self
-            .pending_remote_volume
+            .holds
+            .remote_volume
             .as_ref()
             .is_some_and(|pending| pending.device_id.as_deref() != Some(device_id.as_str()))
         {
