@@ -569,7 +569,7 @@ pub(crate) fn run() -> eframe::Result<()> {
         app.load_custom_themes(&waker);
     }
     let receipt_shown = launch.receipt.is_some();
-    app.update_receipt = launch.receipt;
+    app.updates.receipt = launch.receipt;
     if let Some(error) = launch.error {
         app.report_update_failure(error);
     }
@@ -590,16 +590,17 @@ pub(crate) fn run() -> eframe::Result<()> {
         spotifast::demo::apply_flags(&mut app, cli.demo_page.as_deref(), cli.demo_show.as_deref());
         if let Some(feed) = &cli.demo_update_feed {
             match fastframe_update::Source::local(feed) {
-                Ok(source) => app.update_source = source,
+                Ok(source) => app.updates.source = source,
                 Err(error) => {
                     eprintln!("{error:#}");
                     std::process::exit(2);
                 }
             }
-            app.update_restart_arguments =
+            app.updates.restart_arguments =
                 vec!["--demo".into(), "--demo-page".into(), "settings".into()];
             if let Some(base) = &cli.demo_data {
-                app.update_restart_arguments
+                app.updates
+                    .restart_arguments
                     .extend(["--demo-data".into(), base.to_string_lossy().into_owned()]);
             }
             app.actions.push(spotifast::model::Action::CheckForUpdates);
@@ -1441,7 +1442,7 @@ impl Shell {
     fn draw(&mut self, ui: &mut egui::Ui) {
         let app = &mut *self.app;
         app.frame_ui(ui);
-        if let Some(receipt) = app.update_receipt.take() {
+        if let Some(receipt) = app.updates.receipt.take() {
             std::thread::spawn(move || {
                 if let Err(error) = receipt.acknowledge() {
                     log::error!("Could not confirm the update: {error:#}");

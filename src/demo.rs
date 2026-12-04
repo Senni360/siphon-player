@@ -1865,7 +1865,7 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 app.locale = crate::i18n::Locale::German;
             }
             "update" => {
-                app.update = Some(crate::updates::Release {
+                app.updates.release = Some(crate::updates::Release {
                     version: "0.7.1".into(),
                     url: "https://spotifast.rocks/download/".into(),
                 });
@@ -4194,7 +4194,7 @@ mod tests {
         use crate::updates::{DownloadState, Installation, Kind, Prepared};
         use egui::accesskit::{Action as AccessibleAction, Role};
         let (ctx, mut app) = accessible_app("update-window");
-        app.update = Some(crate::updates::Release {
+        app.updates.release = Some(crate::updates::Release {
             version: "9.9.9".into(),
             url: "https://example.invalid/release".into(),
         });
@@ -4202,8 +4202,8 @@ mod tests {
             executable: std::path::PathBuf::from("/test/spotifast"),
             kind: Kind::Portable,
         };
-        app.update_support = Some(Ok(installation.clone()));
-        assert!(!app.show_update);
+        app.updates.support = Some(Ok(installation.clone()));
+        assert!(!app.updates.show);
         app.actions.push(Action::ShowUpdate);
         accessible_frame(&ctx, &mut app, vec![]);
         // The window's first frame only measures it, and egui keeps
@@ -4217,7 +4217,7 @@ mod tests {
             vec![accessible_action(download, AccessibleAction::Click, None)],
         );
         assert!(matches!(
-            app.update_download,
+            app.updates.download,
             DownloadState::Downloading { .. }
         ));
         let tree = accessible_frame(&ctx, &mut app, vec![]);
@@ -4227,16 +4227,16 @@ mod tests {
             &mut app,
             vec![accessible_action(close, AccessibleAction::Click, None)],
         );
-        assert!(!app.show_update);
+        assert!(!app.updates.show);
         assert!(matches!(
-            app.update_download,
+            app.updates.download,
             DownloadState::Downloading { .. }
         ));
-        app.update_download =
+        app.updates.download =
             DownloadState::Ready(Box::new(Prepared::sample(installation, "9.9.9")));
         accessible_frame(&ctx, &mut app, vec![]);
-        assert!(!app.show_update);
-        assert!(matches!(app.update_download, DownloadState::Ready(_)));
+        assert!(!app.updates.show);
+        assert!(matches!(app.updates.download, DownloadState::Ready(_)));
         app.actions.push(Action::ShowUpdate);
         accessible_frame(&ctx, &mut app, vec![]);
         let tree = accessible_frame(&ctx, &mut app, vec![]);
@@ -4246,7 +4246,7 @@ mod tests {
             &mut app,
             vec![accessible_action(restart, AccessibleAction::Click, None)],
         );
-        assert!(matches!(app.update_download, DownloadState::Installing));
+        assert!(matches!(app.updates.download, DownloadState::Installing));
         app.backend.shutdown();
     }
 
@@ -12307,8 +12307,8 @@ mod tests {
                     ))),
                 ),
             ] {
-                app.update_download = state;
-                app.update = label.map(|_| crate::updates::Release {
+                app.updates.download = state;
+                app.updates.release = label.map(|_| crate::updates::Release {
                     version: "9.9.9".into(),
                     url: "https://example.invalid/releases".into(),
                 });
@@ -12395,10 +12395,10 @@ mod tests {
                             );
                             output.textures_delta.clear();
                             assert!(
-                                app.show_update,
+                                app.updates.show,
                                 "the collapsed {label} badge must open the updater"
                             );
-                            app.show_update = false;
+                            app.updates.show = false;
                         }
                     }
                 }

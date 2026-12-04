@@ -2202,7 +2202,7 @@ fn updates_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
         });
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::splat(8.0);
-            let check_label = if app.update_checking {
+            let check_label = if app.updates.checking {
                 &checking
             } else {
                 &check_for_updates
@@ -2210,7 +2210,7 @@ fn updates_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
             if updates_rows[2].matches(needle, &updates)
                 && theme::soft_button(ui, &palette, Some(Icon::Refresh), check_label, false)
                     .clicked()
-                && !app.update_checking
+                && !app.updates.checking
             {
                 app.actions.push(Action::CheckForUpdates);
             }

@@ -230,3 +230,46 @@ impl ForYouState {
         }
     }
 }
+
+/// An automatic update step put off on a metered connection or without
+/// internet, taken once the connection is neither.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HeldUpdate {
+    /// Look at how this copy was installed, to see if it can update itself.
+    Inspect,
+    /// Download the release.
+    Download,
+}
+
+/// This app's own updates. Public where the binary's entry point sets the
+/// update feed and hands over the last install's receipt.
+pub struct UpdateState {
+    /// A newer release than this build, once GitHub has said so.
+    pub(crate) release: Option<crate::updates::Release>,
+    pub(super) last_check: Option<Instant>,
+    pub(crate) checking: bool,
+    pub(crate) show: bool,
+    pub(crate) download: crate::updates::DownloadState,
+    pub source: crate::updates::Source,
+    pub(crate) support: Option<Result<crate::updates::Installation, String>>,
+    pub restart_arguments: Vec<String>,
+    pub receipt: Option<fastframe_update::Receipt>,
+    pub(super) held: Option<HeldUpdate>,
+}
+
+impl UpdateState {
+    pub(super) fn new() -> Self {
+        Self {
+            release: None,
+            last_check: None,
+            checking: false,
+            show: false,
+            download: crate::updates::DownloadState::Idle,
+            source: crate::updates::source(),
+            support: None,
+            restart_arguments: Vec::new(),
+            receipt: None,
+            held: None,
+        }
+    }
+}

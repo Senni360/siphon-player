@@ -45,8 +45,8 @@ use fastframe_now_playing::{
     Repeat as MediaRepeat, State as MediaState, Track as MediaTrack,
 };
 use state::{
-    AssumedContext, ForYouInputs, ForYouState, PendingRemoteVolume, PlaybackHolds, ProxyState,
-    QueueShufflePending, QueueSync, TrackConfirmation, TrackIntent,
+    AssumedContext, ForYouInputs, ForYouState, HeldUpdate, PendingRemoteVolume, PlaybackHolds,
+    ProxyState, QueueShufflePending, QueueSync, TrackConfirmation, TrackIntent, UpdateState,
 };
 
 const REMOTE_POLL_ACTIVE: Duration = Duration::from_secs(4);
@@ -219,16 +219,6 @@ impl PendingPaste {
             .iter()
             .all(|uri| self.found.contains_key(uri) || self.missing.contains(uri))
     }
-}
-
-/// An automatic update step put off on a metered connection or without
-/// internet, taken once the connection is neither.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HeldUpdate {
-    /// Look at how this copy was installed, to see if it can update itself.
-    Inspect,
-    /// Download the release.
-    Download,
 }
 
 /// How the application is being started.
@@ -793,19 +783,10 @@ pub struct App {
     pending_pastes: Vec<PendingPaste>,
     /// Sidebar folders rolled up, by their rootlist ids.
     pub collapsed_folders: Vec<String>,
-    /// A newer release than this build, once GitHub has said so.
-    pub update: Option<crate::updates::Release>,
-    last_update_check: Option<Instant>,
+    /// This app's own updates: the newer release, its check and download.
+    pub updates: UpdateState,
     /// When upload titles were last sent to be read.
     last_retitle: Option<Instant>,
-    pub update_checking: bool,
-    pub show_update: bool,
-    pub update_download: crate::updates::DownloadState,
-    pub update_source: crate::updates::Source,
-    pub update_support: Option<Result<crate::updates::Installation, String>>,
-    pub update_restart_arguments: Vec<String>,
-    pub update_receipt: Option<fastframe_update::Receipt>,
-    held_update: Option<HeldUpdate>,
     /// Winamp window state and active skin.
     pub winamp: crate::winamp::WinampState,
     /// The spectrum behind the player bar, when that is chosen.
@@ -1365,17 +1346,8 @@ impl App {
             copied_songs: Vec::new(),
             pending_pastes: Vec::new(),
             collapsed_folders: session.collapsed_folders.clone(),
-            update: None,
-            last_update_check: None,
+            updates: UpdateState::new(),
             last_retitle: None,
-            update_checking: false,
-            show_update: false,
-            update_download: crate::updates::DownloadState::Idle,
-            update_source: crate::updates::source(),
-            update_support: None,
-            update_restart_arguments: Vec::new(),
-            update_receipt: None,
-            held_update: None,
             winamp: crate::winamp::WinampState::new(session.winamp_pos, tap, eq),
             player_bar_analyser: crate::vis::WideAnalyser::default(),
             pixels_per_point: 1.0,
@@ -2896,7 +2868,7 @@ impl App {
             if self.offline
                 && !browsing
                 && !matches!(&event, Event::Accent { .. } | Event::ArtCacheCleared(_))
-                && (crate::updates::is_remote(&self.update_source)
+                && (crate::updates::is_remote(&self.updates.source)
                     || !matches!(
                         &event,
                         Event::UpdateChecked { .. }
@@ -3282,18 +3254,18 @@ impl App {
                 Event::UpdateSupport(result) => {
                     if result.is_ok()
                         && self.settings.download_updates_automatically
-                        && matches!(self.update_download, crate::updates::DownloadState::Idle)
+                        && matches!(self.updates.download, crate::updates::DownloadState::Idle)
                     {
                         self.take_update_step(HeldUpdate::Download);
                     }
-                    self.update_support = Some(result);
+                    self.updates.support = Some(result);
                 }
                 Event::UpdateProgress { received, total } => {
-                    self.update_download =
+                    self.updates.download =
                         crate::updates::DownloadState::Downloading { received, total };
                 }
                 Event::UpdateDownloaded(result) => {
-                    self.update_download = match result {
+                    self.updates.download = match result {
                         Ok(prepared) => crate::updates::DownloadState::Ready(prepared),
                         Err(error) => crate::updates::DownloadState::Failed(error),
                     };
@@ -3301,24 +3273,24 @@ impl App {
                 Event::UpdateInstalling(result) => match result {
                     Ok(()) => self.actions.push(Action::Quit),
                     Err(error) => {
-                        self.update_download = crate::updates::DownloadState::Failed(error)
+                        self.updates.download = crate::updates::DownloadState::Failed(error)
                     }
                 },
                 Event::UpdateChecked { manual, result } => {
-                    self.update_checking = false;
+                    self.updates.checking = false;
                     match result {
                         Ok(Some(notice)) => {
-                            if manual || self.update.as_ref() != Some(&notice) {
+                            if manual || self.updates.release.as_ref() != Some(&notice) {
                                 self.toast(
                                     // Translators: {version} is a version number such as 1.4.0.
                                     gettext(self.locale, "Encore {version} is available")
                                         .replace("{version}", &notice.version.to_string()),
                                 );
                             }
-                            self.update = Some(notice);
+                            self.updates.release = Some(notice);
                             if self.settings.download_updates_automatically
                                 && matches!(
-                                    self.update_download,
+                                    self.updates.download,
                                     crate::updates::DownloadState::Idle
                                 )
                             {
@@ -3326,7 +3298,7 @@ impl App {
                             }
                         }
                         Ok(None) => {
-                            self.update = None;
+                            self.updates.release = None;
                             if manual {
                                 self.toast(gettext(self.locale, "Encore is up to date"));
                             } else {
@@ -4754,7 +4726,8 @@ impl App {
             && !self.offline
             && !self.downloads_wait()
             && self
-                .last_update_check
+                .updates
+                .last_check
                 .is_none_or(|at| at.elapsed() >= crate::updates::CHECK_INTERVAL)
         {
             self.check_for_updates(false);
@@ -4763,8 +4736,8 @@ impl App {
         // them back on picks it up.
         if !self.downloads_wait()
             && self.settings.download_updates_automatically
-            && matches!(self.update_download, crate::updates::DownloadState::Idle)
-            && let Some(step) = self.held_update.take()
+            && matches!(self.updates.download, crate::updates::DownloadState::Idle)
+            && let Some(step) = self.updates.held.take()
         {
             self.take_update_step(step);
         }
@@ -5810,7 +5783,7 @@ impl App {
                 .into_iter()
                 .chain(home)
                 .min(),
-            self.last_update_check.filter(|_| self.update_checking),
+            self.updates.last_check.filter(|_| self.updates.checking),
         ]
     }
 
@@ -13797,38 +13770,38 @@ impl App {
             }
             Action::CheckForUpdates => self.check_for_updates(true),
             Action::ShowUpdate => {
-                self.show_update = true;
-                if self.update_support.is_none() {
+                self.updates.show = true;
+                if self.updates.support.is_none() {
                     self.backend.send(Command::InspectUpdate);
                 }
             }
             Action::DownloadUpdate => {
                 if matches!(
-                    self.update_download,
+                    self.updates.download,
                     crate::updates::DownloadState::Idle | crate::updates::DownloadState::Failed(_)
-                ) && let Some(release) = self.update.clone()
+                ) && let Some(release) = self.updates.release.clone()
                 {
-                    self.update_download = crate::updates::DownloadState::Downloading {
+                    self.updates.download = crate::updates::DownloadState::Downloading {
                         received: 0,
                         total: 0,
                     };
                     self.backend.send(Command::DownloadUpdate {
                         release,
-                        source: self.update_source.clone(),
+                        source: self.updates.source.clone(),
                     });
                 }
             }
             Action::InstallUpdate => {
                 if matches!(
-                    self.update_download,
+                    self.updates.download,
                     crate::updates::DownloadState::Ready(_)
                 ) && let crate::updates::DownloadState::Ready(prepared) = std::mem::replace(
-                    &mut self.update_download,
+                    &mut self.updates.download,
                     crate::updates::DownloadState::Installing,
                 ) {
                     self.backend.send(Command::InstallUpdate {
                         prepared,
-                        arguments: self.update_restart_arguments.clone(),
+                        arguments: self.updates.restart_arguments.clone(),
                     });
                 }
             }
@@ -14446,20 +14419,20 @@ impl App {
     }
 
     fn check_for_updates(&mut self, manual: bool) {
-        if self.update_checking
-            || (self.offline && crate::updates::is_remote(&self.update_source))
+        if self.updates.checking
+            || (self.offline && crate::updates::is_remote(&self.updates.source))
             || !matches!(
-                self.update_download,
+                self.updates.download,
                 crate::updates::DownloadState::Idle | crate::updates::DownloadState::Failed(_)
             )
         {
             return;
         }
-        self.update_checking = true;
-        self.last_update_check = Some(Instant::now());
+        self.updates.checking = true;
+        self.updates.last_check = Some(Instant::now());
         self.backend.send(Command::CheckForUpdates {
             manual,
-            source: self.update_source.clone(),
+            source: self.updates.source.clone(),
         });
     }
 
@@ -14719,7 +14692,7 @@ impl App {
     /// is neither metered nor down.
     fn take_update_step(&mut self, step: HeldUpdate) {
         if self.downloads_wait() {
-            self.held_update = Some(step);
+            self.updates.held = Some(step);
             return;
         }
         match step {

@@ -1093,10 +1093,10 @@ fn the_spinner_names_background_work_that_outlasts_a_moment() {
     let a_while_ago = || Some(Instant::now() - BACKGROUND_QUIET);
     assert_eq!(app.background_activity(), None);
 
-    app.update_checking = true;
-    app.last_update_check = Some(Instant::now());
+    app.updates.checking = true;
+    app.updates.last_check = Some(Instant::now());
     assert_eq!(app.background_activity(), None, "a fast check never shows");
-    app.last_update_check = a_while_ago();
+    app.updates.last_check = a_while_ago();
     assert_eq!(app.background_activity(), Some(BackgroundActivity::Updates));
 
     app.load_playlists();

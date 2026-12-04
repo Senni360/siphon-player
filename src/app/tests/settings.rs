@@ -771,7 +771,7 @@ fn a_metered_connection_puts_off_the_update_check() {
     ] {
         let mut app = headless_app();
         app.settings.check_for_updates = true;
-        app.last_update_check = None;
+        app.updates.last_check = None;
         app.follows_reachability = follows;
         change_power(&app, |conditions| {
             conditions.metered = metered;
@@ -782,7 +782,7 @@ fn a_metered_connection_puts_off_the_update_check() {
             app.background_frame(ui.ctx());
         });
         output.textures_delta.clear();
-        assert_eq!(app.last_update_check.is_some(), checked, "{why}");
+        assert_eq!(app.updates.last_check.is_some(), checked, "{why}");
     }
 }
 
@@ -798,7 +798,7 @@ fn an_update_held_on_a_metered_connection_downloads_when_it_is_not() {
     app.settings.check_for_updates = false;
     // Where the app follows the system's word on reaching the internet.
     app.follows_reachability = true;
-    app.update = Some(crate::updates::Release {
+    app.updates.release = Some(crate::updates::Release {
         version: "9.9.9".into(),
         url: "https://example.invalid/release".into(),
     });
@@ -816,7 +816,7 @@ fn an_update_held_on_a_metered_connection_downloads_when_it_is_not() {
     };
     pass(&mut app);
     assert!(
-        matches!(app.update_download, DownloadState::Idle),
+        matches!(app.updates.download, DownloadState::Idle),
         "downloaded on a metered network"
     );
 
@@ -828,14 +828,14 @@ fn an_update_held_on_a_metered_connection_downloads_when_it_is_not() {
     });
     pass(&mut app);
     assert!(
-        matches!(app.update_download, DownloadState::Idle),
+        matches!(app.updates.download, DownloadState::Idle),
         "downloaded without internet"
     );
 
     change_power(&app, |conditions| conditions.online = true);
     pass(&mut app);
     assert!(matches!(
-        app.update_download,
+        app.updates.download,
         DownloadState::Downloading { .. }
     ));
 }
@@ -848,7 +848,7 @@ fn a_held_update_waits_for_automatic_downloads_to_be_turned_on() {
     let mut app = headless_app();
     app.settings.download_updates_automatically = true;
     app.settings.check_for_updates = false;
-    app.update = Some(crate::updates::Release {
+    app.updates.release = Some(crate::updates::Release {
         version: "9.9.9".into(),
         url: "https://example.invalid/release".into(),
     });
@@ -865,18 +865,18 @@ fn a_held_update_waits_for_automatic_downloads_to_be_turned_on() {
         output.textures_delta.clear();
     };
     pass(&mut app);
-    assert!(app.held_update.is_some());
+    assert!(app.updates.held.is_some());
 
     app.settings.download_updates_automatically = false;
     change_power(&app, |conditions| conditions.metered = false);
     pass(&mut app);
-    assert!(matches!(app.update_download, DownloadState::Idle));
-    assert!(app.held_update.is_some(), "dropped while turned off");
+    assert!(matches!(app.updates.download, DownloadState::Idle));
+    assert!(app.updates.held.is_some(), "dropped while turned off");
 
     app.settings.download_updates_automatically = true;
     pass(&mut app);
     assert!(matches!(
-        app.update_download,
+        app.updates.download,
         DownloadState::Downloading { .. }
     ));
 }
@@ -1003,41 +1003,41 @@ fn update_checks_leave_the_popup_closed_until_requested() {
         }]);
         let ctx = egui::Context::default();
         app.apply_actions(&ctx);
-        assert!(app.update.is_some());
-        assert!(!app.show_update);
+        assert!(app.updates.release.is_some());
+        assert!(!app.updates.show);
         app.apply(Action::ShowUpdate, &ctx);
-        assert!(app.show_update);
+        assert!(app.updates.show);
     }
 }
 
 #[test]
 fn a_manual_update_check_reports_its_result() {
     let mut app = headless_app();
-    app.update = Some(crate::updates::Release {
+    app.updates.release = Some(crate::updates::Release {
         version: "1.2.3".into(),
         url: "https://github.com/crmne/spotifast/releases/tag/v1.2.3".into(),
     });
-    app.update_checking = true;
+    app.updates.checking = true;
     app.handle_backend_events(vec![Event::UpdateChecked {
         manual: true,
         result: Ok(None),
     }]);
 
-    assert!(!app.update_checking);
-    assert_eq!(app.update, None);
+    assert!(!app.updates.checking);
+    assert_eq!(app.updates.release, None);
     assert_eq!(
         app.toasts.last().map(|toast| toast.message.as_str()),
         Some("Encore is up to date")
     );
 
     app.toasts.clear();
-    app.update_checking = true;
+    app.updates.checking = true;
     app.handle_backend_events(vec![Event::UpdateChecked {
         manual: true,
         result: Err("GitHub is unavailable".into()),
     }]);
 
-    assert!(!app.update_checking);
+    assert!(!app.updates.checking);
     assert_eq!(
         app.toasts.last().map(|toast| toast.message.as_str()),
         Some("Couldn't check for updates: GitHub is unavailable")
@@ -1051,7 +1051,7 @@ fn a_manual_update_check_reports_its_result() {
 #[test]
 fn the_daily_update_check_only_announces_a_new_release() {
     let mut app = headless_app();
-    app.update_checking = true;
+    app.updates.checking = true;
     app.handle_backend_events(vec![Event::UpdateChecked {
         manual: false,
         result: Ok(None),
@@ -1061,7 +1061,7 @@ fn the_daily_update_check_only_announces_a_new_release() {
         "the current release needs no daily toast"
     );
 
-    app.update_checking = true;
+    app.updates.checking = true;
     app.handle_backend_events(vec![Event::UpdateChecked {
         manual: false,
         result: Ok(Some(crate::updates::Release {
@@ -1071,7 +1071,10 @@ fn the_daily_update_check_only_announces_a_new_release() {
     }]);
 
     assert_eq!(
-        app.update.as_ref().map(|release| release.version.as_str()),
+        app.updates
+            .release
+            .as_ref()
+            .map(|release| release.version.as_str()),
         Some("1.2.3")
     );
     assert_eq!(

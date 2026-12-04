@@ -7,11 +7,11 @@ use crate::theme::{self, Icon};
 use crate::updates::DownloadState;
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
-    if !app.show_update {
+    if !app.updates.show {
         return;
     }
-    let Some(release) = app.update.clone() else {
-        app.show_update = false;
+    let Some(release) = app.updates.release.clone() else {
+        app.updates.show = false;
         return;
     };
     let palette = app.palette;
@@ -63,7 +63,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             ui.add_space(20.0);
             let mut action = None;
             let mut release_link = gettext(locale, "Release notes");
-            match &app.update_download {
+            match &app.updates.download {
                 DownloadState::Downloading { received, total } => {
                     let checking = *total > 0 && received == total;
                     theme::text(
@@ -133,7 +133,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     });
                 }
                 DownloadState::Idle | DownloadState::Failed(_) => {
-                    if let DownloadState::Failed(error) = &app.update_download {
+                    if let DownloadState::Failed(error) = &app.updates.download {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(error)
@@ -144,7 +144,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         );
                         ui.add_space(8.0);
                     }
-                    match &app.update_support {
+                    match &app.updates.support {
                         None => {
                             theme::spinner(ui, 16.0, palette.accent);
                         }
@@ -161,7 +161,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                         Some(Ok(_)) => {
                             action = Some((
-                                if matches!(app.update_download, DownloadState::Failed(_)) {
+                                if matches!(app.updates.download, DownloadState::Failed(_)) {
                                     gettext(locale, "Retry download")
                                 } else {
                                     gettext(locale, "Download update")
@@ -191,6 +191,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
         });
     if close {
-        app.show_update = false;
+        app.updates.show = false;
     }
 }
