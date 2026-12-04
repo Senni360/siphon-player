@@ -1449,6 +1449,14 @@ pub enum Event {
         name: String,
         id: String,
     },
+    /// Spotify's Connect cluster says playback on another device changed;
+    /// see `crate::player::ClusterView`.
+    RemoteChanged,
+    /// Only the active remote device's volume moved, in percent.
+    RemoteVolume {
+        device_id: String,
+        volume: u8,
+    },
     /// Cast advertisements ready before the final browse/probe reconciliation.
     ReceiversProgress(crate::zeroconf::ReceiverUpdates),
     /// The login registration after `request`: what the system has now, or
@@ -4658,6 +4666,14 @@ impl Worker {
                 }
                 EngineEvent::AudioDevice { name, id } => {
                     let _ = events.send(Event::AudioDeviceFound { name, id });
+                    waker.wake();
+                }
+                EngineEvent::RemoteChanged => {
+                    let _ = events.send(Event::RemoteChanged);
+                    waker.wake();
+                }
+                EngineEvent::RemoteVolume { device_id, volume } => {
+                    let _ = events.send(Event::RemoteVolume { device_id, volume });
                     waker.wake();
                 }
             }

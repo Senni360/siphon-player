@@ -107,6 +107,13 @@ const PLAYBACK_HOLD: Duration = Duration::from_secs(6);
 const TOGGLE_PENDING_KEY: &str = "::toggle";
 /// Delay before checking playback again after a command.
 const REMOTE_RECHECK: Duration = Duration::from_millis(1200);
+/// The least time between two playback polls asked for by a push, from
+/// Spotify's Connect cluster or from Soloist. A burst of pushes is one poll,
+/// and one more after it for whatever came in while it was out.
+const REMOTE_PUSH_SPACING: Duration = Duration::from_secs(1);
+/// How long after Soloist says it changed that its poll goes out: Soloist
+/// tells before the Web API knows.
+const SOLOIST_PUSH_DELAY: Duration = Duration::from_millis(700);
 /// Delay before checking the queue after a local change.
 const QUEUE_RECHECK: Duration = Duration::from_millis(700);
 /// Number of stale queue responses accepted before trusting Spotify's state.
@@ -420,6 +427,12 @@ pub struct App {
     pub remote: Option<RemoteSnapshot>,
     remote_polled_at: Instant,
     remote_poll_pending: bool,
+    /// When the last playback poll actually went out. `remote_polled_at`
+    /// is moved back to bring the next one forward, so it cannot pace.
+    remote_poll_sent_at: Option<Instant>,
+    /// A push said playback changed elsewhere: the poll it asked for goes
+    /// out at this time, or once the poll in flight is back if later.
+    remote_push_due: Option<Instant>,
     /// When a poll last went out early for the end of a song on another
     /// device.
     remote_end_polled_at: Option<Instant>,
@@ -1117,6 +1130,8 @@ impl App {
             remote: None,
             remote_polled_at: Instant::now() - REMOTE_POLL_UNSEEN,
             remote_poll_pending: false,
+            remote_poll_sent_at: None,
+            remote_push_due: None,
             remote_end_polled_at: None,
             remote_command_at: None,
             remote_poll_seq: Latest::new(),
@@ -2976,6 +2991,10 @@ impl App {
                     self.cover_chosen(&id, request, result);
                 }
                 Event::Soloist(update) => self.on_soloist(update),
+                Event::RemoteChanged => self.remote_pushed(Duration::ZERO),
+                Event::RemoteVolume { device_id, volume } => {
+                    self.handle_remote_volume(&device_id, volume)
+                }
                 Event::Auth(status) => self.handle_auth(status),
                 Event::Playback(status) => self.handle_playback(status),
                 Event::NetworkStatus(reachable) => {
@@ -3332,7 +3351,7 @@ impl App {
             }
             Update::Changed { queue } => {
                 if self.soloist_device_id.is_some() {
-                    self.poll_remote_soon();
+                    self.remote_pushed(SOLOIST_PUSH_DELAY);
                     if queue { self.queue_sync.fetched_at = None; }
                 }
             }
@@ -4749,6 +4768,7 @@ impl App {
         }
 
         if self.is_connected() && !self.offline {
+            self.poll_remote_push_if_due();
             self.poll_remote_if_due();
             if let Some(due) = self.remote_recheck_at
                 && Instant::now() >= due
@@ -7131,6 +7151,7 @@ impl App {
         }
         self.remote_poll_pending = true;
         self.remote_polled_at = Instant::now();
+        self.remote_poll_sent_at = Some(Instant::now());
         let seq = self.remote_poll_seq.next();
         self.backend.api(ApiRequest::PlaybackState { seq });
     }
@@ -8383,6 +8404,9 @@ impl App {
                     }
                     Err(error) => log::debug!("playback state unavailable: {error}"),
                 }
+                // A push that came in while this poll was out may describe
+                // something it missed.
+                self.poll_remote_push_if_due();
             }
             ApiResponse::Queue { seq, result } => {
                 if !self.queue_sync.seq.is_current(seq) {
@@ -9892,6 +9916,59 @@ impl App {
     /// not put a follow-up poll off.
     fn poll_remote_soon(&mut self) {
         self.remote_polled_at = Instant::now() - REMOTE_POLL_UNSEEN + Duration::from_millis(700);
+    }
+
+    /// Playback changed somewhere else, by a push rather than a poll: poll
+    /// after `delay`, and no sooner than `REMOTE_PUSH_SPACING` after the
+    /// last poll. Pushes before that poll goes out fold into it, and one
+    /// arriving while a poll is out brings one more once it is back.
+    fn remote_pushed(&mut self, delay: Duration) {
+        if self.hybrid_owned() || !self.is_connected() || self.offline {
+            return;
+        }
+        let now = Instant::now();
+        let spaced = self
+            .remote_poll_sent_at
+            .map_or(now, |at| at + REMOTE_PUSH_SPACING);
+        let due = spaced.max(now + delay);
+        self.remote_push_due = Some(self.remote_push_due.map_or(due, |known| known.min(due)));
+        self.poll_remote_push_if_due();
+    }
+
+    fn poll_remote_push_if_due(&mut self) {
+        let Some(due) = self.remote_push_due else {
+            return;
+        };
+        if self.remote_poll_pending || Instant::now() < due {
+            return;
+        }
+        self.remote_push_due = None;
+        self.poll_remote(true);
+    }
+
+    /// The active remote device's volume moved elsewhere: shown at once,
+    /// unless a volume chosen here is still on its way, which outranks it
+    /// until a poll settles it.
+    fn handle_remote_volume(&mut self, device_id: &str, volume: u8) {
+        if self.hybrid_owned() || self.holds.remote_volume.is_some() {
+            return;
+        }
+        let Some(device) = self
+            .remote
+            .as_mut()
+            .and_then(|remote| remote.state.device.as_mut())
+            .filter(|device| device.id.as_deref() == Some(device_id))
+        else {
+            return;
+        };
+        device.volume_percent = Some(volume.min(100));
+        if let Some(known) = self
+            .devices
+            .iter_mut()
+            .find(|known| known.id.as_deref() == Some(device_id))
+        {
+            known.volume_percent = Some(volume.min(100));
+        }
     }
 
     // ---- navigation ------------------------------------------------------------
@@ -14786,7 +14863,12 @@ impl App {
             .is_connected()
             .then(|| self.connected_repaint_interval());
         let edge = self.edge_next_pass();
-        [playing, pending, polling, edge]
+        // While a poll is out, its answer wakes the logic.
+        let pushed = self
+            .remote_push_due
+            .filter(|_| self.is_connected() && !self.offline && !self.remote_poll_pending)
+            .map(|due| due.saturating_duration_since(Instant::now()));
+        [playing, pending, polling, edge, pushed]
             .into_iter()
             .flatten()
             .min()

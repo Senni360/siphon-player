@@ -347,6 +347,27 @@ just after a song on another device should end, and as soon as this computer's
 player stops. See
 [Make It Even Faster](/make-it-even-faster/#api-rate-limits).
 
+While the playback engine is connected, Spotify also pushes the Connect
+cluster to it over the session's existing Dealer connection
+(`hm://connect-state/v1/cluster`), whether or not this computer is the
+active device. The pinned librespot publishes each snapshot through
+`Spirc::watch_player_state` and `Spirc::watch_cluster_state`, so Siphon adds
+no subscription or request of its own to receive them (#902). When the
+active device is another one, a different song, context, play or pause,
+shuffle or repeat, a switch of device, or a seek of more than two seconds
+from where the song should be by now (`RemoteChanged`) brings a playback
+poll at once instead of waiting for the next one. A change of that device's
+volume alone (`RemoteVolume`) is shown straight away with no request; a
+volume chosen here and not yet confirmed by a poll outranks it. Snapshots
+about this computer's own playback ask for nothing, since its engine already
+reports it.
+
+Polls asked for this way go out at most once a second (#1306). Pushes that
+arrive before that second is up fold into one poll when it is, and pushes
+that arrive while a poll is out bring exactly one more once it returns.
+Soloist's own change notices share this pacing, after a 0.7-second wait for
+the Web API to catch up with Soloist.
+
 A search is one request to the personal app for all six types, with ten
 results for each, because Development Mode rejects a larger page. A newer or
 cleared search cancels the previous request, including one waiting for

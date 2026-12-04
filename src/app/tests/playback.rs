@@ -5400,3 +5400,174 @@ fn liked_songs_elsewhere_keep_their_context() {
     );
     app.backend.shutdown();
 }
+
+fn pushed_app() -> App {
+    let mut app = headless_app();
+    app.auth = AuthStatus::Connected {
+        username: "alice".into(),
+    };
+    app.selected_device = Some("phone".into());
+    app
+}
+
+fn answer_playback_poll(app: &mut App) {
+    let seq = app.remote_poll_seq.current();
+    app.handle_api(ApiResponse::PlaybackState {
+        seq,
+        result: Ok(None),
+    });
+}
+
+/// #902: a change Spotify's Connect cluster pushes from another device is
+/// polled at once, without waiting for the regular 15s poll.
+#[test]
+fn a_remote_push_polls_playback_at_once() {
+    let mut app = pushed_app();
+    let before = app.remote_poll_seq.current();
+    app.handle_backend_events(vec![Event::RemoteChanged]);
+    assert!(app.remote_poll_pending, "polled at once");
+    assert_eq!(app.remote_poll_seq.current(), before + 1);
+    assert!(app.remote_push_due.is_none());
+}
+
+/// #1306: pushes in a burst cost one Web API request, and one more once
+/// `REMOTE_PUSH_SPACING` has passed, never one each.
+#[test]
+fn remote_pushes_within_a_second_fold_into_one_poll() {
+    let mut app = pushed_app();
+    app.handle_backend_events(vec![Event::RemoteChanged]);
+    let first = app.remote_poll_seq.current();
+    answer_playback_poll(&mut app);
+    assert!(!app.remote_poll_pending);
+
+    app.handle_backend_events(vec![
+        Event::RemoteChanged,
+        Event::RemoteChanged,
+        Event::RemoteChanged,
+    ]);
+    assert_eq!(app.remote_poll_seq.current(), first, "no request yet");
+    assert!(!app.remote_poll_pending);
+    let due = app.remote_push_due.expect("one follow-up poll waits");
+    // The logic wakes for it rather than waiting for the regular poll.
+    let wake = app.next_pass().expect("a pass is due");
+    assert!(wake <= REMOTE_PUSH_SPACING, "wakes in {wake:?}");
+
+    app.poll_remote_push_if_due();
+    assert_eq!(app.remote_poll_seq.current(), first, "still spaced");
+    app.remote_push_due = Some(due - REMOTE_PUSH_SPACING);
+    app.poll_remote_push_if_due();
+    assert_eq!(app.remote_poll_seq.current(), first + 1, "one follow-up");
+    assert!(app.remote_push_due.is_none());
+    answer_playback_poll(&mut app);
+    app.poll_remote_push_if_due();
+    assert_eq!(app.remote_poll_seq.current(), first + 1, "and only one");
+}
+
+/// A push arriving while a poll is out may describe something that poll
+/// missed: one more poll goes out once it is back, however many came.
+#[test]
+fn remote_pushes_during_a_poll_bring_one_follow_up() {
+    let mut app = pushed_app();
+    app.poll_remote(false);
+    let in_flight = app.remote_poll_seq.current();
+    // The poll has been out longer than the spacing.
+    app.remote_poll_sent_at = Some(Instant::now() - Duration::from_secs(2));
+
+    app.handle_backend_events(vec![Event::RemoteChanged, Event::RemoteChanged]);
+    assert_eq!(app.remote_poll_seq.current(), in_flight, "waits for it");
+    assert!(app.remote_push_due.is_some());
+    // Its answer wakes the logic; nothing spins meanwhile.
+    assert!(
+        app.next_pass()
+            .is_some_and(|wake| wake > REMOTE_PUSH_SPACING)
+    );
+
+    answer_playback_poll(&mut app);
+    assert_eq!(
+        app.remote_poll_seq.current(),
+        in_flight + 1,
+        "one follow-up"
+    );
+    assert!(app.remote_poll_pending);
+    assert!(app.remote_push_due.is_none());
+    answer_playback_poll(&mut app);
+    assert_eq!(app.remote_poll_seq.current(), in_flight + 1);
+    assert!(!app.remote_poll_pending);
+}
+
+/// Soloist's change notices share the pushes' pacing: a Soloist notice and
+/// a cluster push close together are one poll.
+#[test]
+fn a_soloist_change_and_a_remote_push_share_one_poll() {
+    let mut app = pushed_app();
+    app.soloist_device_id = Some("soloist".into());
+    let before = app.remote_poll_seq.current();
+    app.on_soloist(crate::soloist::Update::Changed { queue: false });
+    assert_eq!(
+        app.remote_poll_seq.current(),
+        before,
+        "Soloist waits a moment"
+    );
+    assert!(app.remote_push_due.is_some());
+
+    app.handle_backend_events(vec![Event::RemoteChanged]);
+    assert_eq!(app.remote_poll_seq.current(), before + 1);
+    assert!(
+        app.remote_push_due.is_none(),
+        "the Soloist notice folded in"
+    );
+    answer_playback_poll(&mut app);
+    app.poll_remote_push_if_due();
+    assert_eq!(app.remote_poll_seq.current(), before + 1);
+}
+
+/// A volume moved on the active remote device shows at once, with no poll.
+#[test]
+fn a_remote_volume_push_shows_at_once() {
+    let mut app = remote_volume_app();
+    let before = app.remote_poll_seq.current();
+    app.handle_remote_volume("remote1", 72);
+    assert_eq!(app.now_playing().unwrap().volume_percent, 72);
+    assert_eq!(
+        app.devices
+            .iter()
+            .find(|device| device.id.as_deref() == Some("remote1"))
+            .and_then(|device| device.volume_percent),
+        Some(72)
+    );
+    assert_eq!(app.remote_poll_seq.current(), before);
+    app.backend.shutdown();
+}
+
+/// A volume push for a device other than the one shown playing changes
+/// nothing on show.
+#[test]
+fn a_remote_volume_push_for_another_device_is_ignored() {
+    let mut app = remote_volume_app();
+    app.handle_remote_volume("speaker-elsewhere", 10);
+    assert_eq!(app.now_playing().unwrap().volume_percent, 40);
+    app.remote = None;
+    app.handle_remote_volume("remote1", 10);
+    assert!(app.remote.is_none());
+    app.backend.shutdown();
+}
+
+/// A volume chosen here and still on its way outranks a push, which may
+/// describe the moment before it.
+#[test]
+fn a_remote_volume_push_keeps_a_volume_chosen_here() {
+    let mut app = remote_volume_app();
+    app.set_volume(65, true);
+    assert!(app.holds.remote_volume.is_some());
+    app.handle_remote_volume("remote1", 20);
+    assert_eq!(app.now_playing().unwrap().volume_percent, 65);
+    assert_eq!(
+        app.remote
+            .as_ref()
+            .and_then(|remote| remote.state.device.as_ref())
+            .and_then(|device| device.volume_percent),
+        Some(40),
+        "the snapshot waits for a poll to settle the write"
+    );
+    app.backend.shutdown();
+}

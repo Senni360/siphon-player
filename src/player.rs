@@ -381,6 +381,16 @@ pub enum EngineEvent {
         name: String,
         id: String,
     },
+    /// Spotify's Connect cluster says playback on another device changed:
+    /// its song, context, play state, options or position. The app asks the
+    /// Web API for the whole picture, paced so a burst is one request.
+    RemoteChanged,
+    /// Only the active remote device's volume moved, in percent like
+    /// `NowPlaying::volume_percent`. Shown at once, with no poll.
+    RemoteVolume {
+        device_id: String,
+        volume: u8,
+    },
 }
 
 /// A queue occurrence can play several times. Both values must match before
@@ -746,6 +756,196 @@ async fn watch_for_stalls(eyes: Eyes) {
     }
 }
 
+/// What Spotify's Connect cluster says is playing, reduced to what the
+/// interface shows of another device. librespot publishes each cluster
+/// snapshot it receives through `Spirc::watch_player_state` and
+/// `Spirc::watch_cluster_state`, while this device is inactive too, so a
+/// change made on a phone reaches the app without waiting for a poll.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClusterView {
+    pub active_device: Option<String>,
+    pub context: Option<String>,
+    pub track: Option<String>,
+    pub playing: bool,
+    pub shuffle: bool,
+    pub repeat_context: bool,
+    pub repeat_track: bool,
+    /// The active device's volume in percent, on the scale of
+    /// `crate::app::volume_to_percent`.
+    pub volume: Option<u8>,
+}
+
+impl ClusterView {
+    fn read(
+        player: Option<&librespot_protocol::player::PlayerState>,
+        cluster: &librespot_connect::ClusterState,
+    ) -> Self {
+        let active_device = cluster.active_device_id.clone();
+        let volume = active_device
+            .as_ref()
+            .and_then(|id| cluster.devices.get(id))
+            .map(|device| cluster_volume_percent(device.volume));
+        let Some(player) = player else {
+            return Self {
+                active_device,
+                volume,
+                ..Self::default()
+            };
+        };
+        let options = player.options.as_ref();
+        Self {
+            active_device,
+            context: Some(player.context_uri.clone()).filter(|uri| !uri.is_empty()),
+            track: player
+                .track
+                .as_ref()
+                .map(|track| track.uri.clone())
+                .filter(|uri| !uri.is_empty()),
+            playing: player.is_playing && !player.is_paused,
+            shuffle: options.is_some_and(|options| options.shuffling_context),
+            repeat_context: options.is_some_and(|options| options.repeating_context),
+            repeat_track: options.is_some_and(|options| options.repeating_track),
+            volume,
+        }
+    }
+
+    fn elsewhere(&self, local_device_id: &str) -> bool {
+        self.active_device.as_deref() != Some(local_device_id)
+    }
+
+    /// Playback on another device changed in a way a poll should fetch.
+    /// While this device plays, its own engine reports everything, so the
+    /// cluster echoing it back asks for nothing. A volume change alone is
+    /// [`Self::volume_only`]'s.
+    pub fn changed_elsewhere(&self, prev: &Self, local_device_id: &str) -> bool {
+        self.elsewhere(local_device_id)
+            && Self {
+                volume: None,
+                ..self.clone()
+            } != Self {
+                volume: None,
+                ..prev.clone()
+            }
+    }
+
+    /// The new volume of the same active remote device, when nothing but its
+    /// volume changed.
+    pub fn volume_only(&self, prev: &Self, local_device_id: &str) -> Option<u8> {
+        if !self.elsewhere(local_device_id)
+            || self.volume == prev.volume
+            || self.changed_elsewhere(prev, local_device_id)
+        {
+            return None;
+        }
+        self.volume
+    }
+}
+
+/// librespot's volume, 0 to 65535, in the app's percent.
+fn cluster_volume_percent(volume: u32) -> u8 {
+    crate::app::volume_to_percent(volume.min(u32::from(u16::MAX)) as u16)
+}
+
+/// Where the song on the active device stood when its last snapshot was
+/// taken, to tell a seek made there from the clock running on.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClusterPosition {
+    pub track: Option<String>,
+    /// Milliseconds into the song at `timestamp`.
+    pub position_ms: i64,
+    /// Spotify's clock when the position was taken, in milliseconds.
+    pub timestamp: i64,
+    pub playing: bool,
+}
+
+impl ClusterPosition {
+    /// A jump by more than this from where the song should be by now is a
+    /// seek. Snapshots and clocks wobble by less.
+    pub const SEEK_TOLERANCE_MS: i64 = 2_000;
+
+    fn read(player: Option<&librespot_protocol::player::PlayerState>) -> Self {
+        let Some(player) = player else {
+            return Self::default();
+        };
+        Self {
+            track: player
+                .track
+                .as_ref()
+                .map(|track| track.uri.clone())
+                .filter(|uri| !uri.is_empty()),
+            position_ms: player.position_as_of_timestamp,
+            timestamp: player.timestamp,
+            playing: player.is_playing && !player.is_paused,
+        }
+    }
+
+    /// The same song moved somewhere its own playing would not have taken
+    /// it since `prev`: somebody seeked.
+    pub fn jumped_to(&self, prev: &Self) -> bool {
+        if self.track.is_none() || self.track != prev.track {
+            return false;
+        }
+        let ran = if prev.playing {
+            self.timestamp.saturating_sub(prev.timestamp).max(0)
+        } else {
+            0
+        };
+        let expected = prev.position_ms.saturating_add(ran);
+        (self.position_ms - expected).abs() > Self::SEEK_TOLERANCE_MS
+    }
+}
+
+type PlayerStates = tokio::sync::watch::Receiver<Option<librespot_protocol::player::PlayerState>>;
+type ClusterStates = tokio::sync::watch::Receiver<librespot_connect::ClusterState>;
+
+/// The latest snapshot of both, marked seen.
+fn read_cluster(
+    players: &mut PlayerStates,
+    clusters: &mut ClusterStates,
+) -> (ClusterView, ClusterPosition) {
+    let player = players.borrow_and_update();
+    let cluster = clusters.borrow_and_update();
+    (
+        ClusterView::read((*player).as_ref(), &cluster),
+        ClusterPosition::read((*player).as_ref()),
+    )
+}
+
+/// Tells the app when playback on another device changes, from the
+/// cluster snapshots Spirc publishes, until the session is over.
+async fn watch_cluster(
+    mut players: PlayerStates,
+    mut clusters: ClusterStates,
+    local_device_id: String,
+    over: Arc<AtomicBool>,
+    notify: Notify,
+) {
+    let (mut view, mut position) = read_cluster(&mut players, &mut clusters);
+    loop {
+        let changed = tokio::select! {
+            changed = players.changed() => changed,
+            changed = clusters.changed() => changed,
+        };
+        if changed.is_err() || over.load(Ordering::SeqCst) {
+            return;
+        }
+        // Both are read at once, so the pair Spirc publishes for one
+        // snapshot wakes this only once.
+        let (next_view, next_position) = read_cluster(&mut players, &mut clusters);
+        if next_view.changed_elsewhere(&view, &local_device_id)
+            || (next_view.elsewhere(&local_device_id) && next_position.jumped_to(&position))
+        {
+            notify(EngineEvent::RemoteChanged);
+        } else if let Some(volume) = next_view.volume_only(&view, &local_device_id)
+            && let Some(device_id) = next_view.active_device.clone()
+        {
+            notify(EngineEvent::RemoteVolume { device_id, volume });
+        }
+        view = next_view;
+        position = next_position;
+    }
+}
+
 pub struct Engine {
     hybrid_events: Mutex<Option<tokio::task::AbortHandle>>,
     player: Arc<Player>,
@@ -901,6 +1101,13 @@ impl Engine {
             Arc::clone(&state),
             Arc::clone(&notify),
         );
+        tokio::spawn(watch_cluster(
+            spirc.watch_player_state(),
+            spirc.watch_cluster_state(),
+            device_id.clone(),
+            Arc::clone(&over),
+            Arc::clone(&notify),
+        ));
         let hybrid_active = Arc::new(AtomicBool::new(false));
         tokio::spawn(watch_for_stalls(Eyes {
             state: Arc::clone(&state),
@@ -3867,5 +4074,167 @@ mod tests {
             Some(AUDIO_KEY_REFUSED)
         );
         assert_eq!(seen.lock().unwrap().len(), 1, "nothing new was said");
+    }
+
+    fn remote_view(track: &str) -> ClusterView {
+        ClusterView {
+            active_device: Some("phone".into()),
+            context: Some("spotify:playlist:p".into()),
+            track: Some(track.into()),
+            playing: true,
+            volume: Some(40),
+            ..ClusterView::default()
+        }
+    }
+
+    #[test]
+    fn cluster_change_on_another_device_asks_for_a_poll() {
+        let before = remote_view("spotify:track:a");
+        for after in [
+            remote_view("spotify:track:b"),
+            ClusterView {
+                playing: false,
+                ..before.clone()
+            },
+            ClusterView {
+                shuffle: true,
+                ..before.clone()
+            },
+            ClusterView {
+                repeat_track: true,
+                ..before.clone()
+            },
+            ClusterView {
+                active_device: Some("speaker".into()),
+                ..before.clone()
+            },
+            // Nothing plays anywhere any more.
+            ClusterView::default(),
+        ] {
+            assert!(after.changed_elsewhere(&before, "this-pc"), "{after:?}");
+            assert_eq!(after.volume_only(&before, "this-pc"), None);
+        }
+        assert!(!before.changed_elsewhere(&before, "this-pc"));
+    }
+
+    #[test]
+    fn cluster_echo_of_this_device_asks_for_nothing() {
+        let before = ClusterView {
+            active_device: Some("this-pc".into()),
+            ..remote_view("spotify:track:a")
+        };
+        let after = ClusterView {
+            track: Some("spotify:track:b".into()),
+            volume: Some(80),
+            ..before.clone()
+        };
+        assert!(!after.changed_elsewhere(&before, "this-pc"));
+        assert_eq!(after.volume_only(&before, "this-pc"), None);
+        // Playback leaving this device for another one is a change.
+        let moved = ClusterView {
+            active_device: Some("phone".into()),
+            ..after.clone()
+        };
+        assert!(moved.changed_elsewhere(&after, "this-pc"));
+    }
+
+    #[test]
+    fn cluster_volume_change_alone_is_shown_without_a_poll() {
+        let before = remote_view("spotify:track:a");
+        let after = ClusterView {
+            volume: Some(65),
+            ..before.clone()
+        };
+        assert!(!after.changed_elsewhere(&before, "this-pc"));
+        assert_eq!(after.volume_only(&before, "this-pc"), Some(65));
+        assert_eq!(before.volume_only(&before, "this-pc"), None);
+    }
+
+    #[test]
+    fn cluster_volume_reads_on_the_app_percent_scale() {
+        use librespot_connect::{ClusterDeviceInfo, ClusterState};
+        let mut player = librespot_protocol::player::PlayerState::new();
+        player.context_uri = "spotify:album:x".into();
+        player.track.mut_or_insert_default().uri = "spotify:track:a".into();
+        player.is_playing = true;
+        player.options.mut_or_insert_default().repeating_context = true;
+        let device = |volume| ClusterDeviceInfo {
+            device_id: "phone".into(),
+            device_alias: "Phone".into(),
+            device_type: Default::default(),
+            volume,
+            is_active: true,
+        };
+        let cluster = |volume| ClusterState {
+            devices: [("phone".to_string(), device(volume))].into(),
+            active_device_id: Some("phone".into()),
+        };
+        let view = ClusterView::read(Some(&player), &cluster(u32::from(u16::MAX)));
+        assert_eq!(view.volume, Some(100));
+        assert_eq!(view.track.as_deref(), Some("spotify:track:a"));
+        assert_eq!(view.context.as_deref(), Some("spotify:album:x"));
+        assert!(view.playing && view.repeat_context && !view.shuffle);
+        for percent in [0, 1, 37, 50, 99] {
+            let volume = crate::app::percent_to_volume(percent);
+            assert_eq!(
+                ClusterView::read(Some(&player), &cluster(u32::from(volume))).volume,
+                Some(percent)
+            );
+        }
+    }
+
+    #[test]
+    fn cluster_seek_is_told_from_the_clock_running_on() {
+        let before = ClusterPosition {
+            track: Some("spotify:track:a".into()),
+            position_ms: 10_000,
+            timestamp: 1_000_000,
+            playing: true,
+        };
+        let ran_on = ClusterPosition {
+            position_ms: 15_000,
+            timestamp: 1_005_000,
+            ..before.clone()
+        };
+        assert!(!ran_on.jumped_to(&before));
+        let wobbled = ClusterPosition {
+            position_ms: 16_500,
+            ..ran_on.clone()
+        };
+        assert!(!wobbled.jumped_to(&before));
+        let seeked = ClusterPosition {
+            position_ms: 60_000,
+            ..ran_on.clone()
+        };
+        assert!(seeked.jumped_to(&before));
+        let back = ClusterPosition {
+            position_ms: 2_000,
+            ..ran_on.clone()
+        };
+        assert!(back.jumped_to(&before));
+        // A paused song stays where it is however long it waits.
+        let paused = ClusterPosition {
+            playing: false,
+            ..before.clone()
+        };
+        let still = ClusterPosition {
+            timestamp: 1_060_000,
+            ..paused.clone()
+        };
+        assert!(!still.jumped_to(&paused));
+        assert!(
+            ClusterPosition {
+                position_ms: 40_000,
+                ..still.clone()
+            }
+            .jumped_to(&paused)
+        );
+        // Another song starting is a change, not a seek.
+        let next = ClusterPosition {
+            track: Some("spotify:track:b".into()),
+            position_ms: 0,
+            ..ran_on
+        };
+        assert!(!next.jumped_to(&before));
     }
 }
