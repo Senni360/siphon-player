@@ -95,9 +95,23 @@ edit a Soloist queue by replacing the playing playlist. Spotify's Connect
 queue-write mechanisms may offer a future route, but have not been verified
 for Soloist's queue identities and concurrent updates.
 
-Soloist sends audio directly to the system's default output. Siphon's EQ and
-local-file playback require the built-in player. This port does not include
-Spotifast's platform audio capture adapters.
+Soloist sends audio directly to the system's default output, the one that was
+the default when it started. Siphon's EQ and local-file playback require the
+built-in player. This port does not include Spotifast's platform audio capture
+adapters.
+
+On Windows, Encore reads the default output every two seconds and starts
+Soloist again when it changes, so it follows headphones or a speaker you
+switch to. The new default has to be read twice in a row first: a Bluetooth
+headset switching between its stereo and hands-free profiles, or a dock that
+drops and comes back, changes it for a moment and is not followed. A missing
+default or a list that cannot be read is never a change. A player that is
+playing is paused first and carries on playing once it is back; Settings shows
+**Changing audio output…** meanwhile. A player with nothing playing moves at
+once. A paused session keeps its queue and place, so it waits on the old
+output until it plays again or ends. A default that keeps changing moves Soloist
+at most three times in two minutes; after that it stays where it is until that
+window has passed. These restarts never count as Soloist stopping or crashing.
 
 Mixed playlists, SoundCloud, YouTube and shared songs continue through the
 built-in player. Starting mixed playback stops Soloist before taking the local

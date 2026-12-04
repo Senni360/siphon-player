@@ -158,7 +158,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         Status::Starting => {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(gettext(locale, "Starting Soloist…"));
+                ui.label(if app.soloist_changing_output {
+                    gettext(locale, "Changing audio output…")
+                } else {
+                    gettext(locale, "Starting Soloist…")
+                });
             });
         }
         Status::Downloading { received, total } => {

@@ -75,6 +75,11 @@ pub enum Update {
     UpdateFailed,
     /// The listener chose this level, 0..=100, to keep for the next start.
     Volume(u8),
+    /// The system's default audio output changed, so Soloist is starting again
+    /// on it. `playing` is whether it was playing and should carry on.
+    OutputMoved {
+        playing: bool,
+    },
 }
 pub type Notify = Arc<dyn Fn(Update) + Send + Sync>;
 
@@ -255,6 +260,7 @@ async fn run(args: Run, mut stopped: watch::Receiver<bool>) -> Result<()> {
     let mut restarts = 0;
     // The listener's level outlives each player, so a restart keeps it.
     let mut kept = volume.map(|level| level.min(100));
+    let mut output_restarts = OutputRestarts::default();
     loop {
         if *stopped.borrow() {
             return Ok(());
@@ -274,6 +280,7 @@ async fn run(args: Run, mut stopped: watch::Receiver<bool>) -> Result<()> {
                 client: &client,
                 trial: &mut trial,
                 kept: &mut kept,
+                output_restarts: &mut output_restarts,
             },
             stopped.clone(),
             &mut health,
@@ -334,6 +341,9 @@ async fn run(args: Run, mut stopped: watch::Receiver<bool>) -> Result<()> {
         match outcome {
             Outcome::Stopped => return Ok(()),
             Outcome::Update(next) => build = next,
+            // Not a failure: the same build starts again on the new output,
+            // without counting against its restarts or its trial.
+            Outcome::OutputChanged => {}
             Outcome::Expired if expired_retries == 0 => {
                 expired_retries += 1;
                 let progress = |received, total| {
@@ -414,6 +424,8 @@ enum Outcome {
     Stopped,
     Update(install::Build),
     Expired,
+    /// The default audio output moved, so the player starts again on it.
+    OutputChanged,
 }
 struct Player<'a> {
     root: &'a std::path::Path,
@@ -426,9 +438,11 @@ struct Player<'a> {
     client: &'a Client,
     trial: &'a mut install::Trial,
     kept: &'a mut Option<u8>,
+    output_restarts: &'a mut OutputRestarts,
 }
-struct CancelDownload(tokio::task::AbortHandle);
-impl Drop for CancelDownload {
+/// Ends a task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -449,6 +463,7 @@ async fn process(
         client,
         trial,
         kept,
+        output_restarts,
     } = player;
     for file in ["ws.addr", "ws.port"] {
         let _ = tokio::fs::remove_file(data.join(file)).await;
@@ -484,6 +499,8 @@ async fn process(
         "Soloist could not start. Check that this operating system supports Spotify's build.",
     )?;
     let trial_ends = tokio::time::Instant::now() + install::TRIAL;
+    // Soloist plays to the output that was the default when it started.
+    let (mut outputs, _watching_outputs) = watch_default_output();
     keep_output(&data.join("soloist-output.log"), &key.value, &mut child).await;
     let mut cancellation = stopped.clone();
     let work = async {
@@ -541,6 +558,9 @@ async fn process(
         let mut last_reconnect = None;
         let mut proven = false;
         let mut volume = volume::ListeningVolume::default();
+        let mut watching = true;
+        let mut output_moved = false;
+        let mut playing = false;
         loop {
             let mut reconnected = false;
             tokio::select! {
@@ -554,6 +574,10 @@ async fn process(
                     proven = true;
                     prove(root, trial, &build.digest).await;
                 }
+                moved = outputs.recv(), if watching => match moved {
+                    Some(()) => output_moved = true,
+                    None => watching = false,
+                },
                 _ = changes.tick(), if pending_change => {
                     changed = Instant::now();
                     pending_change = false;
@@ -569,7 +593,7 @@ async fn process(
                         let root = root.to_owned();
                         let http = http.clone();
                         let task = tokio::spawn(async move { install::download(&root, &http, &|_, _| {}).await });
-                        cancel_download = Some(CancelDownload(task.abort_handle()));
+                        cancel_download = Some(AbortOnDrop(task.abort_handle()));
                         downloading = Some(task);
                     }
                     if downloading.as_ref().is_some_and(|task| task.is_finished()) {
@@ -612,6 +636,7 @@ async fn process(
                     if matches!(kind, "playback_state" | "playback_changed") {
                         if message["status"] == "idle" { player_idle = true; }
                         else if matches!(message["status"].as_str(), Some("playing" | "buffering" | "paused")) { player_idle = false; }
+                        if let Some(status) = message["status"].as_str() { playing = matches!(status, "playing" | "buffering"); }
                         if message["status"] == "playing" && !health.played {
                             health.played = true;
                             if !proven { proven = true; prove(root, trial, &build.digest).await; }
@@ -650,6 +675,19 @@ async fn process(
             if idle && let Some(next) = pending.take() {
                 return Ok(Outcome::Update(next));
             }
+            // A paused session keeps its place in this player until it plays
+            // again or ends; a player that is playing or idle moves now.
+            if restarts_for_output(output_moved, playing, idle)
+                && output_restarts.allows(Instant::now())
+            {
+                output_restarts.record(Instant::now());
+                log::info!("The default audio output changed; starting Soloist again on it");
+                let resume = playing && pause_before_restart(&mut socket, port, PAUSE_WAIT).await;
+                notify(Update::OutputMoved { playing: resume });
+                return Ok(pending
+                    .take()
+                    .map_or(Outcome::OutputChanged, Outcome::Update));
+            }
         }
     };
     let result = tokio::select! {
@@ -670,6 +708,190 @@ async fn prove(root: &std::path::Path, trial: &mut install::Trial, digest: &str)
     if trial.proved(digest) {
         remember_trial(root, trial).await;
     }
+}
+
+/// How often the system's default output is read.
+const OUTPUT_CHECK: Duration = Duration::from_secs(2);
+/// How many readings in a row must agree before the default has moved, so a
+/// Bluetooth headset switching profiles or a dock reconnecting is not a move.
+const OUTPUT_READINGS: u8 = 2;
+/// At most this many starts for a new output in `OUTPUT_RESTART_WINDOW`.
+const OUTPUT_RESTART_LIMIT: usize = 3;
+const OUTPUT_RESTART_WINDOW: Duration = Duration::from_secs(120);
+/// How long a player that is moving waits to hear that it paused.
+const PAUSE_WAIT: Duration = Duration::from_secs(2);
+/// Then this long for Spotify to take in where it paused.
+const PAUSE_SETTLE: Duration = Duration::from_millis(300);
+
+/// The one Soloist websocket, as `protocol` connects it.
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// Follows the system's default output for one running player.
+#[derive(Debug, Default)]
+struct DefaultOutput {
+    /// The default the player started on, or has since moved to.
+    launched: Option<fastframe_audio::DeviceId>,
+    /// Another default, and how many readings in a row have shown it.
+    candidate: Option<(fastframe_audio::DeviceId, u8)>,
+}
+impl DefaultOutput {
+    /// Takes one reading, [`None`] when there is no default or the list could
+    /// not be read. Returns whether the default has moved away from the
+    /// player's output.
+    fn moved(&mut self, reading: Option<fastframe_audio::DeviceId>) -> bool {
+        let Some(id) = reading else {
+            self.candidate = None;
+            return false;
+        };
+        let Some(launched) = &self.launched else {
+            self.launched = Some(id);
+            return false;
+        };
+        if id == *launched {
+            self.candidate = None;
+            return false;
+        }
+        let seen = match &self.candidate {
+            Some((candidate, seen)) if *candidate == id => seen.saturating_add(1),
+            _ => 1,
+        };
+        if seen >= OUTPUT_READINGS {
+            self.launched = Some(id);
+            self.candidate = None;
+            return true;
+        }
+        self.candidate = Some((id, seen));
+        false
+    }
+}
+
+/// Starts for a new output, kept across the players of one run, so a default
+/// that keeps changing cannot keep restarting Soloist.
+#[derive(Debug, Default)]
+struct OutputRestarts {
+    at: std::collections::VecDeque<Instant>,
+    capped: bool,
+}
+impl OutputRestarts {
+    fn allows(&mut self, now: Instant) -> bool {
+        while self
+            .at
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= OUTPUT_RESTART_WINDOW)
+        {
+            self.at.pop_front();
+        }
+        if self.at.len() < OUTPUT_RESTART_LIMIT {
+            self.capped = false;
+            return true;
+        }
+        if !self.capped {
+            self.capped = true;
+            log::warn!(
+                "The default audio output keeps changing; Soloist stays on its output for now"
+            );
+        }
+        false
+    }
+    fn record(&mut self, now: Instant) {
+        self.at.push_back(now);
+    }
+}
+
+/// Whether a player whose output moved starts again now. One that is paused
+/// keeps its queue and place until it plays again or ends.
+fn restarts_for_output(moved: bool, playing: bool, idle: bool) -> bool {
+    moved && (playing || idle)
+}
+
+/// Reads the default output every `OUTPUT_CHECK` and sends once each time it
+/// has moved. Only Windows is followed; elsewhere the channel just closes.
+fn watch_default_output() -> (tokio::sync::mpsc::Receiver<()>, AbortOnDrop) {
+    let (moved, receiver) = tokio::sync::mpsc::channel(1);
+    let task = tokio::spawn(async move {
+        if !cfg!(windows) {
+            return;
+        }
+        let mut output = DefaultOutput::default();
+        let mut check = tokio::time::interval(OUTPUT_CHECK);
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            check.tick().await;
+            let reading = tokio::task::spawn_blocking(default_output)
+                .await
+                .ok()
+                .flatten();
+            if output.moved(reading)
+                && let Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) = moved.try_send(())
+            {
+                return;
+            }
+        }
+    });
+    (receiver, AbortOnDrop(task.abort_handle()))
+}
+
+fn default_output() -> Option<fastframe_audio::DeviceId> {
+    #[cfg(windows)]
+    {
+        fastframe_audio::output_devices()
+            .ok()?
+            .into_iter()
+            .find(|device| device.is_default)
+            .map(|device| device.id)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// What Soloist reporting its state after a pause says: [`Some`] `true` when it
+/// paused and its session carries on, `false` when the session ended.
+fn carries_on_after_pause(message: &serde_json::Value) -> Option<bool> {
+    if !matches!(
+        message["type"].as_str(),
+        Some("playback_state" | "playback_changed")
+    ) {
+        return None;
+    }
+    match message["status"].as_str()? {
+        "paused" => Some(true),
+        "idle" => Some(false),
+        _ => None,
+    }
+}
+
+/// Pauses a playing player before it is stopped, so Spotify keeps the song
+/// and its place for the new one. Returns whether playback should carry on:
+/// yes unless Soloist says its session ended, even when it does not answer.
+async fn pause_before_restart(socket: &mut Socket, port: u16, wait: Duration) -> bool {
+    if protocol::send_reconnecting(socket, port, json!({"command":"pause"}))
+        .await
+        .is_err()
+    {
+        return true;
+    }
+    let carries_on = tokio::time::timeout(wait, async {
+        loop {
+            match protocol::receive_reconnecting(socket, port).await {
+                Ok(Some(message)) => {
+                    if let Some(answer) = carries_on_after_pause(&message) {
+                        return answer;
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => return true,
+            }
+        }
+    })
+    .await
+    .unwrap_or(true);
+    if carries_on {
+        tokio::time::sleep(PAUSE_SETTLE).await;
+    }
+    carries_on
 }
 
 /// A connection dropped again this soon waits this long before the next try.
@@ -802,6 +1024,141 @@ mod tests {
         assert!(!early(Some(ACCESS_VIOLATION), false, install::TRIAL));
         assert!(stopped_message(Some(ACCESS_VIOLATION), false).starts_with("Soloist crashed"));
         assert!(stopped_message(Some(1), false).contains("before it was ready"));
+    }
+    fn output(name: &str) -> Option<fastframe_audio::DeviceId> {
+        Some(fastframe_audio::DeviceId::new(name))
+    }
+    #[test]
+    fn the_default_output_moves_after_two_readings_in_a_row() {
+        let mut default = DefaultOutput::default();
+        assert!(!default.moved(output("speakers")));
+        assert!(!default.moved(output("speakers")));
+        assert!(!default.moved(output("headphones")));
+        assert!(default.moved(output("headphones")));
+        // The player is on the headphones now: no further move.
+        assert!(!default.moved(output("headphones")));
+        assert_eq!(default.launched, output("headphones"));
+    }
+    #[test]
+    fn the_first_default_seen_is_the_one_the_player_started_on() {
+        let mut default = DefaultOutput::default();
+        assert!(!default.moved(None));
+        assert!(!default.moved(output("dock")));
+        assert_eq!(default.launched, output("dock"));
+        assert!(!default.moved(output("dock")));
+    }
+    #[test]
+    fn no_default_or_a_failed_listing_is_never_a_move() {
+        let mut default = DefaultOutput::default();
+        default.moved(output("speakers"));
+        assert!(!default.moved(output("headphones")));
+        // A gap in between starts the count again.
+        assert!(!default.moved(None));
+        assert!(!default.moved(output("headphones")));
+        for _ in 0..5 {
+            assert!(!default.moved(None));
+        }
+        assert_eq!(default.launched, output("speakers"));
+    }
+    #[test]
+    fn a_default_that_flaps_back_is_not_a_move() {
+        let mut default = DefaultOutput::default();
+        default.moved(output("speakers"));
+        // A Bluetooth headset switching profiles, or a dock reconnecting.
+        for _ in 0..4 {
+            assert!(!default.moved(output("headset-hands-free")));
+            assert!(!default.moved(output("speakers")));
+        }
+        // Two different devices in a row are not the same reading twice.
+        assert!(!default.moved(output("headset-stereo")));
+        assert!(!default.moved(output("headset-hands-free")));
+        assert!(default.moved(output("headset-hands-free")));
+    }
+    #[test]
+    fn only_a_playing_or_idle_player_restarts_for_a_new_output() {
+        // (moved, playing, idle)
+        assert!(restarts_for_output(true, true, false));
+        assert!(restarts_for_output(true, false, true));
+        assert!(restarts_for_output(true, true, true));
+        // Paused: it keeps its place until it plays again or ends.
+        assert!(!restarts_for_output(true, false, false));
+        assert!(!restarts_for_output(false, true, false));
+        assert!(!restarts_for_output(false, false, true));
+    }
+    #[test]
+    fn a_default_that_keeps_changing_restarts_soloist_three_times_in_two_minutes() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut restarts = OutputRestarts::default();
+        for second in [0, 10, 20] {
+            assert!(restarts.allows(at(second)));
+            restarts.record(at(second));
+        }
+        assert!(!restarts.allows(at(30)));
+        assert!(!restarts.allows(at(119)));
+        // The first start has left the window.
+        assert!(restarts.allows(at(120)));
+        restarts.record(at(120));
+        assert!(!restarts.allows(at(125)));
+    }
+    #[test]
+    fn a_pause_says_whether_the_session_carries_on() {
+        assert_eq!(
+            carries_on_after_pause(&json!({"type":"playback_changed","status":"paused"})),
+            Some(true)
+        );
+        assert_eq!(
+            carries_on_after_pause(&json!({"type":"playback_state","status":"idle"})),
+            Some(false)
+        );
+        assert_eq!(
+            carries_on_after_pause(&json!({"type":"playback_changed","status":"playing"})),
+            None
+        );
+        assert_eq!(
+            carries_on_after_pause(&json!({"type":"command_result","command":"pause"})),
+            None
+        );
+        assert_eq!(carries_on_after_pause(&serde_json::Value::Null), None);
+    }
+    #[tokio::test]
+    async fn a_player_leaving_its_output_pauses_first() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        // Soloist's answer, and whether playback carries on after the restart.
+        for (answer, carries_on) in [(Some("paused"), true), (Some("idle"), false), (None, true)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                let command = socket.next().await.unwrap().unwrap();
+                let command: serde_json::Value =
+                    serde_json::from_str(command.to_text().unwrap()).unwrap();
+                assert_eq!(command["command"], "pause");
+                if let Some(status) = answer {
+                    for event in [
+                        json!({"type":"command_result","command":"pause"}),
+                        json!({"type":"playback_changed","status":status}),
+                    ] {
+                        socket
+                            .send(Message::Text(event.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                }
+                // Held open until the player has its answer.
+                let _ = socket.next().await;
+            });
+            let mut socket = protocol::connect(port).await.unwrap();
+            assert_eq!(
+                pause_before_restart(&mut socket, port, Duration::from_millis(300)).await,
+                carries_on,
+                "{answer:?}"
+            );
+            drop(socket);
+            server.await.unwrap();
+        }
     }
     /// Explicit live smoke test, never run by normal tests or CI. The caller
     /// provides a personal key via a secret manager. No playback is started.

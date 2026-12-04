@@ -486,6 +486,10 @@ pub struct App {
     pub soloist_device_id: Option<String>,
     pub soloist_update: Option<String>,
     soloist_select: bool,
+    /// Soloist is starting again on a new default audio output.
+    pub soloist_changing_output: bool,
+    /// Soloist was playing when its output moved, so it plays on once back.
+    soloist_resume_play: bool,
     pub local: LocalState,
     pub remote: Option<RemoteSnapshot>,
     remote_polled_at: Instant,
@@ -1245,6 +1249,8 @@ impl App {
             soloist_device_id: None,
             soloist_update: None,
             soloist_select: false,
+            soloist_changing_output: false,
+            soloist_resume_play: false,
             local: LocalState::default(),
             remote: None,
             remote_polled_at: Instant::now() - REMOTE_POLL_UNSEEN,
@@ -3451,6 +3457,7 @@ impl App {
                     self.backend.send(Command::SoloistDevice(None));
                 }
                 if let Status::Ready { version, .. } = &status && self.soloist_update.as_ref() == Some(version) { self.soloist_update = None; }
+                if matches!(status, Status::Ready { .. } | Status::Off | Status::Failed(_) | Status::NeedsKey | Status::Pairing { .. }) { self.soloist_changing_output = false; }
                 self.soloist_status = status;
                 if ready {
                     self.devices_fetched_at = None;
@@ -3463,6 +3470,15 @@ impl App {
                     if queue { self.queue_fetched_at = None; }
                 }
             }
+            // Only a running player moves; one turned off since stays off.
+            Update::OutputMoved { playing } => if matches!(self.soloist_status, Status::Ready { .. } | Status::Pairing { .. }) {
+                self.on_soloist(Update::Status(Status::Starting));
+                self.soloist_changing_output = true;
+                // Reselected only when it was playing: an idle Soloist must not
+                // take over what another device is playing.
+                self.soloist_select |= playing;
+                self.soloist_resume_play = playing;
+            },
             Update::Volume(level) => {
                 if self.settings.soloist_volume != Some(level) {
                     self.settings.soloist_volume = Some(level);
@@ -3490,8 +3506,9 @@ impl App {
         self.soloist_device_id = device.as_ref().and_then(|device| device.id.clone());
         self.backend.send(Command::SoloistDevice(device));
         if newly_bound && let Some(id) = self.soloist_device_id.clone() {
+            let resume = std::mem::take(&mut self.soloist_resume_play);
             if std::mem::take(&mut self.soloist_select) && !self.hybrid_owned() {
-                let play = self.now_playing().is_some_and(|now| now.playing);
+                let play = resume || self.now_playing().is_some_and(|now| now.playing);
                 self.transfer_remote(id, play);
             } else if !self.local.is_active()
                 && self.selected_device.is_none()
@@ -3536,6 +3553,8 @@ impl App {
                 self.soloist_status = crate::soloist::Status::Off;
                 self.soloist_update = None;
                 self.soloist_select = false;
+                self.soloist_changing_output = false;
+                self.soloist_resume_play = false;
                 self.audio_key_banner = false;
                 self.audio_key_banner_closed = false;
                 self.uploaded_covers.clear();
@@ -14069,6 +14088,8 @@ impl App {
                 self.settings.soloist_enabled = enabled;
                 self.mark_settings_dirty();
                 self.soloist_select = enabled;
+                self.soloist_changing_output = false;
+                self.soloist_resume_play = false;
                 self.soloist_update = None;
                 let key = if enabled {
                     self.soloist_key.trim().to_owned()
@@ -24222,6 +24243,76 @@ mod tests {
         app.settings_dirty = false;
         app.on_soloist(crate::soloist::Update::Volume(35));
         assert!(!app.settings_dirty, "the same level is not saved again");
+        app.backend.shutdown();
+    }
+
+    /// Soloist starting again on a new default output says so, and carries on
+    /// playing only when it was playing.
+    #[test]
+    fn soloist_moving_to_a_new_output_resumes_only_what_was_playing() {
+        use crate::soloist::{Status, Update};
+        let ready = || Status::Ready {
+            name: "Siphon Soloist (output)".into(),
+            version: "test".into(),
+            expires: u64::MAX,
+        };
+        for playing in [true, false] {
+            let mut app = test_app("soloist-output");
+            app.soloist_status = ready();
+            app.devices = vec![Device {
+                id: Some("own".into()),
+                name: "Siphon Soloist (output)".into(),
+                ..Default::default()
+            }];
+            app.bind_soloist_device();
+            assert_eq!(app.soloist_device_id.as_deref(), Some("own"));
+            app.backend.take_transfer_requests();
+
+            app.on_soloist(Update::OutputMoved { playing });
+            assert!(matches!(app.soloist_status, Status::Starting));
+            assert!(app.soloist_changing_output);
+            assert!(app.soloist_device_id.is_none());
+            app.on_soloist(Update::Status(Status::Pairing {
+                name: "Siphon Soloist (output)".into(),
+                version: "test".into(),
+            }));
+            assert!(!app.soloist_changing_output);
+            app.on_soloist(Update::Status(ready()));
+            app.bind_soloist_device();
+            assert_eq!(app.soloist_device_id.as_deref(), Some("own"));
+            let transfers = app.backend.take_transfer_requests();
+            if playing {
+                assert!(
+                    matches!(transfers.as_slice(), [ApiRequest::Transfer { device_id, play: true }] if device_id == "own"),
+                    "{transfers:?}"
+                );
+            } else {
+                assert!(transfers.is_empty(), "{transfers:?}");
+            }
+            assert!(!app.soloist_resume_play);
+            app.backend.shutdown();
+        }
+    }
+
+    /// Turning Soloist off while it changes output leaves nothing behind.
+    #[test]
+    fn turning_soloist_off_while_it_changes_output_clears_the_move() {
+        use crate::soloist::{Status, Update};
+        let mut app = test_app("soloist-output-off");
+        app.soloist_status = Status::Ready {
+            name: "Siphon Soloist (output)".into(),
+            version: "test".into(),
+            expires: u64::MAX,
+        };
+        app.on_soloist(Update::OutputMoved { playing: true });
+        assert!(app.soloist_changing_output && app.soloist_resume_play);
+        app.apply(Action::SetSoloist(false), &egui::Context::default());
+        assert!(!app.soloist_changing_output);
+        assert!(!app.soloist_resume_play);
+        // A move reported by a player already turned off changes nothing.
+        app.on_soloist(Update::OutputMoved { playing: true });
+        assert!(matches!(app.soloist_status, Status::Off));
+        assert!(!app.soloist_changing_output);
         app.backend.shutdown();
     }
 
