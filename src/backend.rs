@@ -15,8 +15,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::api::models::*;
 use crate::api::{
-    AccountId, ApiClient, ApiError, ApiGateway, ApiSource, NetActivity, Operation, PlayRequest,
-    PlaylistId, SessionState, TokenProvider, WebTokens,
+    AccountId, ApiClient, ApiError, ApiGateway, NetActivity, Operation, PlayRequest, PlaylistId,
+    SessionState, TokenProvider, WebTokens,
 };
 use crate::credentials::{
     Grant as StoredGrant, Lease as CredentialLease, Slot as CredentialSlot,
@@ -125,9 +125,6 @@ pub enum SignInProblem {
     /// The personal app does not let this account in: it is not the
     /// account that created the app, or that account has no Premium.
     AccountNotAllowed,
-    /// Spotify refused the grant from before 0.14.2 that came through the
-    /// app Siphon used to share, and there is no personal app to go on.
-    SharedRetired,
     /// Spotify refused the personal app's saved grant.
     Expired,
 }
@@ -182,11 +179,6 @@ pub enum ApiRequest {
         generation: u64,
     },
     TopArtists {
-        generation: u64,
-    },
-    Recommendations {
-        seed_tracks: Vec<String>,
-        seed_artists: Vec<String>,
         generation: u64,
     },
     MadeForYou {
@@ -300,14 +292,6 @@ pub enum ApiRequest {
         uris: Vec<String>,
     },
     Search {
-        query: String,
-        serial: u64,
-    },
-    SearchCatalogue {
-        query: String,
-        serial: u64,
-    },
-    SearchPlaylists {
         query: String,
         serial: u64,
     },
@@ -452,15 +436,6 @@ impl ApiRequest {
                 track_uri,
                 ..
             } => vec![playlist_uri, track_uri],
-            Self::Recommendations {
-                seed_tracks,
-                seed_artists,
-                ..
-            } => seed_tracks
-                .iter()
-                .chain(seed_artists)
-                .map(String::as_str)
-                .collect(),
             Self::NewReleaseTracks { albums, .. } => albums
                 .iter()
                 .flat_map(|album| [album.id.as_str(), album.uri.as_str()])
@@ -489,8 +464,6 @@ impl ApiRequest {
             | Self::SavedShows { .. }
             | Self::SavedEpisodes { .. }
             | Self::Search { .. }
-            | Self::SearchCatalogue { .. }
-            | Self::SearchPlaylists { .. }
             | Self::PlaySearch { .. }
             | Self::Transfer { .. } => Vec::new(),
         }
@@ -504,7 +477,6 @@ impl ApiRequest {
                 | Self::RecentlyPlayed { .. }
                 | Self::TopTracks { .. }
                 | Self::TopArtists { .. }
-                | Self::Recommendations { .. }
                 | Self::MadeForYou { .. }
                 | Self::NewReleases { .. }
                 | Self::NewReleaseTracks { .. }
@@ -553,10 +525,6 @@ pub enum ApiResponse {
     TopArtists {
         generation: u64,
         result: ApiResult<Vec<Artist>>,
-    },
-    Recommendations {
-        generation: u64,
-        result: ApiResult<Vec<Track>>,
     },
     MadeForYou {
         generation: u64,
@@ -666,17 +634,11 @@ pub enum ApiResponse {
     SearchStarted {
         query: String,
         serial: u64,
-        split: bool,
     },
     Search {
         query: String,
         serial: u64,
         result: ApiResult<SearchResults>,
-    },
-    SearchPlaylists {
-        query: String,
-        serial: u64,
-        result: ApiResult<Page<Playlist>>,
     },
     /// The URI of the best match for a [`ApiRequest::PlaySearch`], or `None`
     /// when nothing matched.
@@ -1068,9 +1030,8 @@ pub enum Command {
         generation: u64,
         home_account: Option<AccountId>,
         response: Box<ApiResponse>,
-        expired: Vec<ApiSource>,
-        shared_lease: CredentialLease,
-        personal_lease: CredentialLease,
+        expired: bool,
+        lease: CredentialLease,
     },
     Accent {
         url: String,
@@ -1078,27 +1039,23 @@ pub enum Command {
     Shutdown,
     /// Internal: the Web API browser flow produced a grant.
     WebSignedIn {
-        source: ApiSource,
         token: Box<crate::auth::StoredToken>,
         lease: CredentialLease,
         attempt: u64,
     },
     WebVerified {
-        source: ApiSource,
         token: Box<crate::auth::StoredToken>,
         user: Box<User>,
         lease: CredentialLease,
         attempt: u64,
     },
     WebVerificationFailed {
-        source: ApiSource,
         lease: CredentialLease,
         attempt: u64,
         error: ApiError,
     },
     /// Internal: a Web API browser flow or verification ended (success or not).
     SignInEnded {
-        source: ApiSource,
         attempt: u64,
     },
     /// Internal: the playback browser flow ended without a credential.
@@ -1549,8 +1506,6 @@ pub enum Event {
     WebApp {
         client_id: Option<String>,
     },
-    /// Whether a shared grant from before 0.14.2 is signed in.
-    SharedGrant(bool),
     LikedSongsCache {
         account_id: String,
         generation: u64,
@@ -2388,7 +2343,7 @@ struct Worker {
     soloist_generation: u64,
     dirs: AppDirs,
     credentials: CredentialStore,
-    web_tokens: [Option<Arc<WebTokens>>; 2],
+    web_tokens: Option<Arc<WebTokens>>,
     playback_grant: Option<Credentials>,
     /// Credentials retained from a connection attempt while offline before
     /// a durable grant has been stored, so recovery can reconnect when the
@@ -2450,8 +2405,10 @@ struct Worker {
     /// The plan, once the Web API has answered.
     premium: Option<bool>,
     cancel_signin: Option<watch::Sender<bool>>,
-    authorizing_source: Option<ApiSource>,
-    pending_authorization: Option<ApiSource>,
+    /// A Web API sign-in is in progress, as opposed to a playback one.
+    authorizing_web: bool,
+    /// Sign in to the Web API again once the current sign-in ends.
+    pending_authorization: bool,
     reconnects: Vec<Instant>,
     /// What the engine was playing when it went down, to load again once
     /// the next one is up.
@@ -2531,7 +2488,7 @@ impl Worker {
             credentials: CredentialStore::in_memory(dirs.clone()),
             youtube_session: Default::default(),
             youtube_login: None,
-            web_tokens: [None, None],
+            web_tokens: None,
             playback_grant: None,
             pending_playback_grant: None,
             restore_pending: [false; 3],
@@ -2572,8 +2529,8 @@ impl Worker {
             signed_in: false,
             premium: None,
             cancel_signin: None,
-            authorizing_source: None,
-            pending_authorization: None,
+            authorizing_web: false,
+            pending_authorization: false,
             reconnects: Vec::new(),
             resume: None,
             resume_verify: None,
@@ -2763,7 +2720,7 @@ impl Worker {
                     // are to the group service, which does not keep it.
                     let connecting =
                         matches!(request.action, crate::friends::Action::ConnectSpotify);
-                    let tokens = self.web_tokens.iter().flatten().next().cloned();
+                    let tokens = self.web_tokens.clone();
                     if connecting && tokens.is_none() {
                         let _ = self.events.send(Event::Friends(crate::friends::Event {
                             generation: request.generation,
@@ -3345,18 +3302,19 @@ impl Worker {
                 Command::CancelSignIn => {
                     self.authorization_attempt += 1;
                     if let Some(cancel) = self.cancel_signin.take() {
-                        self.credentials.invalidate(
-                            self.authorizing_source
-                                .map_or(CredentialSlot::Playback, web_slot),
-                        );
+                        self.credentials.invalidate(if self.authorizing_web {
+                            CredentialSlot::Personal
+                        } else {
+                            CredentialSlot::Playback
+                        });
                         let _ = cancel.send(true);
                     }
-                    if let Some(source) = self.authorizing_source.take()
-                        && matches!(self.api.state(source), SessionState::Authorizing)
+                    if std::mem::take(&mut self.authorizing_web)
+                        && matches!(self.api.state(), SessionState::Authorizing)
                     {
-                        self.api.clear(source);
+                        self.api.clear();
                     }
-                    self.pending_authorization = None;
+                    self.pending_authorization = false;
                 }
                 Command::SignOut => {
                     self.cancel_youtube();
@@ -3637,8 +3595,7 @@ impl Worker {
                     home_account,
                     response,
                     expired,
-                    shared_lease,
-                    personal_lease,
+                    lease,
                 } => {
                     if generation != *self.session.borrow() {
                         continue;
@@ -3650,9 +3607,9 @@ impl Worker {
                         if home_account.is_none() || home_account != self.api.account() {
                             continue;
                         }
-                        if !shared_lease.current() || !personal_lease.current() {
-                            // The same account renewed a grant. Retry under its
-                            // current leases so this shelf does not stay loading.
+                        if !lease.current() {
+                            // The same account renewed its grant. Retry under its
+                            // current lease so this shelf does not stay loading.
                             self.dispatch(ApiRequest::MadeForYou {
                                 generation: *generation,
                                 force: false,
@@ -3660,37 +3617,14 @@ impl Worker {
                             continue;
                         }
                     }
-                    if expired.iter().any(|source| {
-                        if *source == ApiSource::Shared {
-                            !shared_lease.current()
-                        } else {
-                            !personal_lease.current()
-                        }
-                    }) {
+                    if expired && !lease.current() {
                         continue;
                     }
-                    for source in expired {
-                        self.forget_web_grant(source);
-                        self.emit(match source {
-                            ApiSource::Personal => Event::WebApp { client_id: None },
-                            ApiSource::Shared => Event::SharedGrant(false),
-                        });
-                        // Either grant carries the session alone when the
-                        // other is gone; only losing the last one signs out.
-                        let other_ready = match source {
-                            ApiSource::Shared => self.api.personal_ready(),
-                            ApiSource::Personal => matches!(
-                                self.api.state(ApiSource::Shared),
-                                SessionState::Ready { .. }
-                            ),
-                        };
-                        if !other_ready {
-                            self.signed_in = false;
-                            self.emit(Event::Auth(AuthStatus::Refused(match source {
-                                ApiSource::Shared => SignInProblem::SharedRetired,
-                                ApiSource::Personal => SignInProblem::Expired,
-                            })));
-                        }
+                    if expired {
+                        self.forget_web_grant();
+                        self.emit(Event::WebApp { client_id: None });
+                        self.signed_in = false;
+                        self.emit(Event::Auth(AuthStatus::Refused(SignInProblem::Expired)));
                     }
                     if let ApiResponse::Me(Ok(user)) = response.as_ref()
                         && self.signed_in
@@ -3726,44 +3660,41 @@ impl Worker {
                 }
                 Command::Accent { url } => self.accent(url),
                 Command::WebSignedIn {
-                    source,
                     token,
                     lease,
                     attempt,
                 } => {
                     if lease.current()
-                        && self.authorizing_source == Some(source)
+                        && self.authorizing_web
                         && self.authorization_attempt == attempt
                     {
-                        self.on_web_signed_in(source, *token);
+                        self.on_web_signed_in(*token);
                     } else if self.authorization_attempt == attempt {
-                        self.finish_authorization(source);
+                        self.finish_authorization();
                     }
                 }
                 Command::WebVerified {
-                    source,
                     token,
                     user,
                     lease,
                     attempt,
                 } => {
                     if lease.current() {
-                        self.on_web_verified(source, *token, *user);
+                        self.on_web_verified(*token, *user);
                     } else if self.authorization_attempt == attempt {
-                        self.finish_authorization(source);
+                        self.finish_authorization();
                     }
                 }
                 Command::WebVerificationFailed {
-                    source,
                     lease,
                     attempt,
                     error,
                 } => {
                     if lease.current() {
-                        self.on_web_verification_failed(source, error);
+                        self.on_web_verification_failed(error);
                     }
                     if self.authorization_attempt == attempt {
-                        self.finish_authorization(source);
+                        self.finish_authorization();
                     }
                 }
                 Command::PlaybackAuthorized {
@@ -3802,21 +3733,16 @@ impl Worker {
                         self.resume_engine();
                     }
                 }
-                Command::SignInEnded { source, attempt } => {
-                    if self.authorizing_source == Some(source)
-                        && self.authorization_attempt == attempt
-                    {
+                Command::SignInEnded { attempt } => {
+                    if self.authorizing_web && self.authorization_attempt == attempt {
                         self.cancel_signin = None;
-                        self.authorizing_source = None;
-                        if matches!(self.api.state(source), SessionState::Authorizing) {
-                            self.api.clear(source);
+                        self.authorizing_web = false;
+                        if matches!(self.api.state(), SessionState::Authorizing) {
+                            self.api.clear();
                         }
-                        if let Some(pending) = self.pending_authorization.take() {
-                            self.sign_in_source(pending);
-                        } else if self.signed_in
-                            && self.api.state(ApiSource::Personal) == SessionState::Unavailable
-                            && self.api.state(ApiSource::Shared) == SessionState::Unavailable
-                        {
+                        if std::mem::take(&mut self.pending_authorization) {
+                            self.sign_in_web();
+                        } else if self.signed_in && self.api.state() == SessionState::Unavailable {
                             // Choosing another app in Settings let go of the
                             // only grant, and its sign-in never finished:
                             // nothing is left to answer the app.
@@ -4169,11 +4095,8 @@ impl Worker {
             return;
         }
         self.restore_pending = [true; 3];
-        self.api
-            .set_state(ApiSource::Shared, SessionState::Authorizing);
         if self.web_client_id.is_some() {
-            self.api
-                .set_state(ApiSource::Personal, SessionState::Authorizing);
+            self.api.set_state(SessionState::Authorizing);
         }
         for slot in CredentialSlot::SPOTIFY {
             let lease = self.credentials.lease(slot);
@@ -4219,32 +4142,29 @@ impl Worker {
                 self.playback_grant = Some(grant);
                 self.resume_engine();
             }
+            Some(StoredGrant::Web(_)) if slot == CredentialSlot::Shared => {
+                // Retired: a grant saved before 0.14.2 through the app Siphon
+                // used to share is deleted, never signed in with.
+                if let Err(error) = self.credentials.revoke(CredentialSlot::Shared) {
+                    log::warn!("could not retire the old shared Spotify grant: {error}");
+                }
+                self.delete_stored_grant(CredentialSlot::Shared);
+            }
             Some(StoredGrant::Web(token)) => {
-                let source = if slot == CredentialSlot::Shared {
-                    ApiSource::Shared
-                } else {
-                    ApiSource::Personal
-                };
-                if source == ApiSource::Shared
-                    || self.web_client_id.as_deref() == Some(token.client_id.as_str())
-                {
+                if self.web_client_id.as_deref() == Some(token.client_id.as_str()) {
                     if token.has_scopes(crate::auth::WEB_SCOPES) {
                         if !self.signed_in {
                             self.emit(Event::Auth(AuthStatus::Connecting));
                         }
-                        self.on_web_signed_in(source, token);
+                        self.on_web_signed_in(token);
                     } else {
-                        // A shared grant cannot be renewed any more, and a
-                        // personal app's is renewed by signing in with it, or
-                        // in Settings while a shared grant keeps the app
-                        // signed in (#634).
-                        let message = if source == ApiSource::Shared {
-                            "Spotify permissions changed. Sign in with your own Spotify app."
-                        } else {
+                        // A personal app's grant is renewed by signing in
+                        // with it, or in Settings (#634).
+                        self.emit(Event::Error(
                             "Spotify permissions changed for your personal app. Authorize it \
                              again, with Sign in or in Settings, under Account."
-                        };
-                        self.emit(Event::Error(message.into()));
+                                .into(),
+                        ));
                     }
                 }
             }
@@ -4253,16 +4173,12 @@ impl Worker {
         if slot == CredentialSlot::Playback {
             self.start_prerelease();
         }
-        if slot != CredentialSlot::Playback && self.web_tokens[slot.index()].is_none() {
-            self.api.clear(if slot == CredentialSlot::Shared {
-                ApiSource::Shared
-            } else {
-                ApiSource::Personal
-            });
+        if slot == CredentialSlot::Personal && self.web_tokens.is_none() {
+            self.api.clear();
         }
         if !self.restore_pending.iter().any(|pending| *pending)
             && !self.signed_in
-            && self.web_tokens.iter().all(Option::is_none)
+            && self.web_tokens.is_none()
         {
             self.emit(Event::Auth(AuthStatus::SignedOut));
         }
@@ -4282,19 +4198,17 @@ impl Worker {
         })
     }
 
-    fn on_web_signed_in(&mut self, source: ApiSource, token: crate::auth::StoredToken) {
-        let lease = self.credentials.lease(web_slot(source));
+    fn on_web_signed_in(&mut self, token: crate::auth::StoredToken) {
+        let lease = self.credentials.lease(CredentialSlot::Personal);
         let tokens = WebTokens::new(
             self.http.clone(),
             token.clone(),
             lease.clone(),
-            source,
             self.storage_notice(lease.clone()),
         );
-        self.web_tokens[web_slot(source).index()] = Some(tokens.clone());
-        self.api
-            .begin_verification(source, TokenProvider::Web(tokens));
-        let client = self.api.verification_client(source);
+        self.web_tokens = Some(tokens.clone());
+        self.api.begin_verification(TokenProvider::Web(tokens));
+        let client = self.api.verification_client();
         let gateway = Arc::clone(&self.api);
         let commands = self.commands.clone();
         let attempt = self.authorization_attempt;
@@ -4302,13 +4216,12 @@ impl Worker {
             let mut wait = Duration::from_secs(2);
             let error = loop {
                 if !lease.current() {
-                    let _ = commands.send(Command::SignInEnded { source, attempt });
+                    let _ = commands.send(Command::SignInEnded { attempt });
                     return;
                 }
                 match crate::api::client::unseen(client.me()).await {
                     Ok(user) => {
                         let _ = commands.send(Command::WebVerified {
-                            source,
                             token: Box::new(token),
                             user: Box::new(user),
                             lease: lease.clone(),
@@ -4316,25 +4229,24 @@ impl Worker {
                         });
                         return;
                     }
-                    Err(error @ ApiError::SignInExpired { .. }) => break error,
+                    Err(error @ ApiError::SignInExpired) => break error,
                     Err(error) if error.status().is_some_and(|status| status < 500) => break error,
                     Err(error) => {
                         log::warn!("Spotify sign-in verification will retry: {error}");
                         tokio::time::sleep(wait).await;
                         wait = (wait * 2).min(Duration::from_secs(60));
-                        if !matches!(gateway.state(source), SessionState::Authorizing) {
-                            let _ = commands.send(Command::SignInEnded { source, attempt });
+                        if !matches!(gateway.state(), SessionState::Authorizing) {
+                            let _ = commands.send(Command::SignInEnded { attempt });
                             return;
                         }
                     }
                 }
             };
             if !lease.current() {
-                let _ = commands.send(Command::SignInEnded { source, attempt });
+                let _ = commands.send(Command::SignInEnded { attempt });
                 return;
             }
             let _ = commands.send(Command::WebVerificationFailed {
-                source,
                 lease,
                 attempt,
                 error,
@@ -4342,141 +4254,94 @@ impl Worker {
         });
     }
 
-    fn forget_web_grant(&mut self, source: ApiSource) {
-        let slot = web_slot(source);
-        if let Err(error) = self.credentials.revoke(slot) {
+    fn forget_web_grant(&mut self) {
+        if let Err(error) = self.credentials.revoke(CredentialSlot::Personal) {
             self.emit(Event::Error(error.to_string()));
         }
-        self.delete_stored_grant(slot);
-        self.web_tokens[slot.index()] = None;
-        self.api.clear(source);
+        self.delete_stored_grant(CredentialSlot::Personal);
+        self.web_tokens = None;
+        self.api.clear();
     }
 
-    fn on_web_verification_failed(&mut self, source: ApiSource, error: ApiError) {
-        if matches!(error, ApiError::SignInExpired { .. }) {
+    fn on_web_verification_failed(&mut self, error: ApiError) {
+        if matches!(error, ApiError::SignInExpired) {
             // A rejected refresh grant cannot restore a session next time.
-            // Forget only this grant and ask for a fresh browser approval.
-            self.forget_web_grant(source);
+            // Forget it and ask for a fresh browser approval.
+            self.forget_web_grant();
         } else {
-            self.api.clear(source);
+            self.api.clear();
         }
-        if source == ApiSource::Shared {
-            self.emit(Event::SharedGrant(false));
-        }
-        let message = match source {
-            ApiSource::Shared => format!("Shared Spotify sign-in failed: {error}"),
-            ApiSource::Personal => format!("Personal app authorization failed: {error}"),
-        };
-        let other_ready = match source {
-            ApiSource::Shared => self.api.personal_ready(),
-            ApiSource::Personal => matches!(
-                self.api.state(ApiSource::Shared),
-                SessionState::Ready { .. }
-            ),
-        };
-        let problem = match (source, &error) {
-            (ApiSource::Shared, ApiError::SignInExpired { .. }) => {
-                Some(SignInProblem::SharedRetired)
-            }
+        let message = format!("Personal app authorization failed: {error}");
+        let problem = match &error {
             // Development Mode lets in only the accounts the app's owner
             // allows, and none while the owner has no Premium.
-            (ApiSource::Personal, error) if error.status() == Some(403) => {
-                Some(SignInProblem::AccountNotAllowed)
-            }
-            (ApiSource::Personal, ApiError::SignInExpired { .. }) => Some(SignInProblem::Expired),
+            error if error.status() == Some(403) => Some(SignInProblem::AccountNotAllowed),
+            ApiError::SignInExpired => Some(SignInProblem::Expired),
             _ => None,
         };
-        if !other_ready {
-            self.signed_in = false;
-            self.emit(Event::Auth(match problem {
-                Some(problem) => AuthStatus::Refused(problem),
-                None => AuthStatus::Failed(message.clone()),
-            }));
-            if problem.is_some() {
-                return;
-            }
+        self.signed_in = false;
+        self.emit(Event::Auth(match problem {
+            Some(problem) => AuthStatus::Refused(problem),
+            None => AuthStatus::Failed(message.clone()),
+        }));
+        if problem.is_some() {
+            return;
         }
         self.emit(Event::Error(message));
     }
 
-    fn on_web_verified(&mut self, source: ApiSource, token: crate::auth::StoredToken, user: User) {
-        if !matches!(self.api.state(source), SessionState::Authorizing)
-            || source == ApiSource::Personal
-                && self.web_client_id.as_deref() != Some(token.client_id.as_str())
+    fn on_web_verified(&mut self, token: crate::auth::StoredToken, user: User) {
+        if !matches!(self.api.state(), SessionState::Authorizing)
+            || self.web_client_id.as_deref() != Some(token.client_id.as_str())
         {
             return;
         }
-        if let Err(error) = self.api.install(source, AccountId::new(user.id.clone())) {
-            self.api.clear(source);
-            if source == ApiSource::Shared {
-                self.signed_in = false;
-                self.emit(Event::Auth(AuthStatus::Failed(error.to_string())));
-            }
-            self.emit(Event::Error(error.to_string()));
-            self.finish_authorization(source);
-            return;
-        }
-        if let Some(tokens) = self.web_tokens[web_slot(source).index()].clone() {
-            let notice = self.storage_notice(self.credentials.lease(web_slot(source)));
+        self.api.install(AccountId::new(user.id.clone()));
+        if let Some(tokens) = self.web_tokens.clone() {
+            let notice = self.storage_notice(self.credentials.lease(CredentialSlot::Personal));
             tokio::spawn(async move {
                 if let Err(error) = tokens.remember().await {
                     notice(error);
                 }
             });
         }
-        match source {
-            ApiSource::Shared => {
-                self.emit(Event::SharedGrant(true));
-                if !self.signed_in {
-                    self.signed_in = true;
-                    self.emit(Event::Auth(AuthStatus::Connected {
-                        username: user.name().to_string(),
-                    }));
-                }
-                self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(user.clone())))));
-                let premium = user.product.as_deref().map(|product| product == "premium");
-                self.on_account_checked(premium);
-            }
-            ApiSource::Personal => {
-                self.emit(Event::WebApp {
-                    client_id: Some(token.client_id),
-                });
-                if !self.signed_in {
-                    self.signed_in = true;
-                    self.emit(Event::Auth(AuthStatus::Connected {
-                        username: user.name().to_string(),
-                    }));
-                    self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(user.clone())))));
-                    let premium = user.product.as_deref().map(|product| product == "premium");
-                    self.on_account_checked(premium);
-                }
-            }
+        self.emit(Event::WebApp {
+            client_id: Some(token.client_id),
+        });
+        if !self.signed_in {
+            self.signed_in = true;
+            self.emit(Event::Auth(AuthStatus::Connected {
+                username: user.name().to_string(),
+            }));
+            self.emit(Event::Api(Box::new(ApiResponse::Me(Ok(user.clone())))));
+            let premium = user.product.as_deref().map(|product| product == "premium");
+            self.on_account_checked(premium);
         }
-        self.finish_authorization(source);
+        self.finish_authorization();
     }
 
-    fn finish_authorization(&mut self, source: ApiSource) {
-        if self.authorizing_source != Some(source) {
+    fn finish_authorization(&mut self) {
+        if !self.authorizing_web {
             return;
         }
         self.cancel_signin = None;
-        self.authorizing_source = None;
-        if let Some(pending) = self.pending_authorization.take() {
-            self.sign_in_source(pending);
+        self.authorizing_web = false;
+        if std::mem::take(&mut self.pending_authorization) {
+            self.sign_in_web();
         }
     }
 
     fn finish_playback_authorization(&mut self, attempt: u64) {
         if self.authorization_attempt == attempt {
             self.cancel_signin = None;
-            if let Some(pending) = self.pending_authorization.take() {
-                self.sign_in_source(pending);
+            if std::mem::take(&mut self.pending_authorization) {
+                self.sign_in_web();
             }
         }
     }
 
     /// The sign-in screen's button: with the listener's own app, the only
-    /// way to sign in. Shared access takes no new sign-ins.
+    /// way to sign in.
     fn sign_in(&mut self, client_id: Option<String>) {
         let client_id = client_id
             .map(|id| id.trim().to_string())
@@ -4495,11 +4360,11 @@ impl Worker {
             // starts its sign-in.
             self.configure_personal_web_app(client_id);
         } else {
-            self.sign_in_source(ApiSource::Personal);
+            self.sign_in_web();
         }
     }
 
-    fn sign_in_source(&mut self, source: ApiSource) {
+    fn sign_in_web(&mut self) {
         let http = match self.http.client() {
             Ok(http) => http,
             Err(error) => {
@@ -4513,10 +4378,6 @@ impl Worker {
         // Signing in from the sign-in screen, rather than authorizing a
         // personal app in Settings while already signed in.
         let primary = !self.signed_in;
-        // A shared grant is only ever restored, never made.
-        if source == ApiSource::Shared {
-            return;
-        }
         let Some(client_id) = self.web_client_id.as_deref() else {
             return;
         };
@@ -4538,16 +4399,16 @@ impl Worker {
                 return;
             }
         };
-        self.credentials.invalidate(web_slot(source));
-        self.restore_pending[web_slot(source).index()] = false;
-        let lease = self.credentials.lease(web_slot(source));
+        self.credentials.invalidate(CredentialSlot::Personal);
+        self.restore_pending[CredentialSlot::Personal.index()] = false;
+        let lease = self.credentials.lease(CredentialSlot::Personal);
         self.authorization_attempt += 1;
         let attempt = self.authorization_attempt;
         let flow = crate::auth::begin(grant.clone());
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.cancel_signin = Some(cancel_tx);
-        self.authorizing_source = Some(source);
-        self.api.set_state(source, SessionState::Authorizing);
+        self.authorizing_web = true;
+        self.api.set_state(SessionState::Authorizing);
         if primary {
             self.emit(Event::Auth(AuthStatus::WaitingForBrowser {
                 url: flow.url.clone(),
@@ -4573,7 +4434,7 @@ impl Worker {
                     });
                     waker.wake();
                 }
-                let _ = commands.send(Command::SignInEnded { source, attempt });
+                let _ = commands.send(Command::SignInEnded { attempt });
                 return;
             }
             if lease.current() {
@@ -4594,7 +4455,6 @@ impl Worker {
             match result {
                 Ok(token) => {
                     let _ = commands.send(Command::WebSignedIn {
-                        source,
                         token: Box::new(token),
                         lease: lease.clone(),
                         attempt,
@@ -4609,7 +4469,7 @@ impl Worker {
                         let _ = events.send(Event::Error(format!("Sign-in failed: {message}")));
                     }
                     waker.wake();
-                    let _ = commands.send(Command::SignInEnded { source, attempt });
+                    let _ = commands.send(Command::SignInEnded { attempt });
                 }
             }
         });
@@ -4618,10 +4478,11 @@ impl Worker {
     fn configure_personal_web_app(&mut self, client_id: Option<String>) {
         let authorization_in_flight = if let Some(cancel) = self.cancel_signin.as_ref() {
             let _ = cancel.send(true);
-            self.credentials.invalidate(
-                self.authorizing_source
-                    .map_or(CredentialSlot::Playback, web_slot),
-            );
+            self.credentials.invalidate(if self.authorizing_web {
+                CredentialSlot::Personal
+            } else {
+                CredentialSlot::Playback
+            });
             true
         } else {
             false
@@ -4630,18 +4491,18 @@ impl Worker {
             self.emit(Event::Error(error.to_string()));
         }
         self.delete_stored_grant(CredentialSlot::Personal);
-        self.web_tokens[CredentialSlot::Personal.index()] = None;
+        self.web_tokens = None;
         self.web_client_id = client_id;
-        self.api.clear(ApiSource::Personal);
+        self.api.clear();
         self.emit(Event::WebApp { client_id: None });
         if self.web_client_id.is_some() {
             if authorization_in_flight {
-                self.pending_authorization = Some(ApiSource::Personal);
+                self.pending_authorization = true;
             } else {
-                self.sign_in_source(ApiSource::Personal);
+                self.sign_in_web();
             }
         } else {
-            self.pending_authorization = None;
+            self.pending_authorization = false;
         }
     }
 
@@ -4697,7 +4558,7 @@ impl Worker {
             self.emit(Event::Error(error.to_string()));
         }
         self.restore_pending = [false; 3];
-        self.web_tokens = [None, None];
+        self.web_tokens = None;
         self.playback_grant = None;
         self.pending_playback_grant = None;
         self.engine_busy = false;
@@ -4720,8 +4581,8 @@ impl Worker {
         if let Some(cancel) = self.cancel_signin.take() {
             let _ = cancel.send(true);
         }
-        self.authorizing_source = None;
-        self.pending_authorization = None;
+        self.authorizing_web = false;
+        self.pending_authorization = false;
         self.api.clear_all();
         for slot in CredentialSlot::SPOTIFY
             .into_iter()
@@ -6104,27 +5965,12 @@ impl Worker {
         if query.is_empty() {
             return;
         }
-        // Splitting moves playlists to shared access; without it, one request
-        // to the personal app asks for everything.
-        let split = self.api.personal_ready() && self.api.has_shared();
         self.emit(Event::Api(Box::new(ApiResponse::SearchStarted {
             query: query.clone(),
             serial,
-            split,
         })));
-        if split {
-            self.search_tasks
-                .push(self.dispatch(ApiRequest::SearchPlaylists {
-                    query: query.clone(),
-                    serial,
-                }));
-        }
-        let request = if split {
-            ApiRequest::SearchCatalogue { query, serial }
-        } else {
-            ApiRequest::Search { query, serial }
-        };
-        self.search_tasks.push(self.dispatch(request));
+        self.search_tasks
+            .push(self.dispatch(ApiRequest::Search { query, serial }));
     }
 
     /// Cancel requests on sign-out and report completion under their original generation.
@@ -6163,8 +6009,7 @@ impl Worker {
             None
         };
         let connect = Arc::clone(&self.connect);
-        let shared_lease = self.credentials.lease(CredentialSlot::Shared);
-        let personal_lease = self.credentials.lease(CredentialSlot::Personal);
+        let lease = self.credentials.lease(CredentialSlot::Personal);
         let background_session = Arc::clone(&self.background_session);
         let engine = self.engine.clone();
         let commands = self.commands.clone();
@@ -6175,7 +6020,7 @@ impl Worker {
                 _ = session.changed() => return,
                 result = async {
                     if let Some(soloist) = soloist && let Some(response) = soloist.dispatch(&request).await {
-                        return (response, Vec::new());
+                        return (response, false);
                     }
                     handle(&api, &made_for_you, &new_releases, &connect, engine.as_deref(), &background_session, request).await
                 } => result,
@@ -6187,8 +6032,7 @@ impl Worker {
                 home_account,
                 response: Box::new(response),
                 expired,
-                shared_lease,
-                personal_lease,
+                lease,
             });
         })
         .abort_handle()
@@ -6272,25 +6116,15 @@ fn operation_for(api: &ApiGateway, request: &ApiRequest) -> Operation {
         | ApiRequest::SavedShows { .. }
         | ApiRequest::SavedEpisodes { .. }
         | ApiRequest::SetSaved { .. } => Operation::UserData,
-        // Development Mode cannot answer membership for playlists it omits.
-        ApiRequest::Contains { uris } => {
-            if uris.iter().any(|uri| uri.starts_with("spotify:playlist:")) {
-                Operation::UnsupportedDevelopmentMode
-            } else {
-                Operation::UserData
-            }
-        }
+        ApiRequest::Contains { .. } => Operation::UserData,
         ApiRequest::MyPlaylists { .. } => Operation::PlaylistLibrary,
         ApiRequest::CreatePlaylist { .. } => Operation::PlaylistCreation,
-        ApiRequest::MadeForYou { .. } | ApiRequest::SearchPlaylists { .. } => {
-            Operation::PlaylistSearch
-        }
+        ApiRequest::MadeForYou { .. } => Operation::PlaylistSearch,
         ApiRequest::NewReleases { .. } => Operation::UserData,
         ApiRequest::NewReleaseTracks { .. } => Operation::Catalog,
         ApiRequest::HiddenSongs { .. } | ApiRequest::SetHiddenInPlaylist { .. } => {
             Operation::UserData
         }
-        ApiRequest::SearchCatalogue { .. } => Operation::CatalogSearch,
         ApiRequest::Search { .. } => Operation::PlaylistSearch,
         ApiRequest::PlaySearch { kind, .. } if kind == "playlist" => Operation::PlaylistSearch,
         ApiRequest::PlaySearch { .. } => Operation::CatalogSearch,
@@ -6312,7 +6146,6 @@ fn operation_for(api: &ApiGateway, request: &ApiRequest) -> Operation {
         }
         ApiRequest::ArtistTopTracks { .. } => Operation::ArtistTopTracks,
         ApiRequest::RelatedArtists { .. } => Operation::RelatedArtists,
-        ApiRequest::Recommendations { .. } => Operation::UnsupportedDevelopmentMode,
         ApiRequest::ArtistGenres { .. }
         | ApiRequest::StatsSong { .. }
         | ApiRequest::Artist { .. }
@@ -6354,9 +6187,6 @@ fn observe_playlists(api: &ApiGateway, response: &ApiResponse) {
                 api.observe_playlists(&playlists.items);
             }
         }
-        ApiResponse::SearchPlaylists {
-            result: Ok(page), ..
-        } => api.observe_playlists(&page.items),
         ApiResponse::PlaylistUpdated {
             id,
             result: Err(error),
@@ -6392,8 +6222,7 @@ fn observe_playlists(api: &ApiGateway, response: &ApiResponse) {
     }
 }
 
-const SHARED_MADE_FOR_YOU_TERMS: [&str; 4] =
-    ["Discover Weekly", "Release Radar", "Daily Mix", "daylist"];
+const MADE_FOR_YOU_TERMS: [&str; 4] = ["Discover Weekly", "Release Radar", "Daily Mix", "daylist"];
 const UNSUPPORTED_DJ_URI: &str = "spotify:playlist:37i9dQZF1EYkqdzj48dyYq";
 
 /// Search is an approximation, used only when Spotify's personalized Home
@@ -6561,29 +6390,29 @@ fn playback_session<'a>(
         })
 }
 
-async fn shared_made_for_you(api: &ApiGateway) -> ApiResult<Vec<Playlist>> {
+async fn searched_made_for_you(api: &ApiGateway) -> ApiResult<Vec<Playlist>> {
     let client = api.client_for(Operation::PlaylistSearch).await?;
     let _background_permit = client.background_permit().await;
     let mut playlists = Vec::new();
     let mut seen = HashSet::new();
-    for term in SHARED_MADE_FOR_YOU_TERMS {
+    for term in MADE_FOR_YOU_TERMS {
         let results = client.search(term, &["playlist"]).await?;
         let mut matching: Vec<_> = results
             .playlists
             .into_iter()
             .flat_map(|page| page.items)
-            .filter(|playlist| shared_made_for_you_match(playlist, term))
+            .filter(|playlist| made_for_you_search_match(playlist, term))
             .filter(|playlist| seen.insert(playlist.name.to_ascii_lowercase()))
             .take(6)
             .collect();
         playlists.append(&mut matching);
     }
-    log::debug!("Spotify route operation=MadeForYou source=shared-fallback");
+    log::debug!("Spotify route operation=MadeForYou source=search-fallback");
     Ok(playlists)
 }
 
 /// Accepts only Spotify-owned fallback matches with supported playlist URIs.
-fn shared_made_for_you_match(playlist: &Playlist, term: &str) -> bool {
+fn made_for_you_search_match(playlist: &Playlist, term: &str) -> bool {
     let name = playlist.name.trim();
     let matches_name = name.eq_ignore_ascii_case(term)
         || (term == "Daily Mix"
@@ -6595,35 +6424,28 @@ fn shared_made_for_you_match(playlist: &Playlist, term: &str) -> bool {
         && playlist.owner.id.as_deref() == Some("spotify")
 }
 
-/// Searches through the shared app only when the playback-session read fails.
-async fn with_shared_made_for_you_fallback<F, Fut>(
+/// Searches through the Web API only when the playback-session read fails.
+async fn with_made_for_you_search_fallback<F, Fut>(
     session_result: ApiResult<Vec<Playlist>>,
     fallback: F,
-) -> (ApiResult<Vec<Playlist>>, bool, Vec<ApiSource>)
+) -> (ApiResult<Vec<Playlist>>, bool, bool)
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ApiResult<Vec<Playlist>>>,
 {
     match session_result {
-        Ok(playlists) => (Ok(playlists), true, Vec::new()),
+        Ok(playlists) => (Ok(playlists), true, false),
         Err(error) => {
-            let mut expired = Vec::new();
-            if let ApiError::SignInExpired { api_source } = &error {
-                expired.push(*api_source);
-            }
-            log::warn!("Made for you session read failed; trying shared search fallback: {error}");
+            let mut expired = matches!(error, ApiError::SignInExpired);
+            log::warn!("Made for you session read failed; trying playlist search: {error}");
             let result = fallback().await;
-            if let Err(ApiError::SignInExpired { api_source }) = &result
-                && !expired.contains(api_source)
-            {
-                expired.push(*api_source);
-            }
+            expired |= matches!(result, Err(ApiError::SignInExpired));
             (result, false, expired)
         }
     }
 }
 
-/// Tries the session Home route before the shared fallback and routes other API work.
+/// Tries the session Home route before the search fallback and routes other API work.
 /// A device the Web API refuses ("Restriction violated") without having said it
 /// was restricted, as Soloist and some speakers are, is remembered as one, and the
 /// command goes again over the Connect state service, as Spotify's own apps send it.
@@ -6635,7 +6457,7 @@ async fn handle(
     engine: Option<&Engine>,
     background_session: &tokio::sync::Semaphore,
     request: ApiRequest,
-) -> (ApiResponse, Vec<ApiSource>) {
+) -> (ApiResponse, bool) {
     let device = refusable_device(&request);
     let again = device.is_some().then(|| request.clone());
     let (response, expired) = handle_once(
@@ -6718,7 +6540,7 @@ async fn handle_once(
     engine: Option<&Engine>,
     background_session: &tokio::sync::Semaphore,
     request: ApiRequest,
-) -> (ApiResponse, Vec<ApiSource>) {
+) -> (ApiResponse, bool) {
     let resource_check = api.validate_resources(request.spotify_resources());
     if let ApiRequest::MadeForYou { generation, force } = request {
         let shelves = match engine
@@ -6748,8 +6570,8 @@ async fn handle_once(
             Err(error) => (Err(error.clone()), Err(error)),
         };
         let (result, personalized, expired) =
-            with_shared_made_for_you_fallback(session_result, || async {
-                shared_made_for_you(api).await
+            with_made_for_you_search_fallback(session_result, || async {
+                searched_made_for_you(api).await
             })
             .await;
         return (
@@ -6765,31 +6587,18 @@ async fn handle_once(
     let session_engine =
         engine.filter(|engine| same_account(&engine.session().username(), api.account().as_ref()));
     if let ApiRequest::NewReleases { generation } = request {
-        let mut expired = Vec::new();
-        let result =
-            match read_new_releases(api, new_releases, session_engine, background_session).await {
-                Err(ApiError::SignInExpired { api_source }) => {
-                    expired.push(api_source);
-                    Err(ApiError::SignInExpired { api_source })
-                }
-                result => result,
-            };
+        let result = read_new_releases(api, new_releases, session_engine, background_session).await;
+        let expired = matches!(result, Err(ApiError::SignInExpired));
         return (ApiResponse::NewReleases { generation, result }, expired);
     }
     if let ApiRequest::NewReleaseTracks { albums, generation } = request {
-        let mut expired = Vec::new();
-        let result = match match resource_check {
+        let result = match resource_check {
             Ok(()) => {
                 read_new_release_tracks(api, session_engine, background_session, &albums).await
             }
             Err(error) => Err(error),
-        } {
-            Err(ApiError::SignInExpired { api_source }) => {
-                expired.push(api_source);
-                Err(ApiError::SignInExpired { api_source })
-            }
-            result => result,
         };
+        let expired = matches!(result, Err(ApiError::SignInExpired));
         return (
             ApiResponse::NewReleaseTracks { generation, result },
             expired,
@@ -6805,7 +6614,7 @@ async fn handle_once(
             }
             Err(error) => Err(error),
         };
-        return (ApiResponse::HiddenSongs { generation, result }, Vec::new());
+        return (ApiResponse::HiddenSongs { generation, result }, false);
     }
     if let ApiRequest::SetHiddenInPlaylist {
         playlist_uri,
@@ -6832,7 +6641,7 @@ async fn handle_once(
                 hidden,
                 result,
             },
-            Vec::new(),
+            false,
         );
     }
     let operation = operation_for(api, &request);
@@ -6840,7 +6649,7 @@ async fn handle_once(
     // its HTTP client, so the engine's presence is the only liveness test;
     // a read the session truly cannot make falls back to the Web API below.
     if resource_check.is_ok()
-        && (api.session_serves(operation) || library_over_session(api, operation).await)
+        && api.session_serves(operation)
         && let Some(engine) = engine
             .filter(|engine| same_account(&engine.session().username(), api.account().as_ref()))
     {
@@ -6856,7 +6665,7 @@ async fn handle_once(
         if let Some(response) = response {
             log::debug!("Spotify route operation={operation:?} source=session");
             observe_playlists(api, &response);
-            return (response, Vec::new());
+            return (response, false);
         }
     }
     if let Some(engine) =
@@ -6865,7 +6674,7 @@ async fn handle_once(
         && let Some(response) = over_connect(engine, connect, &request).await
     {
         log::debug!("Spotify route operation={operation:?} source=connect");
-        return (response, Vec::new());
+        return (response, false);
     }
     let selected = match resource_check {
         Ok(()) => api.client_for(operation).await,
@@ -6879,15 +6688,15 @@ async fn handle_once(
     } else {
         None
     };
-    let expired = std::cell::Cell::new(None);
+    let expired = std::cell::Cell::new(false);
     macro_rules! routed {
         ($method:ident($($argument:expr),* $(,)?)) => {{
             let result = match &selected {
                 Ok(client) => client.$method($($argument),*).await,
                 Err(error) => Err(error.clone()),
             };
-            if let Err(ApiError::SignInExpired { api_source }) = &result {
-                expired.set(Some(*api_source));
+            if matches!(result, Err(ApiError::SignInExpired)) {
+                expired.set(true);
             }
             result
         }};
@@ -6934,14 +6743,6 @@ async fn handle_once(
         ApiRequest::TopArtists { generation } => ApiResponse::TopArtists {
             generation,
             result: routed!(top_artists("medium_term", 20)).map(|page| page.items),
-        },
-        ApiRequest::Recommendations {
-            seed_tracks,
-            seed_artists,
-            generation,
-        } => ApiResponse::Recommendations {
-            generation,
-            result: routed!(recommendations(&seed_tracks, &seed_artists, 20)),
         },
         ApiRequest::MadeForYou { .. }
         | ApiRequest::NewReleases { .. }
@@ -7113,14 +6914,6 @@ async fn handle_once(
             query,
             serial,
         },
-        ApiRequest::SearchCatalogue { query, serial } => ApiResponse::Search {
-            result: routed!(search(
-                &query,
-                &["track", "artist", "album", "show", "episode"]
-            )),
-            query,
-            serial,
-        },
         ApiRequest::PlaySearch {
             kind,
             query,
@@ -7147,12 +6940,6 @@ async fn handle_once(
                         .map(|t| t.uri),
                 }
             }),
-            query,
-            serial,
-        },
-        ApiRequest::SearchPlaylists { query, serial } => ApiResponse::SearchPlaylists {
-            result: routed!(search(&query, &["playlist"]))
-                .map(|results| results.playlists.unwrap_or_default()),
             query,
             serial,
         },
@@ -7236,8 +7023,8 @@ async fn handle_once(
                     // an exhausted quota or a lost sign-in would answer the
                     // same for every show still to come, so stop the rest.
                     Err(error) => {
-                        if let ApiError::SignInExpired { api_source } = &error {
-                            expired.set(Some(*api_source));
+                        if matches!(error, ApiError::SignInExpired) {
+                            expired.set(true);
                         }
                         let stop = !matches!(error, ApiError::Status { .. } | ApiError::Decode(_));
                         failure.get_or_insert(error);
@@ -7330,8 +7117,8 @@ async fn handle_once(
                 Ok(client) => client.add_many_to_queue(&uris, device_id.as_deref()).await,
                 Err(error) => (0, Err(error.clone())),
             };
-            if let Err(ApiError::SignInExpired { api_source }) = &result {
-                expired.set(Some(*api_source));
+            if matches!(result, Err(ApiError::SignInExpired)) {
+                expired.set(true);
             }
             ApiResponse::QueueBatchAdded {
                 request,
@@ -7341,7 +7128,7 @@ async fn handle_once(
         }
     };
     observe_playlists(api, &response);
-    (response, expired.get().into_iter().collect())
+    (response, expired.get())
 }
 
 /// Player commands for a device the Web API refuses (a Sonos, say) go over
@@ -7456,15 +7243,6 @@ fn same_account(username: &str, account: Option<&AccountId>) -> bool {
 /// what the Web API's own requests get. A stalled line otherwise waits on
 /// the operating system, which is far longer than a page should spin.
 const SESSION_READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Whether the playlist library is read from the playback session's
-/// rootlist: when the shared app, which lists it with every field, cannot
-/// answer now, because it is still verifying sign-in or waiting out a rate
-/// limit (#698, #816). A personal app lists only part of it, leaving out
-/// Spotify's own playlists, so it is no substitute.
-async fn library_over_session(api: &ApiGateway, operation: Operation) -> bool {
-    operation == Operation::PlaylistLibrary && !api.shared_available().await
-}
 
 /// Answers a supported read over the streaming session. `None` when the
 /// session could not, leaving the request to the Web API.
@@ -8842,10 +8620,7 @@ mod authorization_tests {
     #[test]
     fn playlist_cache_store_does_not_hold_up_the_command_loop() {
         let (runtime, mut worker, events) = worker("playlist-cache-command-loop");
-        worker
-            .api
-            .install(ApiSource::Shared, AccountId::new("alice"))
-            .unwrap();
+        worker.api.install(AccountId::new("alice"));
         let path = worker
             .dirs
             .account_playlist_cache_dir("alice")
@@ -8897,10 +8672,7 @@ mod authorization_tests {
     #[test]
     fn signing_out_removes_the_account_caches_after_pending_writes() {
         let (runtime, mut worker, _events) = worker("sign-out-purges-caches");
-        worker
-            .api
-            .install(ApiSource::Shared, AccountId::new("alice"))
-            .unwrap();
+        worker.api.install(AccountId::new("alice"));
         let root = worker.dirs.cache.parent().unwrap().to_path_buf();
         let others = [
             worker.dirs.library_cache_file("alice"),
@@ -8952,10 +8724,7 @@ mod authorization_tests {
     #[test]
     fn a_sign_in_right_after_sign_out_keeps_its_caches() {
         let (runtime, mut worker, events) = worker("sign-out-then-sign-in");
-        worker
-            .api
-            .install(ApiSource::Shared, AccountId::new("alice"))
-            .unwrap();
+        worker.api.install(AccountId::new("alice"));
         let api = worker.api.clone();
         let root = worker.dirs.cache.parent().unwrap().to_path_buf();
         let theirs = [
@@ -8997,8 +8766,7 @@ mod authorization_tests {
                 Err(_) => break false,
             }
         };
-        api.install(ApiSource::Shared, AccountId::new("carol"))
-            .unwrap();
+        api.install(AccountId::new("carol"));
         commands
             .send(Command::StoreLibraryCache(
                 crate::account_cache::Cache::new("carol".into(), Vec::new()),
@@ -9032,10 +8800,7 @@ mod authorization_tests {
     #[test]
     fn playlist_cache_writer_rejects_excess_snapshots_without_blocking_commands() {
         let (runtime, mut worker, events) = worker("playlist-cache-bounded-writes");
-        worker
-            .api
-            .install(ApiSource::Shared, AccountId::new("alice"))
-            .unwrap();
+        worker.api.install(AccountId::new("alice"));
         let path = worker
             .dirs
             .account_playlist_cache_dir("alice")
@@ -9409,27 +9174,22 @@ mod authorization_tests {
     fn expired_grants_are_forgotten_and_a_new_sign_in_completes_without_restart() {
         let (runtime, mut worker, events) = worker("expired-then-sign-in");
         runtime.block_on(async {
-            verify(&mut worker, ApiSource::Shared, "alice");
-            let old = worker.credentials.lease(CredentialSlot::Shared);
+            verify(&mut worker, "alice");
+            let old = worker.credentials.lease(CredentialSlot::Personal);
             let grant = StoredGrant::Web(crate::auth::StoredToken {
-                client_id: "dummy-shared-client".into(),
+                client_id: "personal".into(),
                 access_token: "dummy-expired-access".into(),
                 refresh_token: "dummy-rejected-refresh".into(),
                 ..Default::default()
             });
             old.save(grant).await.unwrap();
-            worker.on_web_verification_failed(
-                ApiSource::Shared,
-                ApiError::SignInExpired {
-                    api_source: ApiSource::Shared,
-                },
-            );
+            worker.on_web_verification_failed(ApiError::SignInExpired);
             assert!(!old.current());
             assert!(!worker.signed_in);
             assert!(
                 worker
                     .credentials
-                    .lease(CredentialSlot::Shared)
+                    .lease(CredentialSlot::Personal)
                     .load()
                     .await
                     .unwrap()
@@ -9437,7 +9197,7 @@ mod authorization_tests {
                     .is_none()
             );
             let _ = events.try_iter().collect::<Vec<_>>();
-            verify(&mut worker, ApiSource::Shared, "alice");
+            verify(&mut worker, "alice");
             assert!(worker.signed_in);
             assert!(
                 events
@@ -9447,42 +9207,23 @@ mod authorization_tests {
         });
     }
 
-    /// Spotify refusing the shared grant of a listener who also has a
-    /// personal app leaves them signed in with it; refusing the personal
-    /// app's grant too, the last one, signs them out.
+    /// Spotify refusing the personal app's grant signs the listener out
+    /// and says it expired.
     #[test]
-    fn a_refused_shared_grant_leaves_the_personal_app_signed_in() {
-        let (runtime, mut worker, events) = worker("refused-shared-keeps-personal");
+    fn a_refused_grant_signs_out_and_says_it_expired() {
+        let (runtime, mut worker, events) = worker("refused-grant-signs-out");
         let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Shared, "alice");
-        verify(&mut worker, ApiSource::Personal, "alice");
+        verify(&mut worker, "alice");
         let _ = events.try_iter().collect::<Vec<_>>();
-        let finished = |worker: &Worker, expired: ApiSource| Command::ApiFinished {
-            generation: *worker.session.borrow(),
-            home_account: None,
-            response: Box::new(ApiResponse::Me(Err(ApiError::SignInExpired {
-                api_source: expired,
-            }))),
-            expired: vec![expired],
-            shared_lease: worker.credentials.lease(CredentialSlot::Shared),
-            personal_lease: worker.credentials.lease(CredentialSlot::Personal),
-        };
-        let (commands, receiver) = mpsc::unbounded_channel();
-        commands.send(finished(&worker, ApiSource::Shared)).unwrap();
-        commands.send(Command::Shutdown).unwrap();
-        runtime.block_on(worker.run(receiver));
-        assert!(worker.signed_in);
-        assert!(!worker.api.has_shared());
-        assert!(worker.api.personal_ready());
-        assert!(
-            !events
-                .try_iter()
-                .any(|event| matches!(event, Event::Auth(AuthStatus::Failed(_))))
-        );
-
         let (commands, receiver) = mpsc::unbounded_channel();
         commands
-            .send(finished(&worker, ApiSource::Personal))
+            .send(Command::ApiFinished {
+                generation: *worker.session.borrow(),
+                home_account: None,
+                response: Box::new(ApiResponse::Me(Err(ApiError::SignInExpired))),
+                expired: true,
+                lease: worker.credentials.lease(CredentialSlot::Personal),
+            })
             .unwrap();
         commands.send(Command::Shutdown).unwrap();
         runtime.block_on(worker.run(receiver));
@@ -9495,8 +9236,7 @@ mod authorization_tests {
 
     /// The sign-in screen's button signs in with the Client ID typed there,
     /// and its problems show on that screen rather than as a toast behind
-    /// it. What cannot be a Client ID never reaches the browser, and shared
-    /// access takes no new sign-ins.
+    /// it. What cannot be a Client ID never reaches the browser.
     #[test]
     fn the_sign_in_screen_signs_in_with_the_listeners_own_app() {
         let _turn = WEB_PORT.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -9518,13 +9258,6 @@ mod authorization_tests {
             assert_eq!(worker.authorization_attempt, 0);
         }
 
-        worker.sign_in_source(ApiSource::Shared);
-        assert!(worker.cancel_signin.is_none());
-        assert_eq!(
-            worker.api.state(ApiSource::Shared),
-            SessionState::Unavailable
-        );
-
         let id = "0123456789abcdef0123456789abcdef";
         worker.sign_in(Some(format!(" {id} ")));
         assert_eq!(worker.web_client_id.as_deref(), Some(id));
@@ -9537,10 +9270,6 @@ mod authorization_tests {
                 .iter()
                 .any(|event| matches!(event, Event::Error(_)))
         );
-        assert_eq!(
-            worker.api.state(ApiSource::Shared),
-            SessionState::Unavailable
-        );
     }
 
     /// Choosing another app in Settings while it is the only grant, and
@@ -9550,14 +9279,13 @@ mod authorization_tests {
     fn an_unfinished_switch_of_the_only_app_returns_to_sign_in() {
         let (runtime, mut worker, events) = worker("unfinished-switch");
         let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Personal, "alice");
-        worker.api.clear(ApiSource::Personal);
-        worker.authorizing_source = Some(ApiSource::Personal);
+        verify(&mut worker, "alice");
+        worker.api.clear();
+        worker.authorizing_web = true;
         let _ = events.try_iter().collect::<Vec<_>>();
         let (commands, receiver) = mpsc::unbounded_channel();
         commands
             .send(Command::SignInEnded {
-                source: ApiSource::Personal,
                 attempt: worker.authorization_attempt,
             })
             .unwrap();
@@ -9571,84 +9299,54 @@ mod authorization_tests {
         );
     }
 
-    /// Spotify refusing the shared grant with nothing else signed in sends
-    /// the listener to set up their own app, and says why; a personal app
-    /// that does not let the account in says that instead.
+    /// A personal app that does not let the account in says so on the
+    /// sign-in screen, rather than as an error behind it.
     #[test]
     fn refusals_say_what_to_do() {
         let (runtime, mut worker, events) = worker("refusals");
         let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Shared, "alice");
-        worker.on_web_verification_failed(
-            ApiSource::Shared,
-            ApiError::SignInExpired {
-                api_source: ApiSource::Shared,
-            },
-        );
+        worker.api.set_state(SessionState::Authorizing);
+        worker.on_web_verification_failed(ApiError::Status {
+            status: 403,
+            message: "Check settings on developer.spotify.com/dashboard".into(),
+        });
         let received: Vec<_> = events.try_iter().collect();
         assert!(received.iter().any(|event| matches!(
             event,
-            Event::Auth(AuthStatus::Refused(SignInProblem::SharedRetired))
+            Event::Auth(AuthStatus::Refused(SignInProblem::AccountNotAllowed))
         )));
-        assert!(
-            received
-                .iter()
-                .any(|event| matches!(event, Event::SharedGrant(false)))
-        );
         assert!(
             !received
                 .iter()
                 .any(|event| matches!(event, Event::Error(_)))
         );
-
-        worker
-            .api
-            .set_state(ApiSource::Personal, SessionState::Authorizing);
-        worker.on_web_verification_failed(
-            ApiSource::Personal,
-            ApiError::Status {
-                status: 403,
-                message: "Check settings on developer.spotify.com/dashboard".into(),
-            },
-        );
-        assert!(events.try_iter().any(|event| matches!(
-            event,
-            Event::Auth(AuthStatus::Refused(SignInProblem::AccountNotAllowed))
-        )));
     }
 
     #[test]
     fn old_api_and_verification_errors_cannot_sign_out_a_new_session() {
         let (runtime, mut worker, events) = worker("old-api-after-sign-in");
         let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Shared, "alice");
+        verify(&mut worker, "alice");
         let generation = *worker.session.borrow();
-        let shared = worker.credentials.lease(CredentialSlot::Shared);
         let personal = worker.credentials.lease(CredentialSlot::Personal);
         worker.sign_out();
-        verify(&mut worker, ApiSource::Shared, "bob");
+        verify(&mut worker, "bob");
         let _ = events.try_iter().collect::<Vec<_>>();
         let (commands, receiver) = mpsc::unbounded_channel();
         commands
             .send(Command::ApiFinished {
                 generation,
                 home_account: None,
-                response: Box::new(ApiResponse::Me(Err(ApiError::SignInExpired {
-                    api_source: ApiSource::Shared,
-                }))),
-                expired: vec![ApiSource::Shared],
-                shared_lease: shared.clone(),
-                personal_lease: personal,
+                response: Box::new(ApiResponse::Me(Err(ApiError::SignInExpired))),
+                expired: true,
+                lease: personal.clone(),
             })
             .unwrap();
         commands
             .send(Command::WebVerificationFailed {
-                source: ApiSource::Shared,
-                lease: shared,
+                lease: personal,
                 attempt: 0,
-                error: ApiError::SignInExpired {
-                    api_source: ApiSource::Shared,
-                },
+                error: ApiError::SignInExpired,
             })
             .unwrap();
         commands.send(Command::Shutdown).unwrap();
@@ -9690,7 +9388,7 @@ mod authorization_tests {
     fn offline_prerelease_without_playback_credentials_reports_authorization_before_reconnect() {
         let (runtime, mut worker, events) = worker("prerelease-offline-no-grant");
         let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Shared, "alice");
+        verify(&mut worker, "alice");
         let uri = "spotify:prerelease:0kRaNkRxpO16BjxJU0IQAL";
         let (commands, receiver) = mpsc::unbounded_channel();
         commands.send(Command::NetworkStatus(false)).unwrap();
@@ -9728,7 +9426,7 @@ mod authorization_tests {
     fn prerelease_waits_for_network_without_losing_the_pending_page() {
         let (runtime, mut worker, events) = worker("prerelease-offline");
         let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Shared, "alice");
+        verify(&mut worker, "alice");
         worker.playback_grant = Some(Credentials::with_password("alice", "grant"));
         worker.network_reachable = false;
         worker.prerelease_waiting = Some(("spotify:prerelease:0kRaNkRxpO16BjxJU0IQAL".into(), 5));
@@ -9747,7 +9445,7 @@ mod authorization_tests {
     fn prerelease_waits_with_fresh_pending_credentials_while_offline() {
         let (runtime, mut worker, events) = worker("prerelease-pending-offline");
         let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Shared, "alice");
+        verify(&mut worker, "alice");
         worker.pending_playback_grant = Some(Credentials::with_password("alice", "fresh-grant"));
         worker.network_reachable = false;
         worker.prerelease_waiting = Some(("spotify:prerelease:0kRaNkRxpO16BjxJU0IQAL".into(), 7));
@@ -9766,7 +9464,7 @@ mod authorization_tests {
     fn terminal_playback_failure_finishes_a_queued_prerelease() {
         let (runtime, mut worker, events) = worker("prerelease-terminal-error");
         let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Shared, "alice");
+        verify(&mut worker, "alice");
         worker.prerelease_waiting = Some(("spotify:prerelease:0kRaNkRxpO16BjxJU0IQAL".into(), 6));
         worker.on_engine_connected(
             worker.album_type_lookup.session_generation,
@@ -9785,14 +9483,13 @@ mod authorization_tests {
         )));
     }
 
-    /// Successful fallback cards still revoke the expired personal grant on the command loop.
+    /// A fallback answer still shows when it expires the grant, which the
+    /// command loop then revokes.
     #[test]
-    fn successful_home_fallback_clears_only_the_expired_personal_grant() {
+    fn a_fallback_answer_still_shows_when_it_expires_the_grant() {
         let (runtime, mut worker, events) = worker("home-fallback-expiration");
         let _entered = runtime.enter();
-        for source in [ApiSource::Shared, ApiSource::Personal] {
-            worker.api.install(source, AccountId::new("alice")).unwrap();
-        }
+        worker.api.install(AccountId::new("alice"));
         let personal_lease = worker.credentials.lease(CredentialSlot::Personal);
         let (commands, receiver) = mpsc::unbounded_channel();
         commands
@@ -9805,16 +9502,15 @@ mod authorization_tests {
                     result: Ok(Vec::new()),
                     top_mixes: Err(ApiError::RateLimited),
                 }),
-                expired: vec![ApiSource::Personal],
-                shared_lease: worker.credentials.lease(CredentialSlot::Shared),
-                personal_lease: personal_lease.clone(),
+                expired: true,
+                lease: personal_lease.clone(),
             })
             .unwrap();
         commands.send(Command::Shutdown).unwrap();
         runtime.block_on(worker.run(receiver));
         assert!(!personal_lease.current());
-        assert!(!worker.api.personal_ready());
-        assert_eq!(worker.api.account(), Some(AccountId::new("alice")));
+        assert!(!worker.api.ready());
+        assert!(!worker.signed_in);
         assert!(events.try_iter().any(|event| matches!(
             event, Event::Api(response) if matches!(response.as_ref(),
                 ApiResponse::MadeForYou { personalized: false, result: Ok(_), .. })
@@ -9827,20 +9523,13 @@ mod authorization_tests {
         for replace_account in [false, true] {
             let (runtime, mut worker, events) = worker("late-home-reauthorization");
             let _entered = runtime.enter();
-            worker
-                .api
-                .install(ApiSource::Shared, AccountId::new("alice"))
-                .unwrap();
-            let shared_lease = worker.credentials.lease(CredentialSlot::Shared);
-            let personal_lease = worker.credentials.lease(CredentialSlot::Personal);
+            worker.api.install(AccountId::new("alice"));
+            let lease = worker.credentials.lease(CredentialSlot::Personal);
             if replace_account {
-                worker.api.clear(ApiSource::Shared);
-                worker
-                    .api
-                    .install(ApiSource::Shared, AccountId::new("bob"))
-                    .unwrap();
+                worker.api.clear();
+                worker.api.install(AccountId::new("bob"));
             } else {
-                worker.credentials.invalidate(CredentialSlot::Shared);
+                worker.credentials.invalidate(CredentialSlot::Personal);
             }
             let (commands, receiver) = mpsc::unbounded_channel();
             commands
@@ -9856,9 +9545,8 @@ mod authorization_tests {
                         }]),
                         top_mixes: Ok(Vec::new()),
                     }),
-                    expired: Vec::new(),
-                    shared_lease,
-                    personal_lease,
+                    expired: false,
+                    lease,
                 })
                 .unwrap();
             commands.send(Command::Shutdown).unwrap();
@@ -9876,10 +9564,7 @@ mod authorization_tests {
     fn home_answers_record_top_mix_ownership() {
         let (runtime, mut worker, events) = worker("home-top-mixes-access");
         let _entered = runtime.enter();
-        worker
-            .api
-            .install(ApiSource::Shared, AccountId::new("alice"))
-            .unwrap();
+        worker.api.install(AccountId::new("alice"));
         let mix = Playlist {
             id: "mix".into(),
             owner: Owner {
@@ -9899,9 +9584,8 @@ mod authorization_tests {
                     result: Ok(Vec::new()),
                     top_mixes: Ok(vec![mix]),
                 }),
-                expired: Vec::new(),
-                shared_lease: worker.credentials.lease(CredentialSlot::Shared),
-                personal_lease: worker.credentials.lease(CredentialSlot::Personal),
+                expired: false,
+                lease: worker.credentials.lease(CredentialSlot::Personal),
             })
             .unwrap();
         commands.send(Command::Shutdown).unwrap();
@@ -9973,7 +9657,7 @@ mod authorization_tests {
         let _occupied =
             std::net::TcpListener::bind(("127.0.0.1", crate::auth::WEB_REDIRECT_PORT)).unwrap();
         for _ in 0..2 {
-            worker.sign_in_source(ApiSource::Personal);
+            worker.sign_in_web();
             let received: Vec<_> = events.try_iter().collect();
             assert!(received.iter().any(|event| matches!(event,
                 Event::Auth(AuthStatus::Failed(message)) if message.contains("8989")
@@ -9985,7 +9669,7 @@ mod authorization_tests {
                 ))
             );
             assert!(worker.cancel_signin.is_none());
-            assert!(worker.authorizing_source.is_none());
+            assert!(!worker.authorizing_web);
             assert_eq!(worker.authorization_attempt, 0);
         }
     }
@@ -10009,7 +9693,7 @@ mod authorization_tests {
     fn failed_engine_connection_retries_with_the_saved_grant() {
         let (runtime, mut worker, events) = worker("engine-retry");
         let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Shared, "alice");
+        verify(&mut worker, "alice");
         worker.playback_grant = Some(Credentials::with_password("alice", "dummy-grant"));
         let session = worker.album_type_lookup.session_generation;
         let reset = "Couldn't reach Spotify: connection reset";
@@ -10049,7 +9733,7 @@ mod authorization_tests {
     fn rejected_grant_and_offline_failures_are_not_retried() {
         let (runtime, mut worker, events) = worker("engine-retry-rejected");
         let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Shared, "alice");
+        verify(&mut worker, "alice");
         worker.playback_grant = Some(Credentials::with_password("alice", "dummy-grant"));
         let session = worker.album_type_lookup.session_generation;
 
@@ -10081,7 +9765,7 @@ mod authorization_tests {
     fn set_up_playback_reconnects_with_the_saved_grant_first() {
         let (runtime, mut worker, events) = worker("set-up-with-saved-grant");
         let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Shared, "alice");
+        verify(&mut worker, "alice");
         worker.playback_grant = Some(Credentials::with_password("alice", "dummy-grant"));
         let lease = worker.credentials.lease(CredentialSlot::Playback);
         let attempt = worker.authorization_attempt;
@@ -10131,7 +9815,7 @@ mod authorization_tests {
     fn set_up_playback_during_a_quiet_retry_shows_it() {
         let (runtime, mut worker, events) = worker("set-up-during-retry");
         let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Shared, "alice");
+        verify(&mut worker, "alice");
         worker.playback_grant = Some(Credentials::with_password("alice", "dummy-grant"));
         worker.engine_retry_quiet = true;
         worker.connect_engine(Credentials::with_password("alice", "dummy-grant"));
@@ -10157,7 +9841,7 @@ mod authorization_tests {
         let _port = PLAYBACK_PORT.lock().unwrap_or_else(|p| p.into_inner());
         let (runtime, mut worker, events) = worker("occupied-playback-port");
         let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Shared, "alice");
+        verify(&mut worker, "alice");
         let saved = worker.credentials.lease(CredentialSlot::Playback);
         runtime
             .block_on(saved.save(StoredGrant::Playback(Credentials::with_password(
@@ -10292,15 +9976,11 @@ mod authorization_tests {
 
     #[test]
     fn old_protected_web_grants_wait_for_cover_consent_without_erasing_credentials() {
-        for slot in [CredentialSlot::Shared, CredentialSlot::Personal] {
+        for slot in [CredentialSlot::Personal] {
             let (runtime, mut worker, events) = worker("cover-consent");
             let lease = worker.credentials.lease(slot);
             let token = crate::auth::StoredToken {
-                client_id: if slot == CredentialSlot::Shared {
-                    "dummy-shared-client".into()
-                } else {
-                    "personal".into()
-                },
+                client_id: "personal".into(),
                 access_token: "dummy-access".into(),
                 refresh_token: "dummy-refresh".into(),
                 expires_at: u64::MAX,
@@ -10318,17 +9998,12 @@ mod authorization_tests {
             let loaded = runtime.block_on(lease.load());
             worker.on_credentials_restored(slot, lease.clone(), loaded);
             assert!(!worker.restore_pending[slot.index()]);
-            assert!(worker.web_tokens[slot.index()].is_none());
+            assert!(worker.web_tokens.is_none());
             assert!(!worker.signed_in);
             let emitted: Vec<_> = events.try_iter().collect();
-            // A shared grant cannot be renewed, so it points at the
-            // listener's own app; a personal app is renewed by signing in
-            // with it, or in Settings (#634).
-            let advice = if slot == CredentialSlot::Shared {
-                "Sign in with your own Spotify app."
-            } else {
-                "with Sign in or in Settings, under Account."
-            };
+            // A personal app is renewed by signing in with it, or in
+            // Settings (#634).
+            let advice = "with Sign in or in Settings, under Account.";
             assert!(emitted.iter().any(|event| matches!(event,
                 Event::Error(message)
                     if message.contains("permissions changed") && message.ends_with(advice))));
@@ -10343,15 +10018,53 @@ mod authorization_tests {
         }
     }
 
+    /// A grant saved before 0.14.2 through the app Siphon used to share is
+    /// deleted when it is restored, and never signs anyone in.
+    #[test]
+    fn a_grant_saved_through_the_retired_shared_app_is_deleted_at_start() {
+        let (runtime, mut worker, events) = worker("retired-shared-grant");
+        let _entered = runtime.enter();
+        let lease = worker.credentials.lease(CredentialSlot::Shared);
+        let token = crate::auth::StoredToken {
+            client_id: "dummy-shared-client".into(),
+            access_token: "dummy-access".into(),
+            refresh_token: "dummy-refresh".into(),
+            expires_at: u64::MAX,
+            scope: crate::auth::WEB_SCOPES.join(" "),
+        };
+        runtime
+            .block_on(lease.save(StoredGrant::Web(token)))
+            .unwrap();
+        worker.restore_pending[CredentialSlot::Shared.index()] = true;
+        let loaded = runtime.block_on(lease.load());
+        worker.on_credentials_restored(CredentialSlot::Shared, lease, loaded);
+        assert!(!worker.restore_pending[CredentialSlot::Shared.index()]);
+        assert!(
+            runtime
+                .block_on(worker.credentials.lease(CredentialSlot::Shared).load())
+                .unwrap()
+                .grant
+                .is_none()
+        );
+        assert!(!worker.signed_in);
+        assert!(worker.web_tokens.is_none());
+        assert!(
+            !events
+                .try_iter()
+                .any(|event| matches!(event, Event::Auth(AuthStatus::Connecting)))
+        );
+        let _ = std::fs::remove_dir_all(worker.dirs.state.parent().unwrap());
+    }
+
     #[test]
     fn signout_rejects_late_restore_browser_verification_and_engine_results() {
         let (runtime, mut worker, events) = worker("late-authorization-results");
-        let shared = worker.credentials.lease(CredentialSlot::Shared);
+        let personal = worker.credentials.lease(CredentialSlot::Personal);
         let playback = worker.credentials.lease(CredentialSlot::Playback);
         let attempt = worker.authorization_attempt;
         let album_type_session = worker.album_type_lookup.session_generation;
         let token = crate::auth::StoredToken {
-            client_id: "dummy-shared-client".into(),
+            client_id: "personal".into(),
             access_token: "dummy-access".into(),
             refresh_token: "dummy-refresh".into(),
             ..Default::default()
@@ -10373,22 +10086,20 @@ mod authorization_tests {
             .unwrap();
         commands
             .send(Command::WebSignedIn {
-                source: ApiSource::Shared,
                 token: Box::new(token.clone()),
-                lease: shared.clone(),
+                lease: personal.clone(),
                 attempt,
             })
             .unwrap();
         commands
             .send(Command::WebVerified {
-                source: ApiSource::Shared,
                 token: Box::new(token),
                 user: Box::new(User {
                     id: "dummy-account".into(),
                     product: Some("premium".into()),
                     ..Default::default()
                 }),
-                lease: shared,
+                lease: personal,
                 attempt,
             })
             .unwrap();
@@ -10413,7 +10124,7 @@ mod authorization_tests {
         assert!(!worker.signed_in);
         assert!(!worker.engine_busy);
         assert!(worker.playback_grant.is_none());
-        assert!(worker.web_tokens.iter().all(Option::is_none));
+        assert!(worker.web_tokens.is_none());
         assert!(worker.api.account().is_none());
         assert!(events.try_iter().all(|event| !matches!(
             event,
@@ -10432,7 +10143,7 @@ mod authorization_tests {
     fn restored_playback_requires_the_verified_account() {
         let (runtime, mut worker, events) = worker("playback-account-mismatch");
         let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Shared, "alice");
+        verify(&mut worker, "alice");
         worker.playback_grant = Some(Credentials::with_password("bob", "dummy-reusable-grant"));
         worker.resume_engine();
         assert!(!worker.engine_busy);
@@ -10466,64 +10177,15 @@ mod authorization_tests {
     }
 
     #[test]
-    fn search_requests_keep_their_scope_when_personal_readiness_changes() {
-        let (_runtime, worker, _) = worker("search-routing");
-        for ready in [false, true] {
-            worker.api.set_state(
-                ApiSource::Personal,
-                if ready {
-                    SessionState::Ready {
-                        account: AccountId::new("alice"),
-                    }
-                } else {
-                    SessionState::Unavailable
-                },
-            );
-            assert_eq!(
-                operation_for(
-                    &worker.api,
-                    &ApiRequest::Search {
-                        query: "q".into(),
-                        serial: 1,
-                    }
-                ),
-                Operation::PlaylistSearch
-            );
-            assert_eq!(
-                operation_for(
-                    &worker.api,
-                    &ApiRequest::SearchCatalogue {
-                        query: "q".into(),
-                        serial: 1,
-                    }
-                ),
-                Operation::CatalogSearch
-            );
-            assert_eq!(
-                operation_for(
-                    &worker.api,
-                    &ApiRequest::SearchPlaylists {
-                        query: "q".into(),
-                        serial: 1,
-                    }
-                ),
-                Operation::PlaylistSearch
-            );
-        }
-    }
-
-    #[test]
-    fn new_empty_queries_and_signout_cancel_searches_waiting_for_shared_access() {
+    fn new_empty_queries_and_signout_cancel_searches_waiting_for_sign_in() {
         let (runtime, mut worker, _) = worker("search-cancellation");
         runtime.block_on(async {
             for cancel in 0..3 {
-                worker
-                    .api
-                    .set_state(ApiSource::Shared, SessionState::Authorizing);
+                worker.api.set_state(SessionState::Authorizing);
                 worker.search("old".into(), 1);
                 tokio::task::yield_now().await;
                 let old = worker.search_tasks[0].clone();
-                assert!(!old.is_finished(), "old search waits for shared access");
+                assert!(!old.is_finished(), "old search waits for sign-in");
                 match cancel {
                     0 => worker.search("new".into(), 2),
                     1 => worker.search(String::new(), 2),
@@ -10536,17 +10198,11 @@ mod authorization_tests {
         });
     }
 
-    pub(super) fn verify(worker: &mut Worker, source: ApiSource, account: &str) {
-        worker.api.set_state(source, SessionState::Authorizing);
+    pub(super) fn verify(worker: &mut Worker, account: &str) {
+        worker.api.set_state(SessionState::Authorizing);
         worker.on_web_verified(
-            source,
             crate::auth::StoredToken {
-                client_id: if source == ApiSource::Personal {
-                    "personal"
-                } else {
-                    "dummy-shared-client"
-                }
-                .into(),
+                client_id: "personal".into(),
                 ..Default::default()
             },
             User {
@@ -10559,19 +10215,12 @@ mod authorization_tests {
     }
 
     #[test]
-    fn personal_verification_unblocks_sign_in_while_shared_verification_waits() {
+    fn personal_verification_signs_in() {
         let (runtime, mut worker, events) = worker("personal-first");
         let _entered = runtime.enter();
-        worker
-            .api
-            .set_state(ApiSource::Shared, SessionState::Authorizing);
-        verify(&mut worker, ApiSource::Personal, "alice");
+        verify(&mut worker, "alice");
         assert!(worker.signed_in);
         assert_eq!(worker.premium, Some(true));
-        assert_eq!(
-            worker.api.state(ApiSource::Shared),
-            SessionState::Authorizing
-        );
         let emitted: Vec<_> = events.try_iter().collect();
         assert!(
             emitted
@@ -10583,14 +10232,6 @@ mod authorization_tests {
             playback_credentials(worker.api.account(), "dummy-streaming-token".into()).unwrap();
         assert_eq!(credentials.username.as_deref(), Some("alice"));
         assert_eq!(credentials.auth_data, b"dummy-streaming-token");
-        verify(&mut worker, ApiSource::Shared, "alice");
-        assert!(worker.signed_in);
-        assert_eq!(worker.api.account(), Some(AccountId::new("alice")));
-        assert!(
-            !events
-                .try_iter()
-                .any(|event| matches!(event, Event::Auth(AuthStatus::Connected { .. })))
-        );
     }
 
     /// The rootlist carries the edit permission for a playlist shared by
@@ -10716,7 +10357,7 @@ mod authorization_tests {
     fn premium_without_local_playback_keeps_album_type_work_bounded() {
         let (runtime, mut worker, _) = worker("album-types-without-playback");
         let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Shared, "alice");
+        verify(&mut worker, "alice");
         assert_eq!(worker.premium, Some(true));
         assert!(worker.playback_grant.is_none());
         assert!(worker.engine.is_none());
@@ -10736,25 +10377,6 @@ mod authorization_tests {
     }
 
     #[test]
-    fn a_mismatched_grant_cannot_replace_the_verified_playback_account() {
-        let (runtime, mut worker, events) = worker("mismatch");
-        let _entered = runtime.enter();
-        verify(&mut worker, ApiSource::Shared, "alice");
-        let _ = events.try_iter().collect::<Vec<_>>();
-        verify(&mut worker, ApiSource::Personal, "bob");
-        assert_eq!(worker.api.account(), Some(AccountId::new("alice")));
-        assert_eq!(
-            worker.api.state(ApiSource::Personal),
-            SessionState::Unavailable
-        );
-        assert!(
-            events
-                .try_iter()
-                .any(|event| matches!(event, Event::Error(_)))
-        );
-    }
-
-    #[test]
     fn a_playback_browser_result_after_sign_out_cannot_start_an_engine() {
         let (_runtime, mut worker, events) = worker("signed-out");
         worker.engine_busy = true;
@@ -10767,13 +10389,6 @@ mod authorization_tests {
                 .any(|event| matches!(event, Event::Playback(LocalPlayback::Failed(_))))
         );
         assert!(playback_credentials(Some(AccountId::new("")), "dummy".into()).is_none());
-    }
-}
-
-fn web_slot(source: ApiSource) -> CredentialSlot {
-    match source {
-        ApiSource::Shared => CredentialSlot::Shared,
-        ApiSource::Personal => CredentialSlot::Personal,
     }
 }
 
@@ -10793,7 +10408,7 @@ mod session_tests {
     #[tokio::test]
     async fn soundcloud_resources_fail_before_gateway_authentication_or_session_routing() {
         let api = ApiGateway::new(reqwest::Client::new(), Arc::new(NetActivity::default()));
-        api.set_state(ApiSource::Shared, SessionState::Authorizing);
+        api.set_state(SessionState::Authorizing);
         let requests = [
             ApiRequest::ArtistTopTracks {
                 id: "soundcloud:user:123".into(),
@@ -10853,27 +10468,17 @@ mod session_tests {
                 other => panic!("unexpected response: {other:?}"),
             };
             assert_eq!(error.status(), Some(400));
-            assert!(expired.is_empty());
+            assert!(!expired);
         }
     }
 
-    /// Queued Shared and session work must not delay a Personal background read.
+    /// Queued session work must not delay a Web API background read.
     #[tokio::test]
-    async fn shared_and_session_saturation_do_not_block_personal_background_reads() {
+    async fn session_saturation_does_not_block_web_api_background_reads() {
         let api = ApiGateway::new(reqwest::Client::new(), Arc::new(NetActivity::default()));
-        for source in [ApiSource::Shared, ApiSource::Personal] {
-            api.set_state(
-                source,
-                SessionState::Ready {
-                    account: AccountId::new("test-account"),
-                },
-            );
-        }
-        let shared = api.client_for(Operation::PlaylistLibrary).await.unwrap();
-        let mut held_shared = Vec::new();
-        for _ in 0..4 {
-            held_shared.push(shared.background_permit().await.unwrap());
-        }
+        api.set_state(SessionState::Ready {
+            account: AccountId::new("test-account"),
+        });
         let background_session = tokio::sync::Semaphore::new(4);
         let _held_session = background_session.acquire_many(4).await.unwrap();
         let (response, expired) = tokio::time::timeout(
@@ -10889,7 +10494,7 @@ mod session_tests {
             ),
         )
         .await
-        .expect("a personal background read must reach its own client");
+        .expect("a Web API background read must reach its own client");
         assert!(matches!(
             response,
             ApiResponse::TopArtists {
@@ -10897,20 +10502,20 @@ mod session_tests {
                 result: Err(ApiError::NotSignedIn)
             }
         ));
-        assert!(expired.is_empty());
+        assert!(!expired);
     }
 
     /// Related artists are read over the session first, and a session error
     /// keeps the Web API fallback.
     #[test]
-    fn related_artists_can_bypass_the_shared_web_api() {
+    fn related_artists_prefer_the_session() {
         let api = ApiGateway::new(reqwest::Client::new(), Arc::new(NetActivity::default()));
         let request = ApiRequest::RelatedArtists {
             id: "artist1".into(),
         };
         assert!(
             api.session_serves(operation_for(&api, &request)),
-            "a playback session must serve related artists before Shared quota"
+            "a playback session must serve related artists before the Web API"
         );
         assert!(
             session_read(&request).is_some(),
@@ -11129,8 +10734,7 @@ mod cover_routing_tests {
             reqwest::Client::new(),
             std::sync::Arc::new(NetActivity::default()),
         );
-        api.install(ApiSource::Shared, AccountId::new("me"))
-            .unwrap();
+        api.install(AccountId::new("me"));
         let request = ApiRequest::UploadPlaylistCover {
             id: "test".into(),
             request: 1,
@@ -11169,85 +10773,75 @@ mod cover_routing_tests {
 mod tests {
     use super::*;
 
-    /// Avoids shared playlist search after a successful session read.
+    /// Avoids playlist search after a successful session read.
     #[tokio::test]
-    async fn made_for_you_uses_shared_search_only_after_session_failure() {
+    async fn made_for_you_searches_only_after_session_failure() {
         let session_playlist = Playlist {
             id: "session".into(),
             ..Default::default()
         };
         let (result, personalized, expired) =
-            with_shared_made_for_you_fallback(Ok(vec![session_playlist.clone()]), || async {
+            with_made_for_you_search_fallback(Ok(vec![session_playlist.clone()]), || async {
                 panic!("the successful session must not search")
             })
             .await;
         assert_eq!(result.unwrap(), vec![session_playlist]);
         assert!(personalized);
-        assert!(expired.is_empty());
+        assert!(!expired);
 
         let (result, personalized, expired) =
-            with_shared_made_for_you_fallback(Err(ApiError::RateLimited), || async {
+            with_made_for_you_search_fallback(Err(ApiError::RateLimited), || async {
                 Ok(vec![Playlist {
-                    id: "shared".into(),
+                    id: "searched".into(),
                     ..Default::default()
                 }])
             })
             .await;
-        assert_eq!(result.unwrap()[0].id, "shared");
+        assert_eq!(result.unwrap()[0].id, "searched");
         assert!(!personalized);
-        assert!(expired.is_empty());
+        assert!(!expired);
     }
 
-    /// A successful shared fallback must not conceal a rejected personal grant.
+    /// A successful search fallback must not conceal a rejected grant.
     #[tokio::test]
     async fn made_for_you_preserves_expiration_across_fallback_results() {
-        for fallback_error in [None, Some(ApiSource::Shared), Some(ApiSource::Personal)] {
-            let (result, personalized, expired) = with_shared_made_for_you_fallback(
-                Err(ApiError::SignInExpired {
-                    api_source: ApiSource::Personal,
-                }),
-                || async {
-                    match fallback_error {
-                        Some(api_source) => Err(ApiError::SignInExpired { api_source }),
-                        None => Ok(Vec::new()),
+        for fallback_error in [false, true] {
+            let (result, personalized, expired) =
+                with_made_for_you_search_fallback(Err(ApiError::SignInExpired), || async {
+                    if fallback_error {
+                        Err(ApiError::SignInExpired)
+                    } else {
+                        Ok(Vec::new())
                     }
-                },
-            )
-            .await;
-            assert_eq!(result.is_ok(), fallback_error.is_none());
+                })
+                .await;
+            assert_eq!(result.is_ok(), !fallback_error);
             assert!(!personalized);
-            assert_eq!(
-                expired,
-                if fallback_error == Some(ApiSource::Shared) {
-                    vec![ApiSource::Personal, ApiSource::Shared]
-                } else {
-                    vec![ApiSource::Personal]
-                }
-            );
+            assert!(expired);
         }
     }
 
     /// Limits fallback results to Spotify-owned lists with playable contexts.
     #[test]
-    fn shared_suggestions_are_spotify_owned_and_exclude_dj() {
+    fn searched_suggestions_are_spotify_owned_and_exclude_dj() {
         let mut playlist = Playlist {
             name: "Daily Mix 3".into(),
             uri: "spotify:playlist:mix".into(),
             ..Default::default()
         };
         playlist.owner.id = Some("spotify".into());
-        assert!(shared_made_for_you_match(&playlist, "Daily Mix"));
+        assert!(made_for_you_search_match(&playlist, "Daily Mix"));
         playlist.name = "Daily Mix Party".into();
-        assert!(!shared_made_for_you_match(&playlist, "Daily Mix"));
+        assert!(!made_for_you_search_match(&playlist, "Daily Mix"));
         playlist.name = "Daily Mix 3".into();
         playlist.owner.id = Some("other".into());
         playlist.owner.display_name = Some("Spotify".into());
-        assert!(!shared_made_for_you_match(&playlist, "Daily Mix"));
+        assert!(!made_for_you_search_match(&playlist, "Daily Mix"));
         playlist.owner.id = None;
-        assert!(!shared_made_for_you_match(&playlist, "Daily Mix"));
+        assert!(!made_for_you_search_match(&playlist, "Daily Mix"));
         playlist.owner.id = Some("spotify".into());
         playlist.uri = UNSUPPORTED_DJ_URI.into();
-        assert!(!shared_made_for_you_match(&playlist, "Daily Mix"));
+        assert!(!made_for_you_search_match(&playlist, "Daily Mix"));
     }
 
     #[tokio::test]
@@ -11354,7 +10948,7 @@ mod tests {
     fn test_session_drop_when_unreachable_preserves_resume_and_skips_drop_counter() {
         let (runtime, mut worker, events) = super::authorization_tests::worker("drop-unreachable");
         let _entered = runtime.enter();
-        super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
+        super::authorization_tests::verify(&mut worker, "alice");
         worker.network_reachable = false;
         worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
         worker.reconnect_engine();
@@ -11372,7 +10966,7 @@ mod tests {
     fn test_network_restored_triggers_resume_and_reconnection() {
         let (runtime, mut worker, events) = super::authorization_tests::worker("network-restored");
         let _entered = runtime.enter();
-        super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
+        super::authorization_tests::verify(&mut worker, "alice");
         worker.playback_grant = Some(Credentials::with_password("alice", "grant"));
         worker.network_reachable = false;
         worker.waiting_for_network = true;
@@ -11396,7 +10990,7 @@ mod tests {
     fn test_stale_connection_outcome_ignored() {
         let (runtime, mut worker, events) = super::authorization_tests::worker("stale-outcome");
         let _entered = runtime.enter();
-        super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
+        super::authorization_tests::verify(&mut worker, "alice");
         worker.engine_attempt = 2;
         worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
         let session_generation = worker.album_type_lookup.session_generation;
@@ -11415,7 +11009,7 @@ mod tests {
     fn test_user_stop_clears_waiting_resume() {
         let (runtime, mut worker, _events) = super::authorization_tests::worker("user-load-clears");
         let _entered = runtime.enter();
-        super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
+        super::authorization_tests::verify(&mut worker, "alice");
         worker.waiting_for_network = true;
         worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
 
@@ -11436,7 +11030,7 @@ mod tests {
     fn test_connection_failure_while_offline_does_not_clear_resume() {
         let (runtime, mut worker, events) = super::authorization_tests::worker("offline-failure");
         let _entered = runtime.enter();
-        super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
+        super::authorization_tests::verify(&mut worker, "alice");
         worker.network_reachable = false;
         worker.engine_attempt = 1;
         worker.resume = Some(PlaybackResume::Track(crate::player::LoadSpec::default()));
@@ -11458,7 +11052,7 @@ mod tests {
         let (runtime, mut worker, events) =
             super::authorization_tests::worker("offline-first-connect");
         let _entered = runtime.enter();
-        super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
+        super::authorization_tests::verify(&mut worker, "alice");
         assert!(worker.playback_grant.is_none());
         assert!(worker.pending_playback_grant.is_none());
 
@@ -11497,7 +11091,7 @@ mod tests {
         let (runtime, mut worker, events) =
             super::authorization_tests::worker("online-connect-failure");
         let _entered = runtime.enter();
-        super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
+        super::authorization_tests::verify(&mut worker, "alice");
         worker.network_reachable = true;
         let creds = Credentials::with_password("alice", "bad-token");
         worker.connect_engine(creds);
@@ -11526,7 +11120,7 @@ mod tests {
         let (runtime, mut worker, events) =
             super::authorization_tests::worker("reauth-during-outage");
         let _entered = runtime.enter();
-        super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
+        super::authorization_tests::verify(&mut worker, "alice");
 
         // Existing older playback grant
         worker.playback_grant = Some(Credentials::with_password("alice", "stale-grant"));
@@ -11564,7 +11158,7 @@ mod tests {
         let (runtime, mut worker, events) =
             super::authorization_tests::worker("offline-resume-guard");
         let _entered = runtime.enter();
-        super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
+        super::authorization_tests::verify(&mut worker, "alice");
 
         worker.playback_grant = Some(Credentials::with_password("alice", "grant"));
         worker.network_reachable = false;
@@ -11591,7 +11185,7 @@ mod tests {
     fn test_resume_engine_without_credentials_does_not_emit_waiting_for_network() {
         let (runtime, mut worker, events) = super::authorization_tests::worker("offline-no-grant");
         let _entered = runtime.enter();
-        super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
+        super::authorization_tests::verify(&mut worker, "alice");
 
         assert!(worker.playback_grant.is_none());
         assert!(worker.pending_playback_grant.is_none());
@@ -11612,7 +11206,7 @@ mod tests {
         let (runtime, mut worker, events) =
             super::authorization_tests::worker("outage-ends-before-failure");
         let _entered = runtime.enter();
-        super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
+        super::authorization_tests::verify(&mut worker, "alice");
 
         worker.playback_grant = Some(Credentials::with_password("alice", "grant"));
         worker.engine_attempt = 1;
@@ -11660,7 +11254,7 @@ mod tests {
         let (runtime, mut worker, events) =
             super::authorization_tests::worker("terminal-failure-after-outage");
         let _entered = runtime.enter();
-        super::authorization_tests::verify(&mut worker, ApiSource::Shared, "alice");
+        super::authorization_tests::verify(&mut worker, "alice");
 
         worker.playback_grant = Some(Credentials::with_password("alice", "grant"));
         worker.engine_attempt = 1;

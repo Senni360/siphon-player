@@ -744,14 +744,9 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
             ui.spacing_mut().scroll.fade.strength = 0.0;
             topbar::show(app, ui);
             party_bar::show(app, ui);
-            // One banner at a time: a song that will not play matters more
-            // than a slow app, which waits its turn.
-            if app.dialog.is_none() && page != Page::Settings {
-                if app.audio_key_banner {
-                    audio_key_banner(app, ui);
-                } else if app.slow_banner {
-                    slow_banner(app, ui);
-                }
+            // The banner saying a song will not play here, under the top bar.
+            if app.dialog.is_none() && page != Page::Settings && app.audio_key_banner {
+                audio_key_banner(app, ui);
             }
             // A new page rises into place; going back or forward slides it
             // in from the side travelled toward.
@@ -1080,41 +1075,8 @@ fn page_entrance(ctx: &Context, page: &Page, history_index: usize) -> (f32, f32)
     (t, side)
 }
 
-/// Where the "Why?" link of the slow-app banner leads.
-const SLOW_BANNER_GUIDE: &str = "https://spotifast.rocks/troubleshooting/#rate-limits";
 /// Where the "Why?" link of the audio-key banner leads.
 pub const AUDIO_KEY_GUIDE: &str = "https://spotifast.rocks/troubleshooting/#audio-key";
-
-/// A strip under the top bar suggesting a personal app, after Spotify
-/// told the shared app, which only listeners signed in before 0.14.2 still
-/// use, that it sent too many requests. It stays put while the
-/// page scrolls, and goes when it is closed.
-fn slow_banner(app: &mut App, ui: &mut egui::Ui) {
-    use crate::i18n::gettext;
-    let locale = app.locale;
-    banner(
-        app,
-        ui,
-        &gettext(locale, "Spotify is being slow on the shared app."),
-        &gettext(
-            locale,
-            "Encore no longer offers the shared app, and Spotify can stop accepting it at any time. Set up your own free Spotify app and you won't have to wait.",
-        ),
-        [
-            (
-                gettext(locale, "Set up personal app"),
-                Action::OpenPersonalAppSetup,
-            ),
-            (
-                // Translators: a button that opens a page explaining why
-                // the banner it sits in appeared.
-                gettext(locale, "Why?"),
-                Action::OpenUrl(SLOW_BANNER_GUIDE.into()),
-            ),
-        ],
-        Action::CloseSlowBanner,
-    );
-}
 
 /// A strip under the top bar after Spotify refused the key that decrypts a
 /// song on this computer, offering another Spotify device, which fetches

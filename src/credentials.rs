@@ -27,6 +27,8 @@ const TIMEOUT: Duration = Duration::from_secs(20);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Slot {
+    /// Retired. A grant saved before 0.14.2 through the app Siphon used to
+    /// share is only ever deleted: at start and on sign-out.
     Shared,
     Personal,
     Playback,
@@ -101,9 +103,9 @@ impl ProxyPassword {
 impl Grant {
     fn valid_for(&self, slot: Slot) -> bool {
         match (slot, self) {
-            // The slot says which session a grant belongs to. A shared grant
-            // carries the client ID it was issued to and refreshes with it,
-            // so it keeps working without Siphon knowing that ID.
+            // The slot says which session a grant belongs to. A retired shared
+            // grant carries the client ID it was issued to; it is still read
+            // so that it can be found and deleted.
             (Slot::Shared | Slot::Personal, Self::Web(token)) => {
                 !token.client_id.is_empty() && !token.refresh_token.is_empty()
             }
@@ -883,7 +885,8 @@ impl Store {
         let mut paths = vec![path.clone(), path.with_extension("json.tmp")];
         if slot != Slot::Playback {
             // The old combined path belongs to the personal app when it holds
-            // the Client ID set up in Settings, and to shared access otherwise.
+            // the Client ID set up in Settings, and to the retired shared slot
+            // otherwise, which only deletes it.
             let legacy = dirs.legacy_web_token_file();
             if StoredToken::load(&legacy).is_some_and(|token| {
                 (slot == Slot::Personal) == self.is_personal_client(&token.client_id)

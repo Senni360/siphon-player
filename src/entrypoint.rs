@@ -55,13 +55,13 @@ struct Cli {
 
     /// Extra demo surfaces: a comma-separated list of `queue`, `playing-next`,
     /// `devices`, `sonos-idle`, `sonos-active`, `cast-idle`, `cast-connecting`, `phone-playing`,
-    /// `shortcuts`, `create`, `light`, `system-light`, `system-dark`, `focus`, `update`, `personal-app`,
+    /// `shortcuts`, `create`, `light`, `system-light`, `system-dark`, `focus`, `update`,
     /// `windows-taskbar`, `start-in-tray`, `german`, `lyrics`, `lyrics-fullscreen`, `collection-loading`,
     /// `shuffle-selected`, `shuffle-started`, `undated-mix`, `signed-out`, `connecting`, `library-list`,
     /// `library-list-narrow`, `library-list-wide`, `library-grid`, `library-grid-narrow`,
     /// `library-grid-wide`, `waiting-for-browser`, `sign-in-returning`, `sign-in-malformed`,
-    /// `sign-in-shared-retired`, `sign-in-unknown-client`, `sign-in-not-allowed`,
-    /// `shared-grant`, `own-app`, `downloads-ready`, `downloads`, or `download-error`.
+    /// `sign-in-unknown-client`, `sign-in-not-allowed`, `own-app`, `downloads-ready`,
+    /// `downloads`, or `download-error`.
     #[cfg(feature = "demo")]
     #[arg(long)]
     demo_show: Option<String>,

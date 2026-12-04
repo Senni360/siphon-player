@@ -78,7 +78,7 @@ fn main() -> anyhow::Result<()> {
 /// The account's devices as Spotify currently sees them.
 fn devices() -> anyhow::Result<Vec<String>> {
     let Some(spotifast::credentials::Grant::Web(token)) =
-        stored_grant(spotifast::credentials::Slot::Shared)?
+        stored_grant(spotifast::credentials::Slot::Personal)?
     else {
         anyhow::bail!("Sign in to Siphon first");
     };

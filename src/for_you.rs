@@ -400,8 +400,6 @@ pub struct Request {
     /// New SoundCloud uploads from the artists followed on Spotify.
     pub artist_news: Vec<Track>,
     pub likes: Vec<Track>,
-    /// What Spotify suggests, which the taste then orders among the rest.
-    pub spotify: Vec<Track>,
     /// New posts from the people followed on SoundCloud.
     pub soundcloud_feed: Vec<Track>,
     /// Of those, the songs they put out themselves rather than reposted.
@@ -543,13 +541,8 @@ pub async fn gather(
             candidates_from(found.videos, 0.5, "Popular beats on YouTube")
         });
     }
-    let mut candidates = candidates_from(request.spotify, 1.0, "Suggested by Spotify");
     let mut following = request.soundcloud_feed;
-    candidates.extend(candidates_from(
-        following.clone(),
-        1.2,
-        "From someone you follow",
-    ));
+    let mut candidates = candidates_from(following.clone(), 1.2, "From someone you follow");
     while let Some(result) = reads.join_next().await {
         if let Ok(mut read) = result {
             candidates.append(&mut read);
@@ -1084,7 +1077,6 @@ mod tests {
             Vec::new(),
             Request {
                 likes: vec![soundcloud, youtube],
-                spotify: Vec::new(),
                 soundcloud_feed: Vec::new(),
                 soundcloud_posts: Vec::new(),
                 channels: Vec::new(),

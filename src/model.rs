@@ -759,7 +759,6 @@ pub struct HomeData {
     pub top_songs_complete: bool,
     pub top_songs_by_period_loading: [bool; 3],
     pub top_songs_by_period_complete: [bool; 3],
-    pub recommendations: Loadable<Vec<Track>>,
     pub made_for_you: Loadable<Vec<Playlist>>,
     /// Whether the displayed cards came from the personalized session route.
     pub made_for_you_personalized: bool,
@@ -1048,9 +1047,7 @@ pub struct SearchState {
     pub serial: u64,
     pub results: Loadable<SearchResults>,
     pub results_serial: u64,
-    pub playlists: Option<(u64, crate::api::models::Page<Playlist>)>,
     pub catalogue_pending: bool,
-    pub playlists_pending: bool,
     pub error: Option<String>,
     pub filter: SearchFilter,
     pub source: SearchSource,
@@ -1494,8 +1491,6 @@ pub enum Dialog {
     Shortcuts,
     /// The signed-in account is not Premium, so nothing will play.
     PremiumNeeded,
-    /// Introduce personal Spotify apps to eligible listeners once.
-    PersonalAppIntro,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1872,9 +1867,6 @@ pub enum Action {
     SignOut,
     /// Add, replace, or remove the optional personal Web API app.
     ConfigurePersonalWebApp,
-    OpenPersonalAppSetup,
-    /// The listener closed the "Spotify is being slow" banner.
-    CloseSlowBanner,
     /// The listener closed the banner saying Spotify refused a song's
     /// audio key.
     CloseAudioKeyBanner,

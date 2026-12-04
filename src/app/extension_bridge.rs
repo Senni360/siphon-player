@@ -177,11 +177,10 @@ impl App {
     }
 
     fn playlist_link_waits_for_session(&self) -> bool {
-        !self.shared_grant
-            && matches!(
-                self.local_playback,
-                LocalPlayback::Connecting | LocalPlayback::WaitingForNetwork
-            )
+        matches!(
+            self.local_playback,
+            LocalPlayback::Connecting | LocalPlayback::WaitingForNetwork
+        )
     }
 
     fn playlist_link_ready(

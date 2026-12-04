@@ -169,7 +169,7 @@ fn youtube_brief(app: &mut App, ui: &mut egui::Ui) {
 
 fn spotify(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
-    let pending = app.search.catalogue_pending || app.search.playlists_pending;
+    let pending = app.search.catalogue_pending;
     if pending {
         widgets::loading_row(ui, &palette, app.locale);
     }

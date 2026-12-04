@@ -12,7 +12,6 @@ use crate::theme::{self, Icon, Palette};
 use super::widgets;
 
 const PLAYBACK_DIRTY_ID: &str = "playback-settings-dirty";
-pub(crate) const PERSONAL_APP_FOCUS_ID: &str = "focus-personal-app-setup";
 const SETTINGS_FILTER_ID: &str = "settings-filter";
 const SETTINGS_JUMP_ID: &str = "settings-jump";
 
@@ -231,11 +230,6 @@ fn setting_slider<N: egui::emath::Numeric>(
     .inner
 }
 
-/// Forget the search text, so a flow that lands on a specific row (like
-/// the Personal App setup) always finds that row visible and focusable.
-pub(crate) fn clear_search(ctx: &egui::Context) {
-    ctx.data_mut(|data| data.remove::<String>(egui::Id::new(SETTINGS_FILTER_ID)));
-}
 const PROXY_DIRTY_ID: &str = "proxy-settings-dirty";
 
 /// Scrolls Settings to the section with this exact title when it next draws.
@@ -507,14 +501,7 @@ fn account_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
     let account_rows = [
         RowText::new(
             gettext(locale, "Personal Spotify app"),
-            if app.shared_grant && !in_use {
-                gettext(
-                    locale,
-                    "You're still signed in through the shared app Encore used before, which Spotify can stop accepting at any time. Set up your own app to keep listening.",
-                )
-            } else {
-                gettext(locale, "Encore signs in through your own free Spotify app.")
-            },
+            gettext(locale, "Encore signs in through your own free Spotify app."),
         ),
         RowText::new(
             gettext(locale, "Create an app"),
@@ -526,14 +513,7 @@ fn account_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
         .when(!in_use),
         RowText::new(
             gettext(locale, "Personal app ready"),
-            if app.shared_grant {
-                gettext(
-                    locale,
-                    "Supported requests use your app. Other requests use the shared app.",
-                )
-            } else {
-                gettext(locale, "Encore uses your app for Spotify's Web API.")
-            },
+            gettext(locale, "Encore uses your app for Spotify's Web API."),
         )
         .when(in_use),
         RowText::new(
@@ -656,13 +636,6 @@ fn account_section(app: &mut App, ui: &mut egui::Ui, view: &mut SettingsView<'_>
                     )
                 })
                 .inner;
-            if ui
-                .data_mut(|data| data.remove_temp::<bool>(egui::Id::new(PERSONAL_APP_FOCUS_ID)))
-                .unwrap_or(false)
-            {
-                response.scroll_to_me(Some(Align::Center));
-                response.request_focus();
-            }
             if response.changed() {
                 let trimmed = client_id.trim().to_string();
                 if trimmed.is_empty() {

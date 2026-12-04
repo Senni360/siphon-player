@@ -108,11 +108,6 @@ const RESTART_BEFORE_PREVIOUS: u32 = 3_000;
 /// from delayed repaints, so 33 ms drives roughly one frame per 16 ms.
 const TOAST_FRAME: Duration = Duration::from_millis(33);
 const OPTIMISTIC_HOLD: Duration = Duration::from_millis(2500);
-/// The banner suggesting a personal app appears at most this often.
-const SLOW_BANNER_INTERVAL: jiff::SignedDuration = jiff::SignedDuration::from_hours(24);
-/// A "too many requests" answer older than this no longer brings up the
-/// banner: Spotify has likely caught up by the time a dialog closes.
-const SLOW_BANNER_FRESH: Duration = Duration::from_secs(60);
 
 /// How long a newly started context remains visible while Spotify catches up.
 /// During local takeover, Spotify may briefly alternate between old and new
@@ -759,9 +754,6 @@ pub struct App {
     pub sign_in_url: Option<String>,
     /// The verified personal Web API application, when acceleration is ready.
     pub web_app: Option<String>,
-    /// A shared grant from before 0.14.2 is signed in: Spotify can stop
-    /// accepting it at any time, so Settings offers the personal app.
-    pub shared_grant: bool,
     pending_remote_position: Option<(u32, Instant)>,
     pending_remote_volume: Option<PendingRemoteVolume>,
     remote_volume_request: u64,
@@ -795,18 +787,12 @@ pub struct App {
     last_unavailable_reconnect: Option<Instant>,
     /// The Premium notice has been shown for this sign-in.
     premium_notice_shown: bool,
-    /// The "Spotify is being slow" banner is up at the top of the page.
-    pub slow_banner: bool,
     /// The banner saying Spotify refused this computer a song's audio key
-    /// is up. It takes the slow banner's place while both are due.
+    /// is up at the top of the page.
     pub audio_key_banner: bool,
     /// The listener closed the audio-key banner, and no song has played
     /// here since: further refusals only toast.
     audio_key_banner_closed: bool,
-    /// The shared app's rate-limit count last read from the backend.
-    shared_rate_limits_seen: u64,
-    /// When Spotify last told the shared app it sent too many requests.
-    shared_rate_limited_at: Option<Instant>,
     /// Context shown immediately after play, until Spotify confirms it. An
     /// empty URI means a plain track list, whose lack of a context must also
     /// hide stale state.
@@ -1425,7 +1411,6 @@ impl App {
             frame_now: None,
             sign_in_url: None,
             web_app: None,
-            shared_grant: false,
             pending_remote_position: None,
             pending_remote_volume: None,
             remote_volume_request: 0,
@@ -1441,11 +1426,8 @@ impl App {
             unavailable_at: Vec::new(),
             last_unavailable_reconnect: None,
             premium_notice_shown: false,
-            slow_banner: false,
             audio_key_banner: false,
             audio_key_banner_closed: false,
-            shared_rate_limits_seen: 0,
-            shared_rate_limited_at: None,
             assumed_context: None,
             last_now_playing_uri: None,
             last_now_playing_sequence: 0,
@@ -2869,20 +2851,16 @@ impl App {
                 })
             })
             .or_else(|| {
-                [
-                    &self.home.top_tracks,
-                    &self.home.top_songs,
-                    &self.home.recommendations,
-                ]
-                .into_iter()
-                .find_map(|tracks| {
-                    tracks.get().and_then(|tracks| {
-                        tracks
-                            .iter()
-                            .filter_map(|track| track.album.as_ref())
-                            .find(|album| album.id == id)
+                [&self.home.top_tracks, &self.home.top_songs]
+                    .into_iter()
+                    .find_map(|tracks| {
+                        tracks.get().and_then(|tracks| {
+                            tracks
+                                .iter()
+                                .filter_map(|track| track.album.as_ref())
+                                .find(|album| album.id == id)
+                        })
                     })
-                })
             })
     }
 
@@ -3360,7 +3338,6 @@ impl App {
                     Err(error) => log::debug!("album type unavailable for {uri}: {error}"),
                 },
                 Event::WebApp { client_id } => self.web_app = client_id,
-                Event::SharedGrant(signed_in) => self.shared_grant = signed_in,
                 Event::UpdateSupport(result) => {
                     if result.is_ok()
                         && self.settings.download_updates_automatically
@@ -3539,16 +3516,11 @@ impl App {
                 self.soloist_status = crate::soloist::Status::Off;
                 self.soloist_update = None;
                 self.soloist_select = false;
-                if matches!(self.dialog, Some(Dialog::PersonalAppIntro)) {
-                    self.dialog = None;
-                }
-                self.slow_banner = false;
                 self.audio_key_banner = false;
                 self.audio_key_banner_closed = false;
                 self.uploaded_covers.clear();
                 self.sign_in_url = None;
                 self.web_app = None;
-                self.shared_grant = false;
                 self.user = None;
                 self.premium_notice_shown = false;
                 self.local = LocalState::default();
@@ -3880,10 +3852,8 @@ impl App {
         self.search.committed.clear();
         self.search.committed_run = None;
         self.search.typed_entry = None;
-        self.search.playlists = None;
         self.search.serial += 1;
         self.search.catalogue_pending = false;
-        self.search.playlists_pending = false;
         self.search.error = None;
         self.table_rows.clear();
         self.page_used.clear();
@@ -4820,13 +4790,6 @@ impl App {
         {
             self.played_row = None;
         }
-        self.maybe_suggest_personal_app();
-        let rate_limits = self.backend.activity().shared_rate_limits();
-        if rate_limits != self.shared_rate_limits_seen {
-            self.shared_rate_limits_seen = rate_limits;
-            self.shared_rate_limited_at = Some(Instant::now());
-        }
-        self.maybe_show_slow_banner(jiff::Timestamp::now());
 
         // Not on a metered connection or without internet: the check waits
         // for a connection that will do, and checking by hand still works.
@@ -5969,7 +5932,7 @@ impl App {
 
     /// Counts one answer of the Home refresh, and saves the shelves when
     /// it brought anything new. Saving each one, rather than the whole
-    /// refresh, keeps what arrived even when the shared app never answers.
+    /// refresh, keeps what arrived even when the Web API never answers.
     fn home_answered(&mut self, changed: bool) {
         self.home.awaiting = self.home.awaiting.saturating_sub(1);
         if changed {
@@ -6467,11 +6430,6 @@ impl App {
         self.backend.send(Command::ForYou(crate::for_you::Request {
             likes,
             // The setting that hid Spotify's shelf keeps its suggestions out of Home.
-            spotify: if self.settings.home.recommendations.visible {
-                self.home.recommendations.get().cloned().unwrap_or_default()
-            } else {
-                Vec::new()
-            },
             soundcloud_feed,
             soundcloud_posts,
             channels: self
@@ -7736,14 +7694,12 @@ impl App {
         self.search.serial += 1;
         self.search.committed = query.clone();
         self.search.committed_run = None;
-        self.search.playlists = None;
         self.search.error = None;
         self.search.catalogue_pending = !query.is_empty()
             && !matches!(
                 self.search.source,
                 SearchSource::SoundCloud | SearchSource::YouTube
             );
-        self.search.playlists_pending = false;
         // Results and their query change together. In particular, a failed
         // new query must never inherit the previous query's songs.
         self.search.results = if query.is_empty() {
@@ -7933,7 +7889,6 @@ impl App {
         self.run_search(query);
         if self.search.serial != serial
             || self.search.catalogue_pending
-            || self.search.playlists_pending
             || self.search.soundcloud_pending
         {
             self.search.committed_run = Some((run, false));
@@ -7967,32 +7922,13 @@ impl App {
         self.settings_dirty = true;
     }
 
-    fn show_search_playlists(&mut self) {
-        let Some((serial, page)) = self.search.playlists.as_ref() else {
-            return;
-        };
-        if *serial != self.search.serial {
-            return;
-        }
-        if self.search.results_serial != *serial || self.search.results.get().is_none() {
-            self.search.results = Loadable::Loaded(Default::default());
-            self.search.results_serial = *serial;
-        }
-        if let Some(results) = self.search.results.get_mut() {
-            results.playlists = Some(page.clone());
-        }
-    }
-
     fn search_failed(&mut self, part: &str, error: impl std::fmt::Display) {
         let message = format!("{part}: {error}");
         self.search.error = Some(match self.search.error.take() {
             Some(previous) => format!("{previous}\n{message}"),
             None => message,
         });
-        if self.search.results_serial != self.search.serial
-            && !self.search.catalogue_pending
-            && !self.search.playlists_pending
-        {
+        if self.search.results_serial != self.search.serial && !self.search.catalogue_pending {
             self.search.results = Loadable::Failed(self.search.error.clone().unwrap());
         }
     }
@@ -8306,16 +8242,7 @@ impl App {
                     }
                 }
                 Err(error) => {
-                    if matches!(
-                        error,
-                        crate::api::ApiError::SignInExpired {
-                            api_source: crate::api::ApiSource::Shared
-                        }
-                    ) && self.web_app.is_some()
-                    {
-                        // Spotify refused the shared grant; the personal app
-                        // carries the session on its own.
-                    } else if matches!(error, crate::api::ApiError::SignInExpired { .. }) {
+                    if matches!(error, crate::api::ApiError::SignInExpired) {
                         self.auth = AuthStatus::Failed(
                             gettext(
                                 self.locale,
@@ -8630,30 +8557,6 @@ impl App {
                     match result {
                         Ok(page) => {
                             let tracks = page.items;
-                            let seeds: Vec<String> = tracks
-                                .iter()
-                                .filter_map(|track| track.id.clone())
-                                .take(5)
-                                .collect();
-                            if seeds.is_empty() {
-                                // Nothing to seed recommendations with: an empty
-                                // shelf is hidden, where one never asked for would
-                                // show its loading rows for good.
-                                if generation == self.home.generation
-                                    && self.home.recommendations.get().is_none()
-                                {
-                                    self.home.recommendations = Loadable::Loaded(Vec::new());
-                                }
-                            } else if generation == self.home.generation {
-                                if self.home.recommendations.get().is_none() {
-                                    self.home.recommendations = Loadable::Loading;
-                                }
-                                self.backend.api(ApiRequest::Recommendations {
-                                    seed_tracks: seeds,
-                                    seed_artists: Vec::new(),
-                                    generation,
-                                });
-                            }
                             let uris: Vec<String> =
                                 tracks.iter().map(|track| track.uri.clone()).collect();
                             self.request_contains(uris);
@@ -8692,16 +8595,6 @@ impl App {
                 self.home.refresh_failed |= !changed;
                 self.home.top_artists.refresh(result);
                 self.home_answered(changed);
-            }
-            ApiResponse::Recommendations { generation, result } => {
-                if generation != self.home.generation {
-                    return;
-                }
-                if let Ok(tracks) = &result {
-                    let uris: Vec<String> = tracks.iter().map(|track| track.uri.clone()).collect();
-                    self.request_contains(uris);
-                }
-                self.home.recommendations.refresh(result);
             }
             ApiResponse::MadeForYou {
                 generation,
@@ -9596,14 +9489,9 @@ impl App {
                     }
                 }
             }
-            ApiResponse::SearchStarted {
-                query,
-                serial,
-                split,
-            } => {
+            ApiResponse::SearchStarted { query, serial } => {
                 if serial == self.search.serial && query == self.search.committed {
                     self.search.catalogue_pending = true;
-                    self.search.playlists_pending = split;
                 }
             }
             ApiResponse::PlaySearch {
@@ -9637,28 +9525,6 @@ impl App {
                     ),
                 }
             }
-            ApiResponse::SearchPlaylists {
-                query,
-                serial,
-                result,
-            } => {
-                if serial != self.search.serial
-                    || query != self.search.committed
-                    || self.search.source == SearchSource::SoundCloud
-                    || self.search.source == SearchSource::YouTube
-                {
-                    return;
-                }
-                self.search.playlists_pending = false;
-                match result {
-                    Ok(page) => {
-                        self.search.playlists = Some((serial, page));
-                        self.show_search_playlists();
-                        self.remember_search(&query);
-                    }
-                    Err(error) => self.search_failed(&gettext(self.locale, "Playlists"), error),
-                }
-            }
             ApiResponse::Search {
                 query,
                 serial,
@@ -9684,7 +9550,6 @@ impl App {
                         self.remember_search(&query);
                         self.search.results = Loadable::Loaded(results);
                         self.search.results_serial = serial;
-                        self.show_search_playlists();
                     }
                     Err(error) => self.search_failed(&gettext(self.locale, "Search"), error),
                 }
@@ -13421,9 +13286,6 @@ impl App {
                         request: self.soundcloud_request,
                     });
                 }
-                if matches!(self.dialog, Some(Dialog::PersonalAppIntro)) {
-                    self.intro_answered(jiff::Timestamp::now());
-                }
                 self.dialog = None;
             }
             Action::CloseAudioKeyBanner => {
@@ -13434,12 +13296,6 @@ impl App {
                 if !self.show_devices {
                     self.apply(Action::ToggleDevicesPopup, ctx);
                 }
-            }
-            Action::CloseSlowBanner => {
-                self.slow_banner = false;
-                let banner = &mut self.settings.slow_app_banner;
-                banner.dismissals = banner.dismissals.saturating_add(1);
-                self.settings_dirty = true;
             }
             Action::CreatePlaylist {
                 name,
@@ -13636,7 +13492,6 @@ impl App {
                 }
                 if matches!(source, SearchSource::SoundCloud | SearchSource::YouTube) {
                     self.search.catalogue_pending = false;
-                    self.search.playlists_pending = false;
                     self.backend.api(ApiRequest::Search {
                         query: String::new(),
                         serial: self.search.serial,
@@ -13769,25 +13624,6 @@ impl App {
                 self.backend.send(Command::ConfigurePersonalWebApp(
                     self.settings.web_client_id.clone(),
                 ));
-            }
-            Action::OpenPersonalAppSetup => {
-                if matches!(self.dialog, Some(Dialog::PersonalAppIntro)) {
-                    self.intro_answered(jiff::Timestamp::now());
-                }
-                self.settings.personal_app_intro_seen = true;
-                self.settings_dirty = true;
-                self.slow_banner = false;
-                self.dialog = None;
-                self.open(Page::Settings);
-                // A saved search could be hiding the Client ID field the
-                // flow is about to focus, so drop it before landing.
-                crate::ui::settings::clear_search(ctx);
-                ctx.data_mut(|data| {
-                    data.insert_temp(
-                        egui::Id::new(crate::ui::settings::PERSONAL_APP_FOCUS_ID),
-                        true,
-                    );
-                });
             }
             Action::SignOut => {
                 self.cancel_playlist_link();
@@ -14593,73 +14429,6 @@ impl App {
             manual,
             source: self.update_source.clone(),
         });
-    }
-
-    /// A connected Premium listener still on the shared grant from before
-    /// 0.14.2, without a personal app, who could set one up, and nothing
-    /// else is asking for their attention.
-    fn could_suggest_personal_app(&self) -> bool {
-        self.shared_grant
-            && self
-                .settings
-                .web_client_id
-                .as_deref()
-                .is_none_or(|id| id.trim().is_empty())
-            && self.web_app.is_none()
-            && self.is_connected()
-            && !self.offline
-            && self.user.as_ref().and_then(|user| user.product.as_deref()) == Some("premium")
-            && self.dialog.is_none()
-            && !self.show_devices
-            && !self.settings.winamp_window
-            && self.page() != &Page::Settings
-    }
-
-    fn maybe_suggest_personal_app(&mut self) {
-        if self.settings.personal_app_intro_seen || !self.could_suggest_personal_app() {
-            return;
-        }
-        self.dialog = Some(Dialog::PersonalAppIntro);
-    }
-
-    /// The listener answered the introduction: it counts as today's
-    /// suggestion, so the banner does not follow straight after it.
-    fn intro_answered(&mut self, now: jiff::Timestamp) {
-        self.settings.personal_app_intro_seen = true;
-        self.settings.slow_app_banner.shown_at = Some(now.to_string());
-        self.settings_dirty = true;
-    }
-
-    /// Brings up the "Spotify is being slow" banner after Spotify recently
-    /// told the shared app it sent too many requests: at most once a day,
-    /// and never after the listener closed it three times.
-    fn maybe_show_slow_banner(&mut self, now: jiff::Timestamp) {
-        if self.slow_banner {
-            // A personal app arrived, or the account changed.
-            let personal = self
-                .settings
-                .web_client_id
-                .as_deref()
-                .is_some_and(|id| !id.trim().is_empty())
-                || self.web_app.is_some();
-            if personal || !self.is_connected() {
-                self.slow_banner = false;
-            }
-            return;
-        }
-        let banner = &self.settings.slow_app_banner;
-        if !self
-            .shared_rate_limited_at
-            .is_some_and(|at| at.elapsed() < SLOW_BANNER_FRESH)
-            || banner.dismissals >= crate::settings::SlowAppBanner::MAX_DISMISSALS
-            || !slow_banner_due(banner.shown_at.as_deref(), now)
-            || !self.could_suggest_personal_app()
-        {
-            return;
-        }
-        self.slow_banner = true;
-        self.settings.slow_app_banner.shown_at = Some(now.to_string());
-        self.settings_dirty = true;
     }
 
     /// Selected row indices for `page`.
@@ -15793,16 +15562,6 @@ fn normalized_offset_uri(uri: &str) -> String {
         }
     }
     uri.to_string()
-}
-
-/// Whether a day has passed since the banner last appeared. A missing,
-/// unreadable or future time (a clock set back) does not hold it back.
-fn slow_banner_due(last: Option<&str>, now: jiff::Timestamp) -> bool {
-    let Some(last) = last.and_then(|value| value.parse::<jiff::Timestamp>().ok()) else {
-        return true;
-    };
-    let elapsed = now.duration_since(last);
-    elapsed < jiff::SignedDuration::ZERO || elapsed >= SLOW_BANNER_INTERVAL
 }
 
 pub fn engine_config(
@@ -18523,9 +18282,9 @@ mod tests {
         assert_eq!(listed_playlists(&app), playlist_ids(&["x"]));
     }
 
-    /// The playlist list waiting on a rate-limited shared app is read again
-    /// once local playback's session is up, which lists it without that
-    /// app (#698, #816). The shared app's late answer is not shown over the
+    /// The playlist list waiting on a rate-limited Web API is read again
+    /// once local playback's session is up, which lists it without the Web
+    /// API (#698, #816). The Web API's late answer is not shown over the
     /// session's; a list already whole is not read again.
     #[test]
     fn local_playback_coming_up_rereads_a_waiting_playlist_list() {
@@ -18645,48 +18404,6 @@ mod tests {
             )],
             ..Default::default()
         }
-    }
-
-    /// Recommendations are seeded with the listener's top songs. An account
-    /// Spotify has no top songs for yet has nothing to seed them with, so
-    /// the shelf is left empty, and hidden, instead of loading forever.
-    #[test]
-    fn recommendations_without_top_songs_leave_an_empty_shelf() {
-        let mut app = listener_app();
-        app.load_home(false);
-        let generation = app.home.generation;
-        app.handle_api(ApiResponse::TopTracks {
-            period: TopPeriod::ShortTerm,
-            offset: 0,
-            full: false,
-            generation,
-            result: Ok(crate::api::models::Page::default()),
-        });
-        assert_eq!(app.home.recommendations.get(), Some(&Vec::new()));
-
-        app.handle_api(ApiResponse::TopTracks {
-            period: TopPeriod::ShortTerm,
-            offset: 0,
-            full: false,
-            generation,
-            result: Ok(crate::api::models::Page {
-                items: vec![song("spotify:track:top")],
-                ..Default::default()
-            }),
-        });
-        assert_eq!(
-            app.home.recommendations.get(),
-            Some(&Vec::new()),
-            "the empty shelf stays until the recommendations arrive"
-        );
-        app.handle_api(ApiResponse::Recommendations {
-            generation,
-            result: Ok(vec![song("spotify:track:recommended")]),
-        });
-        assert_eq!(
-            app.home.recommendations.get(),
-            Some(&vec![song("spotify:track:recommended")])
-        );
     }
 
     /// The last Home shows the moment the account is verified. Each shelf
@@ -19286,12 +19003,8 @@ mod tests {
             }),
         });
 
-        // home.awaiting must be decremented and Recommendations requested.
+        // home.awaiting must be decremented.
         assert_eq!(app.home.awaiting, initial_awaiting - 1);
-        assert!(
-            app.home.recommendations.is_loading(),
-            "recommendations must be requested upon home top tracks response"
-        );
         assert_eq!(
             app.home.top_tracks.get(),
             Some(&vec![song("spotify:track:short-top-1")])
@@ -23106,16 +22819,6 @@ mod tests {
         assert!(picked(&app, &liked).is_empty());
     }
 
-    fn search_page(id: &str) -> crate::api::models::Page<Playlist> {
-        crate::api::models::Page {
-            items: vec![Playlist {
-                id: id.into(),
-                ..Playlist::default()
-            }],
-            ..Default::default()
-        }
-    }
-
     fn catalogue_answer() -> crate::api::models::SearchResults {
         crate::api::models::SearchResults {
             tracks: Some(crate::api::models::Page {
@@ -23133,147 +22836,21 @@ mod tests {
         app.handle_api(ApiResponse::SearchStarted {
             query: query.into(),
             serial,
-            split: true,
         });
         serial
     }
 
     #[test]
-    fn each_half_of_a_search_shows_as_it_arrives() {
-        for playlists_first in [false, true] {
-            let mut app = test_app("search-halves");
-            let serial = searching(&mut app, "radiohead");
-            let catalogue = ApiResponse::Search {
-                query: "radiohead".into(),
-                serial,
-                result: Ok(catalogue_answer()),
-            };
-            let playlists = ApiResponse::SearchPlaylists {
-                query: "radiohead".into(),
-                serial,
-                result: Ok(search_page("p")),
-            };
-            if playlists_first {
-                app.handle_api(playlists);
-                let shown = app
-                    .search
-                    .results
-                    .get()
-                    .expect("playlists appear before catalogue");
-                assert_eq!(shown.playlists.as_ref().unwrap().items[0].id, "p");
-                assert!(shown.tracks.is_none());
-                assert!(app.search.catalogue_pending);
-                app.handle_api(catalogue);
-            } else {
-                app.handle_api(catalogue);
-                let shown = app.search.results.get().expect("results");
-                assert_eq!(shown.tracks.as_ref().unwrap().items.len(), 1);
-                assert!(shown.playlists.is_none());
-                app.handle_api(playlists);
-            }
-            let shown = app.search.results.get().expect("results");
-            assert_eq!(shown.tracks.as_ref().unwrap().items.len(), 1);
-            assert_eq!(shown.playlists.as_ref().unwrap().items[0].id, "p");
-        }
-    }
-
-    #[test]
-    fn playlists_from_an_older_search_never_join_a_newer_one() {
-        let mut app = test_app("search-stale-playlists");
-        let stale = searching(&mut app, "radiohead");
-        app.handle_api(ApiResponse::SearchPlaylists {
-            query: "radiohead".into(),
-            serial: stale,
-            result: Ok(search_page("stale")),
-        });
-        let serial = searching(&mut app, "portishead");
-        app.handle_api(ApiResponse::Search {
-            query: "portishead".into(),
-            serial,
-            result: Ok(catalogue_answer()),
-        });
-        let shown = app.search.results.get().expect("results");
-        assert!(shown.playlists.is_none());
-    }
-
-    #[test]
-    fn failed_search_halves_never_mix_queries_or_discard_the_successful_half() {
-        for playlists_fail in [false, true] {
-            for failure_first in [false, true] {
-                let mut app = test_app("search-half-failure");
-                let old = searching(&mut app, "old");
-                app.handle_api(ApiResponse::Search {
-                    query: "old".into(),
-                    serial: old,
-                    result: Ok(catalogue_answer()),
-                });
-                let serial = searching(&mut app, "new");
-                assert!(
-                    app.search.results.get().is_none(),
-                    "old songs cannot label a new query"
-                );
-                let failure = if playlists_fail {
-                    ApiResponse::SearchPlaylists {
-                        query: "new".into(),
-                        serial,
-                        result: Err(crate::api::ApiError::RateLimited),
-                    }
-                } else {
-                    ApiResponse::Search {
-                        query: "new".into(),
-                        serial,
-                        result: Err(crate::api::ApiError::RateLimited),
-                    }
-                };
-                let success = if playlists_fail {
-                    ApiResponse::Search {
-                        query: "new".into(),
-                        serial,
-                        result: Ok(catalogue_answer()),
-                    }
-                } else {
-                    ApiResponse::SearchPlaylists {
-                        query: "new".into(),
-                        serial,
-                        result: Ok(search_page("new")),
-                    }
-                };
-                if failure_first {
-                    app.handle_api(failure);
-                    assert!(matches!(app.search.results, Loadable::Loading));
-                    app.handle_api(success);
-                } else {
-                    app.handle_api(success);
-                    assert!(app.search.results.get().is_some());
-                    app.handle_api(failure);
-                }
-                let shown = app.search.results.get().expect("successful half survives");
-                assert_eq!(shown.tracks.is_some(), playlists_fail);
-                assert_eq!(shown.playlists.is_some(), !playlists_fail);
-                assert_eq!(app.search.results_serial, serial);
-                assert!(app.search.error.is_some());
-                assert!(!app.search.catalogue_pending && !app.search.playlists_pending);
-                app.backend.shutdown();
-            }
-        }
-    }
-
-    #[test]
-    fn both_search_failures_finish_loading_and_the_same_query_can_retry() {
-        let mut app = test_app("search-both-fail");
+    fn a_failed_search_finishes_loading_and_the_same_query_can_retry() {
+        let mut app = test_app("search-fails");
         let serial = searching(&mut app, "new");
         app.handle_api(ApiResponse::Search {
             query: "new".into(),
             serial,
             result: Err(crate::api::ApiError::RateLimited),
         });
-        app.handle_api(ApiResponse::SearchPlaylists {
-            query: "new".into(),
-            serial,
-            result: Err(crate::api::ApiError::RateLimited),
-        });
         assert!(matches!(app.search.results, Loadable::Failed(_)));
-        assert!(!app.search.catalogue_pending && !app.search.playlists_pending);
+        assert!(!app.search.catalogue_pending);
         app.run_search("new".into());
         assert!(app.search.serial > serial);
         assert!(app.search.error.is_none());
@@ -23282,7 +22859,7 @@ mod tests {
     }
 
     #[test]
-    fn clearing_or_signing_out_rejects_both_late_search_halves() {
+    fn clearing_or_signing_out_rejects_a_late_search_answer() {
         for sign_out in [false, true] {
             let mut app = test_app("search-cancel");
             let serial = searching(&mut app, "old");
@@ -23297,15 +22874,9 @@ mod tests {
                 serial,
                 result: Ok(catalogue_answer()),
             });
-            app.handle_api(ApiResponse::SearchPlaylists {
-                query: "old".into(),
-                serial,
-                result: Ok(search_page("old")),
-            });
             assert!(matches!(app.search.results, Loadable::NotLoaded));
             assert!(matches!(app.search.soundcloud, Loadable::NotLoaded));
-            assert!(app.search.playlists.is_none());
-            assert!(!app.search.catalogue_pending && !app.search.playlists_pending);
+            assert!(!app.search.catalogue_pending);
             app.backend.shutdown();
         }
     }
@@ -23491,7 +23062,7 @@ mod tests {
         app.search.source = SearchSource::SoundCloud;
         app.run_typed_search("ambient".into());
         app.apply_actions(&egui::Context::default());
-        assert!(!app.search.catalogue_pending && !app.search.playlists_pending);
+        assert!(!app.search.catalogue_pending);
         let serial = app.search.serial;
         app.handle_api(ApiResponse::Search {
             query: "ambient".into(),
@@ -25648,128 +25219,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn premium_listeners_discover_personal_apps_before_requests_slow_down() {
-        let mut app = test_app("personal-app-intro");
-        app.auth = AuthStatus::Connected {
-            username: "listener".into(),
-        };
-        app.shared_grant = true;
-        app.user = Some(User {
-            product: Some("premium".into()),
-            ..User::default()
-        });
-        // Having seen an old transient toast does not count as seeing the intro.
-        app.settings.personal_app_nudge_at = Some("2026-09-09T10:00:00Z".into());
-        app.maybe_suggest_personal_app();
-        assert!(matches!(app.dialog, Some(Dialog::PersonalAppIntro)));
-        assert!(!app.settings.personal_app_intro_seen);
-        app.actions.push(Action::CloseDialog);
-        app.apply_actions(&egui::Context::default());
-        assert!(app.settings.personal_app_intro_seen);
-        assert!(app.dialog.is_none());
-        let saved = serde_json::to_string(&app.settings).unwrap();
-        let mut restarted = test_app("personal-app-intro-restart");
-        restarted.settings = serde_json::from_str(&saved).unwrap();
-        restarted.auth = app.auth.clone();
-        restarted.user = app.user.clone();
-        restarted.shared_grant = true;
-        restarted.maybe_suggest_personal_app();
-        assert!(restarted.dialog.is_none(), "dismissal survives a restart");
-        assert!(app.toasts.is_empty(), "the old daily reminder is replaced");
-    }
-
-    #[test]
-    fn personal_app_intro_waits_for_a_premium_account_using_shared_access() {
-        let mut app = test_app("personal-app-intro-eligibility");
-        app.auth = AuthStatus::Connected {
-            username: "listener".into(),
-        };
-        app.shared_grant = true;
-        for product in [None, Some("free"), Some("open")] {
-            app.user = Some(User {
-                product: product.map(str::to_string),
-                ..User::default()
-            });
-            app.maybe_suggest_personal_app();
-            assert!(app.dialog.is_none());
-        }
-        app.user = Some(User {
-            product: Some("premium".into()),
-            ..User::default()
-        });
-        app.settings.web_client_id = Some("personal-client".into());
-        app.maybe_suggest_personal_app();
-        assert!(app.dialog.is_none());
-        app.settings.web_client_id = None;
-        app.web_app = Some("personal-client".into());
-        app.maybe_suggest_personal_app();
-        assert!(app.dialog.is_none());
-        app.web_app = None;
-        app.auth = AuthStatus::SignedOut;
-        app.maybe_suggest_personal_app();
-        assert!(app.dialog.is_none());
-        app.auth = AuthStatus::Connected {
-            username: "listener".into(),
-        };
-        app.offline = true;
-        app.maybe_suggest_personal_app();
-        assert!(app.dialog.is_none());
-        // Signed in with their own app alone, nothing is left to suggest.
-        app.offline = false;
-        app.shared_grant = false;
-        app.maybe_suggest_personal_app();
-        assert!(app.dialog.is_none());
-    }
-
-    #[test]
-    fn personal_app_intro_defers_while_another_surface_is_in_use() {
-        let mut app = test_app("personal-app-intro-defer");
-        app.auth = AuthStatus::Connected {
-            username: "listener".into(),
-        };
-        app.shared_grant = true;
-        app.user = Some(User {
-            product: Some("premium".into()),
-            ..User::default()
-        });
-        app.dialog = Some(Dialog::Shortcuts);
-        app.maybe_suggest_personal_app();
-        assert!(matches!(app.dialog, Some(Dialog::Shortcuts)));
-        app.dialog = None;
-        app.show_devices = true;
-        app.maybe_suggest_personal_app();
-        assert!(app.dialog.is_none());
-        app.show_devices = false;
-        app.settings.winamp_window = true;
-        app.maybe_suggest_personal_app();
-        assert!(app.dialog.is_none());
-        app.settings.winamp_window = false;
-        app.open(Page::Settings);
-        app.maybe_suggest_personal_app();
-        assert!(app.dialog.is_none());
-        app.open(Page::Home);
-        app.maybe_suggest_personal_app();
-        assert!(matches!(app.dialog, Some(Dialog::PersonalAppIntro)));
-        app.handle_auth(AuthStatus::SignedOut);
-        assert!(app.dialog.is_none());
-        assert!(!app.settings.personal_app_intro_seen);
-    }
-
-    fn premium_on_shared_app(name: &str) -> App {
-        let mut app = test_app(name);
-        app.auth = AuthStatus::Connected {
-            username: "listener".into(),
-        };
-        app.user = Some(User {
-            product: Some("premium".into()),
-            ..User::default()
-        });
-        app.settings.personal_app_intro_seen = true;
-        app.shared_grant = true;
-        app
-    }
-
     fn local_refusal(sequence: u64) -> LocalState {
         LocalState {
             playback: Playback::Stopped,
@@ -25860,133 +25309,6 @@ mod tests {
         app.audio_key_banner = true;
         app.handle_auth(AuthStatus::SignedOut);
         assert!(!app.audio_key_banner);
-    }
-
-    #[test]
-    fn a_rate_limited_shared_app_brings_up_the_slow_banner_for_premium() {
-        let mut app = premium_on_shared_app("slow-banner");
-        let now: jiff::Timestamp = "2026-10-21T09:00:00Z".parse().unwrap();
-        app.maybe_show_slow_banner(now);
-        assert!(!app.slow_banner, "no rate limit, no banner");
-
-        app.shared_rate_limited_at = Some(Instant::now());
-        app.maybe_show_slow_banner(now);
-        assert!(app.slow_banner);
-        assert!(app.dialog.is_none(), "the banner is not a dialog");
-        assert_eq!(
-            app.settings.slow_app_banner.shown_at.as_deref(),
-            Some("2026-10-21T09:00:00Z")
-        );
-        assert!(app.settings_dirty, "the time it appeared must be saved");
-
-        app.apply(Action::CloseSlowBanner, &egui::Context::default());
-        assert!(!app.slow_banner);
-        assert_eq!(app.settings.slow_app_banner.dismissals, 1);
-
-        // An old rate limit does not bring it back once a day has passed.
-        let tomorrow = now + SLOW_BANNER_INTERVAL;
-        app.shared_rate_limited_at = Instant::now().checked_sub(SLOW_BANNER_FRESH);
-        app.maybe_show_slow_banner(tomorrow);
-        assert!(!app.slow_banner);
-    }
-
-    #[test]
-    fn the_slow_banner_waits_for_premium_on_the_shared_app() {
-        let now: jiff::Timestamp = "2026-10-21T09:00:00Z".parse().unwrap();
-        let mut app = premium_on_shared_app("slow-banner-eligibility");
-        app.shared_rate_limited_at = Some(Instant::now());
-        for product in [None, Some("free"), Some("open")] {
-            app.user = Some(User {
-                product: product.map(str::to_string),
-                ..User::default()
-            });
-            app.maybe_show_slow_banner(now);
-            assert!(!app.slow_banner, "{product:?}");
-        }
-        app.user = Some(User {
-            product: Some("premium".into()),
-            ..User::default()
-        });
-        app.settings.web_client_id = Some("personal-client".into());
-        app.maybe_show_slow_banner(now);
-        assert!(!app.slow_banner, "a configured personal app");
-        app.settings.web_client_id = None;
-        app.web_app = Some("personal-client".into());
-        app.maybe_show_slow_banner(now);
-        assert!(!app.slow_banner, "an active personal app");
-        app.web_app = None;
-        app.offline = true;
-        app.maybe_show_slow_banner(now);
-        assert!(!app.slow_banner, "offline");
-        app.offline = false;
-        app.dialog = Some(Dialog::Shortcuts);
-        app.maybe_show_slow_banner(now);
-        assert!(!app.slow_banner, "a dialog is up");
-        app.dialog = None;
-        app.open(Page::Settings);
-        app.maybe_show_slow_banner(now);
-        assert!(!app.slow_banner, "on the Settings page");
-        app.open(Page::Home);
-        app.maybe_show_slow_banner(now);
-        assert!(app.slow_banner);
-
-        // Setting up a personal app takes the banner away.
-        app.web_app = Some("personal-client".into());
-        app.maybe_show_slow_banner(now);
-        assert!(!app.slow_banner);
-        assert_eq!(app.settings.slow_app_banner.dismissals, 0);
-    }
-
-    #[test]
-    fn the_slow_banner_shows_once_a_day_and_stops_after_three_closes() {
-        let mut app = premium_on_shared_app("slow-banner-frequency");
-        let ctx = egui::Context::default();
-        let mut now: jiff::Timestamp = "2026-10-21T09:00:00Z".parse().unwrap();
-        for closed in 1..=crate::settings::SlowAppBanner::MAX_DISMISSALS {
-            app.shared_rate_limited_at = Some(Instant::now());
-            app.maybe_show_slow_banner(now);
-            assert!(app.slow_banner, "day {closed}");
-            app.apply(Action::CloseSlowBanner, &ctx);
-            app.maybe_show_slow_banner(now + jiff::SignedDuration::from_hours(23));
-            assert!(!app.slow_banner, "at most once a day");
-            assert_eq!(app.settings.slow_app_banner.dismissals, closed);
-            now += SLOW_BANNER_INTERVAL;
-        }
-        app.shared_rate_limited_at = Some(Instant::now());
-        app.maybe_show_slow_banner(now + SLOW_BANNER_INTERVAL);
-        assert!(!app.slow_banner, "closed three times, never again");
-
-        // The count survives a restart.
-        let saved = serde_json::to_string(&app.settings).unwrap();
-        let mut restarted = premium_on_shared_app("slow-banner-frequency-restart");
-        restarted.settings = serde_json::from_str(&saved).unwrap();
-        restarted.shared_rate_limited_at = Some(Instant::now());
-        restarted.maybe_show_slow_banner(now + SLOW_BANNER_INTERVAL);
-        assert!(!restarted.slow_banner);
-    }
-
-    #[test]
-    fn answering_the_intro_counts_as_todays_slow_banner() {
-        let mut app = premium_on_shared_app("slow-banner-after-intro");
-        app.settings.personal_app_intro_seen = false;
-        app.maybe_suggest_personal_app();
-        assert!(matches!(app.dialog, Some(Dialog::PersonalAppIntro)));
-        app.shared_rate_limited_at = Some(Instant::now());
-        app.maybe_show_slow_banner(jiff::Timestamp::now());
-        assert!(!app.slow_banner, "not over the intro");
-        app.apply(Action::CloseDialog, &egui::Context::default());
-        app.maybe_show_slow_banner(jiff::Timestamp::now());
-        assert!(!app.slow_banner, "not straight after the intro either");
-        assert_eq!(app.settings.slow_app_banner.dismissals, 0);
-    }
-
-    #[test]
-    fn missing_invalid_and_future_banner_times_do_not_hold_it_back() {
-        let now: jiff::Timestamp = "2026-10-21T09:00:00Z".parse().unwrap();
-        assert!(slow_banner_due(None, now));
-        assert!(slow_banner_due(Some("not a timestamp"), now));
-        assert!(slow_banner_due(Some("2026-10-22T09:00:00Z"), now));
-        assert!(!slow_banner_due(Some("2026-10-21T08:00:00Z"), now));
     }
 
     fn play(uri: &str, at: &str) -> crate::api::models::PlayHistory {

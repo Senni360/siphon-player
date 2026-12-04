@@ -15,7 +15,6 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use tokio::sync::Semaphore;
 
-use super::ApiSource;
 use super::models::*;
 use crate::http::Http;
 
@@ -23,6 +22,10 @@ const BASE_URL: &str = "https://api.spotify.com/v1";
 const MAX_IN_FLIGHT: usize = 6;
 const MAX_BACKGROUND_IN_FLIGHT: usize = 4;
 const RATE_LIMIT_RETRIES: u32 = 3;
+/// Spotify's Development Mode caps a personal app's search and artist-album
+/// pages at ten items; asking for more is refused.
+const SEARCH_LIMIT: u32 = 10;
+const ARTIST_ALBUMS_LIMIT: u32 = 10;
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 /// A transport command lost to a dropped connection is retried this many
 /// times, with these waits between tries. The interface has already shown
@@ -105,7 +108,7 @@ pub enum ApiError {
     #[error("Spotify's Development Mode quota is exhausted; try again after the quota resets")]
     QuotaExhausted,
     #[error("your Spotify sign-in expired; please sign in again")]
-    SignInExpired { api_source: ApiSource },
+    SignInExpired,
     #[error("network error: {0}")]
     Network(String),
     #[error("unexpected response from Spotify: {0}")]
@@ -182,7 +185,6 @@ pub struct WebTokens {
     lease: crate::credentials::Lease,
     remember: std::sync::atomic::AtomicBool,
     storage_error: std::sync::Arc<dyn Fn(crate::credentials::Error) + Send + Sync>,
-    source: ApiSource,
 }
 
 impl WebTokens {
@@ -190,7 +192,6 @@ impl WebTokens {
         http: impl Into<Http>,
         token: crate::auth::StoredToken,
         lease: crate::credentials::Lease,
-        source: ApiSource,
         storage_error: std::sync::Arc<dyn Fn(crate::credentials::Error) + Send + Sync>,
     ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
@@ -199,7 +200,6 @@ impl WebTokens {
             lease,
             remember: std::sync::atomic::AtomicBool::new(false),
             storage_error,
-            source,
         })
     }
 
@@ -222,9 +222,7 @@ impl WebTokens {
         let mut guard = self.token.lock().await;
         let force = rejected.is_some_and(|token| token == guard.access_token);
         if !self.lease.current() {
-            return Err(ApiError::SignInExpired {
-                api_source: self.source,
-            });
+            return Err(ApiError::SignInExpired);
         }
         if force || guard.needs_refresh() {
             let client_id = guard.client_id.clone();
@@ -243,9 +241,7 @@ impl WebTokens {
                 ) {
                     Ok(updated) => {
                         if !self.lease.current() {
-                            return Err(ApiError::SignInExpired {
-                                api_source: self.source,
-                            });
+                            return Err(ApiError::SignInExpired);
                         }
                         if self.remember.load(std::sync::atomic::Ordering::Relaxed) {
                             let pending = self
@@ -268,9 +264,7 @@ impl WebTokens {
                     }
                 },
                 Err(crate::auth::TokenEndpointError::Rejected { .. }) => {
-                    return Err(ApiError::SignInExpired {
-                        api_source: self.source,
-                    });
+                    return Err(ApiError::SignInExpired);
                 }
                 Err(crate::auth::TokenEndpointError::Unreachable(detail)) => {
                     if force || guard.expired() {
@@ -359,9 +353,6 @@ pub struct NetActivity {
     in_flight: AtomicUsize,
     /// Milliseconds since `started_at` when the oldest current burst began.
     busy_since_ms: AtomicU64,
-    /// How many times Spotify answered the shared app with "too many
-    /// requests", so the interface can suggest a personal app.
-    shared_rate_limits: AtomicU64,
 }
 
 impl Default for NetActivity {
@@ -370,7 +361,6 @@ impl Default for NetActivity {
             started_at: Instant::now(),
             in_flight: AtomicUsize::new(0),
             busy_since_ms: AtomicU64::new(0),
-            shared_rate_limits: AtomicU64::new(0),
         }
     }
 }
@@ -388,18 +378,6 @@ impl NetActivity {
 
     fn end(&self) {
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
-    }
-
-    /// How many "too many requests" answers the shared app has had. It only
-    /// grows: compare it with an earlier reading to see a new one.
-    pub fn shared_rate_limits(&self) -> u64 {
-        self.shared_rate_limits.load(Ordering::SeqCst)
-    }
-
-    fn note_rate_limit(&self, source: ApiSource) {
-        if source == ApiSource::Shared {
-            self.shared_rate_limits.fetch_add(1, Ordering::SeqCst);
-        }
     }
 
     /// Requests have been in flight continuously for at least `for_at_least`.
@@ -454,21 +432,12 @@ pub struct ApiClient {
     queue_writes: tokio::sync::Mutex<()>,
     cooldown_until: tokio::sync::Mutex<Instant>,
     partner_cooldown_until: tokio::sync::Mutex<Instant>,
-    search_limit: u32,
-    artist_albums_limit: u32,
-    source: ApiSource,
     activity: Arc<NetActivity>,
 }
 
 impl ApiClient {
-    /// Give one authorized source independent foreground and background request budgets.
-    pub fn new(
-        http: impl Into<Http>,
-        activity: Arc<NetActivity>,
-        search_limit: u32,
-        artist_albums_limit: u32,
-        source: ApiSource,
-    ) -> Self {
+    /// Give the authorized app independent foreground and background request budgets.
+    pub fn new(http: impl Into<Http>, activity: Arc<NetActivity>) -> Self {
         Self {
             #[cfg(test)]
             base_url: None,
@@ -479,9 +448,6 @@ impl ApiClient {
             queue_writes: tokio::sync::Mutex::new(()),
             cooldown_until: tokio::sync::Mutex::new(Instant::now()),
             partner_cooldown_until: tokio::sync::Mutex::new(Instant::now()),
-            search_limit,
-            artist_albums_limit,
-            source,
             activity,
         }
     }
@@ -490,7 +456,8 @@ impl ApiClient {
         *self.tokens.lock().unwrap_or_else(|p| p.into_inner()) = provider;
     }
 
-    /// A throttled shared app must not occupy the personal app's background slots.
+    /// Background reads have their own slots, so they never use up the
+    /// capacity a request the listener is waiting for needs.
     pub(crate) async fn background_permit(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
         self.background_limiter.acquire().await.ok()
     }
@@ -504,13 +471,7 @@ impl ApiClient {
     /// A new authorization gets its own provider and request cooldown. An old
     /// request must never pick up a replacement account's credentials.
     pub fn for_authorization(&self, provider: TokenProvider) -> Self {
-        let client = Self::new(
-            self.http.clone(),
-            self.activity.clone(),
-            self.search_limit,
-            self.artist_albums_limit,
-            self.source,
-        );
+        let client = Self::new(self.http.clone(), self.activity.clone());
         client.set_token_provider(Some(provider));
         client
     }
@@ -527,7 +488,7 @@ impl ApiClient {
         self.http.client().map_err(ApiError::Network)
     }
 
-    /// Pathfinder has a separate cooldown: a shared Web API throttle must not
+    /// Pathfinder has a separate cooldown: a Web API throttle must not
     /// block it, and a prerelease refresh must not erase its own Retry-After.
     pub(crate) async fn partner_request(
         &self,
@@ -574,11 +535,6 @@ impl ApiClient {
             });
         }
         response.json().await.map_err(ApiError::from)
-    }
-
-    /// Whether requests are waiting out a `Retry-After` from Spotify.
-    pub async fn cooling_down(&self) -> bool {
-        *self.cooldown_until.lock().await > Instant::now()
     }
 
     async fn wait_for_cooldown(&self) {
@@ -680,8 +636,7 @@ impl ApiClient {
                         let wait = TRANSPORT_BACKOFF[transport_attempt as usize];
                         transport_attempt += 1;
                         log::warn!(
-                            "Spotify request source={} method={} path={} lost its connection ({error}); retrying in {wait:?}",
-                            self.source,
+                            "Spotify request method={} path={} lost its connection ({error}); retrying in {wait:?}",
                             method,
                             logged_path(path),
                         );
@@ -718,13 +673,8 @@ impl ApiClient {
                 } else {
                     wait.min(MAX_RETRY_AFTER)
                 };
-                log::warn!("Spotify rate limit source={} wait={wait:?}", self.source);
-                self.activity.note_rate_limit(self.source);
-                log::info!(
-                    "Spotify cooldown source={} duration_ms={}",
-                    self.source,
-                    wait.as_millis()
-                );
+                log::warn!("Spotify rate limit wait={wait:?}");
+                log::info!("Spotify cooldown duration_ms={}", wait.as_millis());
                 drop(permit);
                 self.extend_cooldown(wait).await;
                 if !queue_write && attempt > RATE_LIMIT_RETRIES {
@@ -740,8 +690,7 @@ impl ApiClient {
             }
             let text = response.text().await?;
             log::debug!(
-                "Spotify request source={} method={} path={} status={} duration_ms={}",
-                self.source,
+                "Spotify request method={} path={} status={} duration_ms={}",
                 method,
                 logged_path(path),
                 status.as_u16(),
@@ -810,10 +759,7 @@ impl ApiClient {
         match serde_json::from_str(&text) {
             Ok(value) => Ok(Some(value)),
             Err(error) => {
-                log::debug!(
-                    "Spotify write source={} returned a non-JSON success body: {error}",
-                    self.source
-                );
+                log::debug!("Spotify write returned a non-JSON success body: {error}");
                 Ok(None)
             }
         }
@@ -1312,7 +1258,7 @@ impl ApiClient {
             &[
                 ("q", query.to_string()),
                 ("type", types.join(",")),
-                ("limit", self.search_limit.to_string()),
+                ("limit", SEARCH_LIMIT.to_string()),
             ],
         )
         .await
@@ -1335,7 +1281,7 @@ impl ApiClient {
         offset: u32,
         limit: u32,
     ) -> Result<Page<Album>> {
-        let limit = limit.min(self.artist_albums_limit);
+        let limit = limit.min(ARTIST_ALBUMS_LIMIT);
         self.get(
             &format!("/artists/{id}/albums"),
             &[
@@ -1385,23 +1331,6 @@ impl ApiClient {
 
     pub async fn episode(&self, id: &str) -> Result<Episode> {
         self.get(&format!("/episodes/{id}"), &[]).await
-    }
-
-    pub async fn recommendations(
-        &self,
-        seed_tracks: &[String],
-        seed_artists: &[String],
-        limit: u32,
-    ) -> Result<Vec<Track>> {
-        let mut query = vec![("limit", limit.to_string())];
-        if !seed_tracks.is_empty() {
-            query.push(("seed_tracks", seed_tracks.join(",")));
-        }
-        if !seed_artists.is_empty() {
-            query.push(("seed_artists", seed_artists.join(",")));
-        }
-        let recommendations: Recommendations = self.get("/recommendations", &query).await?;
-        Ok(recommendations.tracks)
     }
 }
 
@@ -1492,13 +1421,7 @@ mod tests {
             second.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}").await.unwrap();
             delayed.await.unwrap();
         });
-        let mut client = ApiClient::new(
-            reqwest::Client::new(),
-            Arc::new(NetActivity::default()),
-            20,
-            50,
-            ApiSource::Personal,
-        );
+        let mut client = ApiClient::new(reqwest::Client::new(), Arc::new(NetActivity::default()));
         client.base_url = Some(format!("http://{address}"));
         let client = Arc::new(client);
         let first_client = Arc::clone(&client);
@@ -1527,56 +1450,6 @@ mod tests {
         assert_eq!(second.unwrap().unwrap()["ok"], true);
     }
 
-    /// Only the shared app's "too many requests" counts towards suggesting a
-    /// personal app; the personal app's own limit says nothing about it.
-    #[tokio::test]
-    async fn only_the_shared_apps_rate_limits_are_counted() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        for source in [ApiSource::Shared, ApiSource::Personal] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let address = listener.local_addr().unwrap();
-            let server = tokio::spawn(async move {
-                for reply in [
-                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-                ] {
-                    let (mut socket, _) = listener.accept().await.unwrap();
-                    let mut bytes = [0u8; 4096];
-                    assert!(socket.read(&mut bytes).await.unwrap() > 0);
-                    socket.write_all(reply.as_bytes()).await.unwrap();
-                }
-            });
-            let http = reqwest::Client::builder().no_proxy().build().unwrap();
-            let activity = Arc::new(NetActivity::default());
-            let mut client = ApiClient::new(http.clone(), activity.clone(), 20, 50, source);
-            client.base_url = Some(format!("http://{address}"));
-            client.set_token_provider(Some(TokenProvider::Web(WebTokens::new(
-                http,
-                crate::auth::StoredToken {
-                    access_token: "test-only".into(),
-                    expires_at: u64::MAX,
-                    ..Default::default()
-                },
-                crate::credentials::Store::in_memory(crate::paths::AppDirs {
-                    config: crate::test_dirs::temp_dir().join("unused-rate-limit-token/config"),
-                    state: crate::test_dirs::temp_dir().join("unused-rate-limit-token/state"),
-                    cache: crate::test_dirs::temp_dir().join("unused-rate-limit-token/cache"),
-                })
-                .lease(crate::credentials::Slot::Shared),
-                source,
-                Arc::new(|_| {}),
-            ))));
-            assert_eq!(activity.shared_rate_limits(), 0);
-            client.me().await.unwrap();
-            server.await.unwrap();
-            assert_eq!(
-                activity.shared_rate_limits(),
-                u64::from(source == ApiSource::Shared),
-                "{source}"
-            );
-        }
-    }
-
     /// An extreme server header cannot turn a short recovery into a day-long wait.
     #[tokio::test]
     async fn partner_extreme_retry_after_is_bounded() {
@@ -1589,13 +1462,7 @@ mod tests {
             assert!(socket.read(&mut bytes).await.unwrap() > 0);
             socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
         });
-        let mut client = ApiClient::new(
-            reqwest::Client::new(),
-            Arc::new(NetActivity::default()),
-            20,
-            50,
-            ApiSource::Personal,
-        );
+        let mut client = ApiClient::new(reqwest::Client::new(), Arc::new(NetActivity::default()));
         client.base_url = Some(format!("http://{address}"));
         assert!(matches!(
             client
@@ -1641,13 +1508,7 @@ mod tests {
             second.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
             delayed.await.unwrap();
         });
-        let mut client = ApiClient::new(
-            reqwest::Client::new(),
-            Arc::new(NetActivity::default()),
-            20,
-            50,
-            ApiSource::Personal,
-        );
+        let mut client = ApiClient::new(reqwest::Client::new(), Arc::new(NetActivity::default()));
         client.base_url = Some(format!("http://{address}"));
         let client = Arc::new(client);
         let first_client = Arc::clone(&client);
@@ -1704,13 +1565,7 @@ mod tests {
             assert!(received > 0);
             socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}").await.unwrap();
         });
-        let mut client = ApiClient::new(
-            reqwest::Client::new(),
-            Arc::new(NetActivity::default()),
-            20,
-            50,
-            ApiSource::Personal,
-        );
+        let mut client = ApiClient::new(reqwest::Client::new(), Arc::new(NetActivity::default()));
         client.base_url = Some(format!("http://{address}"));
         client.extend_cooldown(Duration::from_secs(60)).await;
         let query = serde_json::json!({});
@@ -1733,36 +1588,22 @@ mod tests {
         server.await.unwrap();
     }
 
-    /// Exhausting Shared background slots leaves Personal and foreground capacity usable.
+    /// Holding every background slot leaves foreground capacity usable.
     #[tokio::test]
-    async fn shared_background_work_cannot_starve_personal_or_foreground_work() {
-        let shared = ApiClient::new(
-            reqwest::Client::new(),
-            Arc::new(NetActivity::default()),
-            20,
-            50,
-            ApiSource::Shared,
-        );
-        let personal = ApiClient::new(
-            reqwest::Client::new(),
-            Arc::new(NetActivity::default()),
-            10,
-            10,
-            ApiSource::Personal,
-        );
+    async fn background_work_cannot_starve_foreground_work() {
+        let client = ApiClient::new(reqwest::Client::new(), Arc::new(NetActivity::default()));
         let mut held = Vec::new();
         for _ in 0..MAX_BACKGROUND_IN_FLIGHT {
-            held.push(shared.background_permit().await.unwrap());
+            held.push(client.background_permit().await.unwrap());
         }
-        assert!(shared.background_limiter.try_acquire().is_err());
-        assert!(personal.background_limiter.try_acquire().is_ok());
+        assert!(client.background_limiter.try_acquire().is_err());
         assert!(
-            shared.limiter.try_acquire().is_ok(),
+            client.limiter.try_acquire().is_ok(),
             "foreground transport retains capacity"
         );
         drop(held.pop());
         assert!(
-            shared.background_limiter.try_acquire().is_ok(),
+            client.background_limiter.try_acquire().is_ok(),
             "cancelled work releases its slot"
         );
     }
@@ -1776,18 +1617,17 @@ mod tests {
             state: root.join("state"),
             cache: root.join("cache"),
         });
-        let slot = crate::credentials::Slot::Shared;
+        let slot = crate::credentials::Slot::Personal;
         let tokens = WebTokens::new(
             reqwest::Client::new(),
             crate::auth::StoredToken {
-                client_id: "dummy-shared-client".into(),
+                client_id: "dummy-personal-client".into(),
                 access_token: "dummy-access".into(),
                 refresh_token: "dummy-refresh".into(),
                 expires_at: u64::MAX,
                 scope: String::new(),
             },
             store.lease(slot),
-            ApiSource::Shared,
             std::sync::Arc::new(|_| {}),
         );
         // Verification can use a token in memory without persisting it yet.
@@ -1799,7 +1639,7 @@ mod tests {
         store.lease(slot).delete().await.unwrap();
         assert!(matches!(
             tokens.access_token(None).await,
-            Err(ApiError::SignInExpired { .. })
+            Err(ApiError::SignInExpired)
         ));
         assert_eq!(
             tokens.remember().await,
@@ -1811,13 +1651,7 @@ mod tests {
 
     fn client_with_token(base_url: Option<String>, access_token: &str) -> ApiClient {
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let mut client = ApiClient::new(
-            http.clone(),
-            Arc::new(NetActivity::default()),
-            20,
-            50,
-            ApiSource::Shared,
-        );
+        let mut client = ApiClient::new(http.clone(), Arc::new(NetActivity::default()));
         client.base_url = base_url;
         client.set_token_provider(Some(TokenProvider::Web(WebTokens::new(
             http,
@@ -1831,8 +1665,7 @@ mod tests {
                 state: crate::test_dirs::temp_dir().join("unused-client-token/state"),
                 cache: crate::test_dirs::temp_dir().join("unused-client-token/cache"),
             })
-            .lease(crate::credentials::Slot::Shared),
-            ApiSource::Shared,
+            .lease(crate::credentials::Slot::Personal),
             Arc::new(|_| {}),
         ))));
         client
@@ -2017,13 +1850,7 @@ mod tests {
                 paths
             });
             let http = reqwest::Client::builder().no_proxy().build().unwrap();
-            let mut client = ApiClient::new(
-                http.clone(),
-                Arc::new(NetActivity::default()),
-                20,
-                50,
-                ApiSource::Shared,
-            );
+            let mut client = ApiClient::new(http.clone(), Arc::new(NetActivity::default()));
             client.base_url = Some(format!("http://{address}"));
             client.set_token_provider(Some(TokenProvider::Web(WebTokens::new(
                 http,
@@ -2037,8 +1864,7 @@ mod tests {
                     state: crate::test_dirs::temp_dir().join("unused-queue-token/state"),
                     cache: crate::test_dirs::temp_dir().join("unused-queue-token/cache"),
                 })
-                .lease(crate::credentials::Slot::Shared),
-                ApiSource::Shared,
+                .lease(crate::credentials::Slot::Personal),
                 Arc::new(|_| {}),
             ))));
             let mut uris = vec![
@@ -2124,13 +1950,7 @@ mod tests {
                 received
             });
             let http = reqwest::Client::new();
-            let mut client = ApiClient::new(
-                http.clone(),
-                Arc::new(NetActivity::default()),
-                20,
-                50,
-                ApiSource::Shared,
-            );
+            let mut client = ApiClient::new(http.clone(), Arc::new(NetActivity::default()));
             client.base_url = Some(format!("http://{address}"));
             client.set_token_provider(Some(TokenProvider::Web(WebTokens::new(
                 http,
@@ -2144,8 +1964,7 @@ mod tests {
                     state: crate::test_dirs::temp_dir().join("unused-cover-token/state"),
                     cache: crate::test_dirs::temp_dir().join("unused-cover-token/cache"),
                 })
-                .lease(crate::credentials::Slot::Shared),
-                ApiSource::Shared,
+                .lease(crate::credentials::Slot::Personal),
                 Arc::new(|_| {}),
             ))));
             let result = client
@@ -2165,13 +1984,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_cover_is_rejected_before_authentication_or_network() {
-        let client = ApiClient::new(
-            reqwest::Client::new(),
-            Arc::new(NetActivity::default()),
-            20,
-            50,
-            ApiSource::Shared,
-        );
+        let client = ApiClient::new(reqwest::Client::new(), Arc::new(NetActivity::default()));
         let result = client
             .upload_playlist_cover("test", &"x".repeat(crate::playlist_cover::MAX_PAYLOAD + 1))
             .await;
@@ -2247,24 +2060,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cooldown_state_is_owned_by_one_session() {
+    async fn cooldown_state_is_owned_by_one_client() {
         let activity = Arc::new(NetActivity::default());
-        let shared = ApiClient::new(
-            reqwest::Client::new(),
-            activity.clone(),
-            20,
-            50,
-            ApiSource::Shared,
-        );
-        let personal = ApiClient::new(
-            reqwest::Client::new(),
-            activity,
-            10,
-            10,
-            ApiSource::Personal,
-        );
-        shared.extend_cooldown(Duration::from_secs(10)).await;
-        assert!(*shared.cooldown_until.lock().await > Instant::now());
-        assert!(*personal.cooldown_until.lock().await <= Instant::now());
+        let first = ApiClient::new(reqwest::Client::new(), activity.clone());
+        let second = ApiClient::new(reqwest::Client::new(), activity);
+        first.extend_cooldown(Duration::from_secs(10)).await;
+        assert!(*first.cooldown_until.lock().await > Instant::now());
+        assert!(*second.cooldown_until.lock().await <= Instant::now());
     }
 }

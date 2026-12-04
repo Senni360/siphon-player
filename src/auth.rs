@@ -3,9 +3,9 @@
 //! Independent grants exist because Spotify treats them differently:
 //!
 //! - The **Web API grant** comes from the listener's own Spotify app, its
-//!   personal app. A shared grant from before 0.14.2, issued to an app
-//!   another project registered, keeps working until Spotify refuses it,
-//!   but no new one is ever made: that app was not ours to hand out.
+//!   personal app. A shared grant saved before 0.14.2, issued to an app
+//!   another project registered, is deleted at start and never used: that
+//!   app was not ours to hand out.
 //! - The **playback grant** uses Spotify's desktop client identity, the one
 //!   librespot streams with. Its access token is exchanged once for a
 //!   reusable credential kept in the platform credential store. Spotify

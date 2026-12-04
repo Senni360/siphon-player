@@ -918,7 +918,6 @@ pub fn populate(app: &mut App) {
     ];
     app.home.top_songs_complete = true;
     app.home.top_songs_by_period_complete = [true, true, true];
-    app.home.recommendations = Loadable::Loaded(tracks.iter().skip(20).take(10).cloned().collect());
     app.home.made_for_you = Loadable::Loaded(playlists.iter().take(10).cloned().collect());
     app.home.top_mixes = Loadable::Loaded((0..TOP_MIXES.len()).map(top_mix).collect());
     // New releases: this autumn's records, newest first, and their songs.
@@ -1700,22 +1699,17 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                 app.user = None;
                 app.settings.web_client_id = Some("developer.spotify.com/dashboard".into());
             }
-            "sign-in-shared-retired" | "sign-in-unknown-client" | "sign-in-not-allowed" => {
+            "sign-in-unknown-client" | "sign-in-not-allowed" => {
                 use crate::backend::SignInProblem;
                 app.auth = AuthStatus::Refused(match surface {
-                    "sign-in-shared-retired" => SignInProblem::SharedRetired,
                     "sign-in-unknown-client" => SignInProblem::UnknownClient,
                     _ => SignInProblem::AccountNotAllowed,
                 });
                 app.user = None;
-                if surface != "sign-in-shared-retired" {
-                    const CLIENT_ID: &str = "0123456789abcdef0123456789abcdef";
-                    app.settings.web_client_id = Some(CLIENT_ID.into());
-                }
+                const CLIENT_ID: &str = "0123456789abcdef0123456789abcdef";
+                app.settings.web_client_id = Some(CLIENT_ID.into());
             }
-            // Settings for a listener still on the shared grant from before
-            // 0.14.2, and for one using their own app.
-            "shared-grant" => app.shared_grant = true,
+            // Settings for a listener using their own app.
             "own-app" => {
                 const CLIENT_ID: &str = "0123456789abcdef0123456789abcdef";
                 app.settings.web_client_id = Some(CLIENT_ID.into());
@@ -1876,8 +1870,6 @@ pub fn apply_flags(app: &mut App, page: Option<&str>, show: Option<&str>) {
                     url: "https://spotifast.rocks/download/".into(),
                 });
             }
-            "personal-app" => app.dialog = Some(Dialog::PersonalAppIntro),
-            "slow-banner" => app.slow_banner = true,
             "audio-key-banner" => app.audio_key_banner = true,
             "many-devices" => {
                 app.show_devices = true;
@@ -4125,41 +4117,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn slow_banner_closes_or_opens_personal_app_setup() {
-        use egui::accesskit::{Action as AccessibleAction, Role};
-
-        for setup in [false, true] {
-            let (ctx, mut app) = accessible_app(&format!("slow-banner-{setup}"));
-            app.slow_banner = true;
-            accessible_frame(&ctx, &mut app, vec![]);
-            let tree = accessible_frame(&ctx, &mut app, vec![]);
-            let button = accessible_node(
-                &tree,
-                if setup {
-                    "Set up personal app"
-                } else {
-                    "Close banner"
-                },
-                Role::Button,
-            );
-            accessible_frame(
-                &ctx,
-                &mut app,
-                vec![accessible_action(button, AccessibleAction::Click, None)],
-            );
-            assert!(!app.slow_banner);
-            assert!(app.dialog.is_none());
-            if setup {
-                assert_eq!(app.page(), &Page::Settings);
-                assert_eq!(app.settings.slow_app_banner.dismissals, 0);
-            } else {
-                assert_eq!(app.settings.slow_app_banner.dismissals, 1);
-            }
-            app.backend.shutdown();
-        }
-    }
-
     /// Refused a key, the next step is one press away.
     #[test]
     fn a_refused_audio_key_leads_to_soloist_setup() {
@@ -4186,7 +4143,6 @@ mod tests {
         for other_device in [false, true] {
             let (ctx, mut app) = accessible_app(&format!("audio-key-banner-{other_device}"));
             app.audio_key_banner = true;
-            app.slow_banner = true;
             app.show_devices = false;
             let title = "Spotify won't let this computer play this song right now.";
             let shows = |tree: &egui::accesskit::TreeUpdate, text: &str| {
@@ -4202,10 +4158,6 @@ mod tests {
             accessible_frame(&ctx, &mut app, vec![]);
             let tree = accessible_frame(&ctx, &mut app, vec![]);
             assert!(shows(&tree, title));
-            assert!(
-                !shows(&tree, "Spotify is being slow on the shared app."),
-                "one banner at a time, the audio key's first"
-            );
             let button = accessible_node(
                 &tree,
                 if other_device {
@@ -4225,57 +4177,9 @@ mod tests {
                 assert!(app.audio_key_banner, "until a device is chosen");
             } else {
                 assert!(!app.audio_key_banner);
-                assert!(app.slow_banner, "the slow banner's turn comes next");
             }
             app.backend.shutdown();
         }
-    }
-
-    #[test]
-    fn personal_app_intro_can_be_dismissed_or_open_setup_with_keyboard_focus() {
-        use egui::accesskit::{Action as AccessibleAction, Role};
-
-        for setup in [false, true] {
-            let (ctx, mut app) = accessible_app(&format!("personal-app-intro-{setup}"));
-            app.dialog = Some(Dialog::PersonalAppIntro);
-            accessible_frame(&ctx, &mut app, vec![]);
-            let tree = accessible_frame(&ctx, &mut app, vec![]);
-            let button = accessible_node(
-                &tree,
-                if setup {
-                    "Set up personal app"
-                } else {
-                    "Not now"
-                },
-                Role::Button,
-            );
-            accessible_frame(
-                &ctx,
-                &mut app,
-                vec![accessible_action(button, AccessibleAction::Click, None)],
-            );
-            assert!(app.dialog.is_none());
-            assert!(app.settings.personal_app_intro_seen);
-            if setup {
-                assert_eq!(app.page(), &Page::Settings);
-                accessible_frame(&ctx, &mut app, vec![]);
-                assert!(
-                    ctx.memory(|memory| memory.has_focus(egui::Id::new("personal-web-client-id")))
-                );
-            }
-            app.backend.shutdown();
-        }
-        let (ctx, mut app) = accessible_app("personal-app-intro-escape");
-        app.dialog = Some(Dialog::PersonalAppIntro);
-        accessible_frame(&ctx, &mut app, vec![]);
-        accessible_frame(
-            &ctx,
-            &mut app,
-            vec![keyboard(egui::Key::Escape, egui::Modifiers::NONE)],
-        );
-        assert!(app.dialog.is_none());
-        assert!(app.settings.personal_app_intro_seen);
-        app.backend.shutdown();
     }
 
     fn settings_filter(ctx: &egui::Context) -> String {
@@ -4590,49 +4494,6 @@ mod tests {
                 "{label} is hidden when nothing matches"
             );
         }
-        app.backend.shutdown();
-    }
-
-    #[test]
-    fn personal_app_setup_clears_a_saved_settings_search() {
-        use egui::accesskit::{Action as AccessibleAction, Role};
-        let (ctx, mut app) = accessible_app("settings-search-setup");
-        app.open(Page::Settings);
-        accessible_frame(&ctx, &mut app, vec![]);
-        let tree = accessible_frame(&ctx, &mut app, vec![]);
-        let field = accessible_node(&tree, "Search settings", Role::TextInput);
-        // Search for something that hides the Account section...
-        accessible_frame(
-            &ctx,
-            &mut app,
-            vec![accessible_action(field, AccessibleAction::Focus, None)],
-        );
-        accessible_frame(&ctx, &mut app, vec![egui::Event::Text("theme".into())]);
-        assert_eq!(settings_filter(&ctx), "theme");
-        // ...leave Settings...
-        app.open(Page::Home);
-        accessible_frame(&ctx, &mut app, vec![]);
-        // ...and enter Personal App setup, which must reveal and focus
-        // the Client ID field instead of landing on a filtered-out row.
-        app.dialog = Some(Dialog::PersonalAppIntro);
-        accessible_frame(&ctx, &mut app, vec![]);
-        let tree = accessible_frame(&ctx, &mut app, vec![]);
-        let setup = accessible_node(&tree, "Set up personal app", Role::Button);
-        accessible_frame(
-            &ctx,
-            &mut app,
-            vec![accessible_action(setup, AccessibleAction::Click, None)],
-        );
-        assert_eq!(app.page(), &Page::Settings);
-        assert!(
-            settings_filter(&ctx).is_empty(),
-            "setup must drop the saved search so its row is visible"
-        );
-        accessible_frame(&ctx, &mut app, vec![]);
-        assert!(
-            ctx.memory(|memory| memory.has_focus(egui::Id::new("personal-web-client-id"))),
-            "the Client ID field takes focus once its row is visible"
-        );
         app.backend.shutdown();
     }
 
@@ -8049,11 +7910,10 @@ mod tests {
     fn home_json_hides_only_the_chosen_recommendation_shelves() {
         let (ctx, mut app) = accessible_app("home-json-visibility");
         let view = crate::ui::home::show;
-        for (made_for_you, recommendations) in
-            [(true, true), (false, true), (true, false), (false, false)]
-        {
+        for made_for_you in [true, false] {
+            // `recommendations` is a shelf from older versions; it hides nothing now.
             app.settings.home = serde_json::from_str(&format!(
-                r#"{{"made_for_you":{{"visible":{made_for_you}}},"recommendations":{{"visible":{recommendations}}}}}"#
+                r#"{{"made_for_you":{{"visible":{made_for_you}}},"recommendations":{{"visible":false}}}}"#
             )).unwrap();
             let size = egui::vec2(1280.0, 3200.0);
             view_frame_sized(&ctx, &mut app, vec![], view, size);
@@ -8070,7 +7930,7 @@ mod tests {
                 assert_eq!(
                     text.iter().any(|(text, _)| text == label),
                     expected,
-                    "{label}, made_for_you={made_for_you}, recommendations={recommendations}"
+                    "{label}, made_for_you={made_for_you}"
                 );
             }
         }
@@ -8412,7 +8272,6 @@ mod tests {
             },
             AuthStatus::Connecting,
             // The longest explanations, beside the setup steps.
-            AuthStatus::Refused(crate::backend::SignInProblem::SharedRetired),
             AuthStatus::Refused(crate::backend::SignInProblem::AccountNotAllowed),
             AuthStatus::Refused(crate::backend::SignInProblem::MalformedClientId),
         ];

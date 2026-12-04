@@ -77,7 +77,6 @@ impl Default for HomeShelfSettings {
 #[serde(default)]
 pub struct HomeSettings {
     pub made_for_you: HomeShelfSettings,
-    pub recommendations: HomeShelfSettings,
 }
 
 /// What moves behind the player bar's controls.
@@ -243,22 +242,6 @@ fn proxy_mode_is_system(mode: &ProxyMode) -> bool {
     *mode == ProxyMode::System
 }
 
-/// How often the banner suggesting a personal app has appeared. It shows at
-/// most once a day, and never again after the listener closed it
-/// [`SlowAppBanner::MAX_DISMISSALS`] times.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SlowAppBanner {
-    /// When it last appeared, as an RFC 3339 timestamp.
-    pub shown_at: Option<String>,
-    /// How many times the listener closed it.
-    pub dismissals: u8,
-}
-
-impl SlowAppBanner {
-    pub const MAX_DISMISSALS: u8 = 3;
-}
-
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -395,13 +378,6 @@ pub struct Settings {
     pub vault_signins: Option<bool>,
     /// Keep animations to a minimum, whatever the system says.
     pub reduce_motion: bool,
-    /// Legacy reminder time, retained for older Siphon versions.
-    pub personal_app_nudge_at: Option<String>,
-    /// The listener has dismissed or followed the personal-app introduction.
-    pub personal_app_intro_seen: bool,
-    /// When the "Spotify is being slow" banner last appeared and how often
-    /// the listener closed it. Kept by the app, not chosen in Settings.
-    pub slow_app_banner: SlowAppBanner,
     /// Local playback has been authorized at least once on this machine, so
     /// the app can resume it silently instead of prompting.
     pub playback_authorized: bool,
@@ -573,9 +549,6 @@ impl Default for Settings {
             local_files_on_phone: true,
             vault_signins: None,
             reduce_motion: false,
-            personal_app_nudge_at: None,
-            personal_app_intro_seen: false,
-            slow_app_banner: SlowAppBanner::default(),
             playback_authorized: false,
             keep_playing_in_background: true,
             tray_icon: TrayIcon::Colour,
@@ -1411,20 +1384,19 @@ mod tests {
 
     #[test]
     fn partial_home_preferences_keep_defaults_and_survive_a_settings_round_trip() {
-        for (home, made_for_you, recommendations) in [
-            ("{}", true, true),
-            (r#"{"made_for_you":{"visible":false}}"#, false, true),
-            (r#"{"recommendations":{"visible":false}}"#, true, false),
+        // `recommendations` is a shelf from older versions: still read, and ignored.
+        for (home, made_for_you) in [
+            ("{}", true),
+            (r#"{"made_for_you":{"visible":false}}"#, false),
+            (r#"{"recommendations":{"visible":false}}"#, true),
             (
                 r#"{"made_for_you":{"visible":false},"recommendations":{"visible":false}}"#,
-                false,
                 false,
             ),
         ] {
             let settings: Settings =
                 serde_json::from_str(&format!(r#"{{"volume":12345,"home":{home}}}"#)).unwrap();
             assert_eq!(settings.home.made_for_you.visible, made_for_you);
-            assert_eq!(settings.home.recommendations.visible, recommendations);
             assert_eq!(settings.volume, 12345);
             let restored: Settings =
                 serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
@@ -1432,7 +1404,6 @@ mod tests {
         }
         let old: Settings = serde_json::from_str(r#"{"volume":12345}"#).unwrap();
         assert!(old.home.made_for_you.visible);
-        assert!(old.home.recommendations.visible);
         assert_eq!(old.volume, 12345);
     }
 
@@ -1921,46 +1892,32 @@ mod tests {
         super::ManualProxy::parse(super::ManualKind::Http, "::1", "8080", "", "").unwrap();
     }
 
+    /// Settings files from versions that offered the shared Spotify app
+    /// carry its intro, reminder and banner keys and the Recommendations
+    /// shelf. They still load, and keep everything else.
     #[test]
-    fn personal_app_nudge_time_is_backward_compatible_and_round_trips() {
-        let older: Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(older.personal_app_nudge_at, None);
-        assert!(!older.personal_app_intro_seen);
-
-        let settings = Settings {
-            personal_app_nudge_at: Some("2026-09-03T15:00:00Z".into()),
-            personal_app_intro_seen: true,
-            ..Settings::default()
-        };
-        let json = serde_json::to_string(&settings).unwrap();
-        let restored: Settings = serde_json::from_str(&json).unwrap();
-        assert_eq!(
-            restored.personal_app_nudge_at,
-            settings.personal_app_nudge_at
-        );
-        assert!(restored.personal_app_intro_seen);
-    }
-
-    #[test]
-    fn slow_app_banner_state_is_backward_compatible_and_round_trips() {
-        let older: Settings = serde_json::from_str(r#"{"personal_app_intro_seen":true}"#).unwrap();
-        assert_eq!(older.slow_app_banner, super::SlowAppBanner::default());
-        assert_eq!(older.slow_app_banner.dismissals, 0);
-        let partial: Settings =
-            serde_json::from_str(r#"{"slow_app_banner":{"dismissals":2}}"#).unwrap();
-        assert_eq!(partial.slow_app_banner.dismissals, 2);
-        assert_eq!(partial.slow_app_banner.shown_at, None);
-
-        let settings = Settings {
-            slow_app_banner: super::SlowAppBanner {
-                shown_at: Some("2026-10-21T09:00:00Z".into()),
-                dismissals: 1,
-            },
-            ..Settings::default()
-        };
-        let json = serde_json::to_string(&settings).unwrap();
-        let restored: Settings = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.slow_app_banner, settings.slow_app_banner);
+    fn retired_shared_app_keys_are_ignored_on_load() {
+        let older: Settings = serde_json::from_str(
+            r#"{
+                "volume": 12345,
+                "personal_app_nudge_at": "2026-09-03T15:00:00Z",
+                "personal_app_intro_seen": true,
+                "slow_app_banner": {"shown_at": "2026-10-21T09:00:00Z", "dismissals": 2},
+                "home": {"made_for_you": {"visible": false}, "recommendations": {"visible": false}}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(older.volume, 12345);
+        assert!(!older.home.made_for_you.visible);
+        let json = serde_json::to_string(&older).unwrap();
+        for key in [
+            "personal_app_nudge_at",
+            "personal_app_intro_seen",
+            "slow_app_banner",
+            "recommendations",
+        ] {
+            assert!(!json.contains(key), "{key} is not written back");
+        }
     }
 }
 

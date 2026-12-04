@@ -175,10 +175,6 @@ fn problem_text(locale: crate::i18n::Locale, problem: SignInProblem) -> String {
             locale,
             "Spotify didn't let this account use the app. Sign in with the Spotify account that created it, which needs Premium.",
         ),
-        SignInProblem::SharedRetired => gettext(
-            locale,
-            "Spotify no longer accepts the shared sign-in Encore used before. Set up your own Spotify app to keep listening.",
-        ),
         SignInProblem::Expired => {
             gettext(locale, "Your Spotify sign-in expired. Please sign in again.")
         }
