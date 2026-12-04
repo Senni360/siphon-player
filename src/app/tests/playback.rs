@@ -5254,3 +5254,149 @@ fn hybrid_filtered_local_rows_keep_metadata_and_queue_gestures_keep_occurrences(
     assert_eq!(app.queued_rows_len(), 1);
     app.backend.shutdown();
 }
+
+/// What each remote play sent, shuffled or not, and to which device.
+fn sent_plays(app: &App) -> Vec<(Option<String>, PlayRequest)> {
+    app.backend
+        .take_remote_play_requests()
+        .into_iter()
+        .filter_map(|request| match request {
+            ApiRequest::Remote {
+                action: RemoteAction::Play(Some(play)),
+                device_id,
+            }
+            | ApiRequest::ShufflePlay { device_id, play } => Some((device_id, play)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Fills Liked Songs with `count` loaded songs and returns their URIs.
+fn liked_rows(app: &mut App, count: usize) -> Vec<String> {
+    let uris: Vec<String> = (0..count)
+        .map(|row| format!("spotify:track:liked{row:04}"))
+        .collect();
+    app.library.liked.items = uris
+        .iter()
+        .map(|uri| crate::api::models::SavedTrack {
+            track: Track {
+                uri: uri.clone(),
+                ..Default::default()
+            },
+            added_at: None,
+        })
+        .collect();
+    app.library.liked.total = Some(count as u32);
+    uris
+}
+
+const LIKED_SONGS: &str = "spotify:user:me:collection";
+
+/// #1464: Soloist answers a Liked Songs context with 404, so our own
+/// Soloist is sent at most 500 of the loaded songs, centred on the chosen
+/// one, which plays first, and never the context.
+#[test]
+fn liked_songs_on_our_own_soloist_play_as_a_window_of_songs() {
+    let mut app = test_app("soloist-liked-window");
+    app.soloist_device_id = Some("soloist".into());
+    app.selected_device = Some("soloist".into());
+    app.shuffle_wanted = false;
+    assert!(matches!(app.target(), Target::Remote(Some(ref id)) if id == "soloist"));
+    for (count, chosen, start) in [
+        (120, 37, 0),
+        (500, 499, 0),
+        (1_200, 10, 0),
+        (1_200, 900, 650),
+        (1_200, 1_190, 700),
+    ] {
+        let rows = liked_rows(&mut app, count);
+        let mut request = PlayRequest::context(LIKED_SONGS).starting_at_uri(rows[chosen].clone());
+        request.position_ms = 4_000;
+        app.play_request(request, false);
+        let sent = sent_plays(&app);
+        let [(device, play)] = sent.as_slice() else {
+            panic!("one play for row {chosen} of {count}: {sent:?}");
+        };
+        assert_eq!(device.as_deref(), Some("soloist"));
+        assert_eq!(play.context_uri, None);
+        assert_eq!(play.offset_uri, None);
+        assert_eq!(play.uris.len(), count.min(500));
+        assert_eq!(play.uris[0], rows[start]);
+        assert_eq!(play.offset_position, Some((chosen - start) as u32));
+        assert_eq!(
+            play.uris[chosen - start],
+            rows[chosen],
+            "the chosen song plays first"
+        );
+        assert_eq!(play.position_ms, 4_000);
+    }
+
+    // A row chosen by its place plays the same way.
+    let rows = liked_rows(&mut app, 30);
+    app.play_request(
+        PlayRequest::context(LIKED_SONGS).starting_at_index(12),
+        false,
+    );
+    let sent = sent_plays(&app);
+    assert!(matches!(sent.as_slice(),
+        [(_, play)] if play.context_uri.is_none()
+            && play.uris == rows
+            && play.offset_position == Some(12)
+    ));
+
+    // Before Liked Songs have loaded, the chosen song goes alone.
+    app.library.liked.items.clear();
+    app.play_request(
+        PlayRequest::context(LIKED_SONGS).starting_at_uri("spotify:track:later"),
+        false,
+    );
+    let sent = sent_plays(&app);
+    assert!(matches!(sent.as_slice(),
+        [(_, play)] if play.context_uri.is_none() && play.uris == ["spotify:track:later"]
+    ));
+    app.backend.shutdown();
+}
+
+/// Only our own Soloist needs the songs: another Connect device and this
+/// computer still play Liked Songs as their context.
+#[test]
+fn liked_songs_elsewhere_keep_their_context() {
+    let mut app = test_app("soloist-liked-elsewhere");
+    app.soloist_device_id = Some("soloist".into());
+    app.shuffle_wanted = false;
+    let rows = liked_rows(&mut app, 600);
+
+    app.selected_device = Some("speaker".into());
+    app.play_request(
+        PlayRequest::context(LIKED_SONGS).starting_at_uri(rows[3].clone()),
+        false,
+    );
+    let sent = sent_plays(&app);
+    assert!(matches!(sent.as_slice(),
+        [(Some(device), play)] if device == "speaker"
+            && play.context_uri.as_deref() == Some(LIKED_SONGS)
+            && play.uris.is_empty()
+            && play.offset_uri.as_ref() == Some(&rows[3])
+    ));
+
+    app.selected_device = None;
+    app.local_ready = true;
+    app.local.connected = true;
+    assert!(matches!(app.target(), Target::Local));
+    app.backend.take_player_commands();
+    app.play_request(
+        PlayRequest::context(LIKED_SONGS).starting_at_uri(rows[3].clone()),
+        false,
+    );
+    assert!(sent_plays(&app).is_empty());
+    assert!(
+        app.backend
+            .take_player_commands()
+            .iter()
+            .any(|command| matches!(
+                command,
+                PlayerCommand::Load(load) if load.context_uri.as_deref() == Some(LIKED_SONGS)
+            ))
+    );
+    app.backend.shutdown();
+}

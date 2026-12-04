@@ -1119,3 +1119,9 @@ from Spotify and exposes a loopback-only WebSocket control API. Its device
 must match exactly one device in the signed-in account before control begins.
 Its own streaming connections do not use Siphon's proxy setting. Signing out
 stops it, revokes its key and removes its account pairing files.
+
+Soloist answers a Liked Songs context (`spotify:user:…:collection`) with
+404 (#1464). Played on Siphon's own Soloist, Liked Songs are sent as a list
+of up to 500 of the loaded songs around the chosen one, which plays first;
+before they have loaded, the chosen song is sent alone. This computer and
+other Connect devices still receive the Liked Songs context.

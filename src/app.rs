@@ -10716,6 +10716,7 @@ impl App {
             }
             Target::Remote(Some(device_id)) => {
                 self.queued_play = None;
+                let request = self.soloist_play(&device_id, request);
                 if shuffle {
                     self.backend.api(ApiRequest::ShufflePlay {
                         device_id: Some(device_id),
@@ -10759,6 +10760,28 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Soloist answers a Liked Songs context with 404 (#1464), so our own
+    /// Soloist is sent the songs instead, as a window of the loaded Liked
+    /// Songs around the chosen one. Every other device, and this computer,
+    /// keeps the context.
+    fn soloist_play(&self, device_id: &str, request: PlayRequest) -> PlayRequest {
+        let liked = request
+            .context_uri
+            .as_deref()
+            .is_some_and(|context| context.ends_with(":collection"));
+        if !liked || self.soloist_device_id.as_deref() != Some(device_id) {
+            return request;
+        }
+        let rows: Vec<&str> = self
+            .library
+            .liked
+            .items
+            .iter()
+            .map(|item| item.track.uri.as_str())
+            .collect();
+        soloist_liked_window(&rows, request)
     }
 
     /// A playlist's disk cache has been read. Whether or not the page
@@ -15545,6 +15568,55 @@ pub(crate) fn local_file_key(uri: &str) -> String {
     librespot_core::SpotifyUri::from_uri(uri)
         .map(|uri| uri.to_uri())
         .unwrap_or_default()
+}
+
+/// The most Liked Songs sent to Soloist in place of their context.
+const SOLOIST_LIKED_WINDOW: usize = 500;
+
+/// Liked Songs as Soloist can play them (#1464): up to
+/// [`SOLOIST_LIKED_WINDOW`] of the loaded `rows` around the chosen song, as a
+/// list with no context, starting at that song. The chosen song is the
+/// request's offset, by URI or by row; with none, the list starts at the
+/// first song. A chosen song that is not loaded yet is sent alone, and with
+/// nothing loaded and nothing chosen the request is left as it was.
+fn soloist_liked_window(rows: &[&str], request: PlayRequest) -> PlayRequest {
+    let chosen = request.offset_uri.clone().or_else(|| {
+        request
+            .offset_position
+            .and_then(|position| rows.get(position as usize))
+            .map(|uri| (*uri).to_string())
+    });
+    let songs: Vec<&str> = rows
+        .iter()
+        .copied()
+        .filter(|uri| uri.starts_with("spotify:track:"))
+        .collect();
+    let index = match &chosen {
+        Some(uri) => songs.iter().position(|song| song == uri),
+        None => (!songs.is_empty()).then_some(0),
+    };
+    let Some(index) = index else {
+        return match chosen {
+            Some(uri) => PlayRequest {
+                position_ms: request.position_ms,
+                ..PlayRequest::tracks(vec![uri])
+            },
+            None => request,
+        };
+    };
+    let start = index
+        .saturating_sub(SOLOIST_LIKED_WINDOW / 2)
+        .min(songs.len().saturating_sub(SOLOIST_LIKED_WINDOW));
+    let end = (start + SOLOIST_LIKED_WINDOW).min(songs.len());
+    PlayRequest {
+        uris: songs[start..end]
+            .iter()
+            .map(|uri| (*uri).to_string())
+            .collect(),
+        offset_position: Some((index - start) as u32),
+        position_ms: request.position_ms,
+        ..PlayRequest::default()
+    }
 }
 
 /// The URI a load's offset should name: a local file is matched by librespot
