@@ -444,7 +444,10 @@ impl ApiRequest {
                 .iter()
                 .flat_map(|show| [show.id.as_str(), show.uri.as_str()])
                 .collect(),
-            Self::Remote { play, .. } => play.as_ref().map(play_resources).unwrap_or_default(),
+            Self::Remote { action, .. } => match action {
+                RemoteAction::Play(Some(play)) => play_resources(play),
+                _ => Vec::new(),
+            },
             Self::ShufflePlay { play, .. } => play_resources(play),
             Self::FollowedArtists { after } => after.as_deref().into_iter().collect(),
             Self::Me
