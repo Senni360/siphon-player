@@ -4268,6 +4268,41 @@ fn hybrid_connect_stop_retry_keeps_position_pause_intent_and_occurrence() {
     }
 }
 
+/// Encore: a hybrid Spotify song whose load failed while the session was
+/// down comes back from the engine as `Interrupted`, which loads the same
+/// row again: nothing is skipped, and nobody is told Spotify plays the song
+/// only in its own player. The same failure with the session up is the
+/// song's own, and is.
+#[test]
+fn a_hybrid_retry_after_an_offline_failure_keeps_the_row() {
+    use crate::player::HybridEvent;
+    let mut app = hybrid_fixture();
+    start_hybrid_fixture(&mut app);
+    let tag = app.hybrid_tag().unwrap();
+    let queue = queue_uris(&app);
+    app.backend.take_hybrid_commands();
+    app.handle_hybrid_event(tag, HybridEvent::Interrupted);
+    let retry = app.hybrid_tag().unwrap();
+    assert_eq!(retry.occurrence, tag.occurrence);
+    assert!(matches!(app.backend.take_hybrid_commands().first(),
+        Some(crate::backend::HybridCommand::Load { tag: actual, track, .. })
+            if *actual == retry && track.uri == "spotify:track:a"
+    ));
+    assert_eq!(queue_uris(&app), queue);
+    assert!(!app.hybrid.told_own_player);
+
+    app.handle_hybrid_event(
+        retry,
+        HybridEvent::Failed(crate::player::SPOTIFY_TRACK_UNAVAILABLE.into()),
+    );
+    assert!(app.hybrid.told_own_player);
+    assert!(
+        app.hybrid_tag()
+            .is_none_or(|next| next.occurrence != tag.occurrence)
+    );
+    app.backend.shutdown();
+}
+
 #[test]
 fn a_song_spotify_refuses_is_skipped_without_stopping_the_queue() {
     let mut app = hybrid_fixture();

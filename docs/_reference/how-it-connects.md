@@ -388,6 +388,43 @@ for the new session. The song plays on through failed reconnection attempts
 that are retried; choosing something else, changing audio settings, signing
 out, or a reconnection that gives up stops it.
 
+A song can also stall while the session still looks connected: a socket
+hangs, and the song stops moving without an error (#999, #763). Every 250 ms
+the engine looks at the Connect song while it plays or loads. Any change in
+its position, its track, its playing or loading state counts as progress;
+seven seconds without any is a stall, a second before librespot would give
+up on the fetch (at eight seconds) and skip the song. Waiting is not
+stalling, and each of these starts the seven seconds over: the output being
+opened, checked or reopened, or a song held for a device another app took;
+and the session backing off after Spotify refused an audio key. A paused
+song never stalls. Neither does anything Siphon plays itself: while a hybrid
+Spotify song plays from the app's own queue, or SoundCloud or YouTube holds
+the output, the watch stands down, and those players keep their own
+recovery.
+
+A stalled song is held where it stopped: its position stops counting and it
+shows as loading. The engine pauses its decoder, so librespot's own give-up
+cannot skip the song, and ends the session as if it had dropped, which keeps
+the playback, context and queue for the next one. The reconnect described
+above then picks the same song up at the position where it stopped. What the
+ending session still reports about the stalled song (its pause, stop, or an
+unavailable fetch) is hidden, so no error flashes while it reloads; the
+reload is a new request, and its own failure does show. A pause or play
+pressed while the song is held goes to its player and is kept by the
+pickup. If the stalled session has not ended five seconds later, its engine
+is replaced anyway, so a hung socket cannot hold the pickup up, and that
+session ends without a word whenever it does. A song that stalls while a
+reconnect is still picking it up waits for that pickup. A recovery counts
+once the song sounds again: after three in ten minutes, the next stall stops
+reconnecting, pauses the song where it stopped and says playback keeps
+stalling, and pressing play tries again. These checks read only the player's
+own state and send nothing over the network.
+
+A hybrid Spotify song whose load fails because the session is down is not
+taken for a song Spotify withholds: the same queue row is tried again on the
+replacement session, instead of being skipped with the note that Spotify
+plays it only in its own player.
+
 ## What the client stores
 
 - Since 0.8.0, the Web API grant
