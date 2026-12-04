@@ -475,6 +475,9 @@ impl App {
             volume: now.volume_percent,
             device: (!now.local).then(|| now.device_name.clone()).flatten(),
             next: upcoming,
+            tint: self
+                .now_playing_palette()
+                .and_then(|palette| palette.first().copied()),
         }
     }
 

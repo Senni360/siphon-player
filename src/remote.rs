@@ -256,6 +256,11 @@ pub struct Snapshot {
     /// Where the sound is, when that's somewhere else.
     pub device: Option<String>,
     pub next: Vec<Song>,
+    /// The playing cover's accent as `[r, g, b]`, the first colour of its
+    /// palette, so the phone glows with the colour this computer shows. Left out
+    /// until the cover has been read, and while colours from art are turned off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tint: Option<[u8; 3]>,
 }
 
 impl Snapshot {
@@ -374,6 +379,26 @@ mod tests {
             ..later(11_000)
         };
         assert!(paused.differs(&sent, second));
+        let tinted = Snapshot {
+            tint: Some([200, 40, 40]),
+            ..later(11_000)
+        };
+        assert!(
+            tinted.differs(&sent, second),
+            "a cover read after the song started still reaches the phone"
+        );
+    }
+
+    #[test]
+    fn the_tint_goes_to_the_phone_only_once_there_is_one() {
+        let tinted = Snapshot {
+            tint: Some([200, 40, 7]),
+            ..Default::default()
+        };
+        let told = serde_json::to_value(&tinted).unwrap();
+        assert_eq!(told["tint"], serde_json::json!([200, 40, 7]));
+        let text = serde_json::to_string(&Snapshot::default()).unwrap();
+        assert!(!text.contains("tint"), "no tint is left out: {text}");
     }
 
     #[test]

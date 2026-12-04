@@ -370,6 +370,46 @@ fn the_phone_is_told_this_computer_can_download() {
 }
 
 #[test]
+fn the_phone_glows_with_the_playing_covers_accent_once_it_is_read() {
+    let mut app = test_app("remote-tint");
+    let cover = "https://i.scdn.co/image/remote-tint";
+    app.frame_now = Some(NowPlaying {
+        local: true,
+        device_name: None,
+        device_kind: None,
+        uri: "spotify:track:tinted".into(),
+        id: None,
+        title: "Tinted".into(),
+        artists: Vec::new(),
+        subtitle: String::new(),
+        album_name: String::new(),
+        album_id: None,
+        show_id: None,
+        art_url: Some(cover.into()),
+        art_small: Some(cover.into()),
+        duration_ms: 180_000,
+        position_ms: 0,
+        playing: true,
+        loading: false,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        volume_percent: 50,
+        can_control: true,
+        can_set_volume: true,
+        is_episode: false,
+        resuming: false,
+    });
+    assert_eq!(app.remote_snapshot().tint, None, "the cover isn't read yet");
+    app.art_palettes
+        .insert(cover.into(), vec![[200, 40, 40], [40, 40, 200]]);
+    assert_eq!(
+        app.remote_snapshot().tint,
+        Some([200, 40, 40]),
+        "the accent"
+    );
+}
+
+#[test]
 fn the_phones_home_carries_new_releases_as_what_they_are() {
     let mut app = test_app("remote-releases");
     app.for_you = Loadable::Loaded(crate::for_you::ForYou {
