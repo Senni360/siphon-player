@@ -10232,12 +10232,15 @@ impl App {
     /// playing context, and the most recently used pages. History does not
     /// protect a page from the cap. Track metadata is an LRU of 800.
     /// Table-row copies of dropped playlist and album pages go with them.
+    /// The covers' colours and the accounts' artist links, which only ever
+    /// grow, are held to a size too.
     fn evict_stale_pages(&mut self) {
         const MAX_PLAYLIST_PAGES: usize = 12;
         const MAX_ALBUM_PAGES: usize = 16;
         const MAX_ARTIST_PAGES: usize = 10;
         const MAX_SHOW_PAGES: usize = 8;
         const MAX_RADIO_PAGES: usize = 6;
+        const MAX_SOUNDCLOUD_PAGES: usize = 8;
         const MAX_TRACK_CACHE: usize = 800;
 
         let mut protected_playlists = HashSet::new();
@@ -10250,11 +10253,17 @@ impl App {
         let mut protected_artists = HashSet::new();
         let mut protected_shows = HashSet::new();
         let mut protected_radios = HashSet::new();
+        let mut protected_soundcloud = HashSet::new();
         if let Some(seed) = self
             .playing_context_uri()
             .and_then(|uri| util::station_seed(&uri))
         {
             protected_radios.insert(seed);
+        }
+        if let Some(uri) = self.playing_context_uri()
+            && self.soundcloud_pages.contains_key(&uri)
+        {
+            protected_soundcloud.insert(uri);
         }
         match self.page() {
             Page::Playlist(id) => {
@@ -10271,6 +10280,9 @@ impl App {
             }
             Page::Radio(seed) => {
                 protected_radios.insert(seed.clone());
+            }
+            Page::SoundCloud(uri) => {
+                protected_soundcloud.insert(uri.clone());
             }
             _ => {}
         }
@@ -10329,12 +10341,20 @@ impl App {
             &protected_radios,
             MAX_RADIO_PAGES,
         );
+        evict_lru_map(
+            &mut self.soundcloud_pages,
+            &self.page_used,
+            |uri| Page::SoundCloud(uri.to_string()),
+            &protected_soundcloud,
+            MAX_SOUNDCLOUD_PAGES,
+        );
         self.page_used.retain(|page, _| match page {
             Page::Playlist(id) => self.playlist_pages.contains_key(id),
             Page::Album(id) => self.album_pages.contains_key(id),
             Page::Artist(id) => self.artist_pages.contains_key(id),
             Page::Show(id) => self.show_pages.contains_key(id),
             Page::Radio(seed) => self.radio_pages.contains_key(seed),
+            Page::SoundCloud(uri) => self.soundcloud_pages.contains_key(uri),
             _ => true,
         });
         if self.track_cache.len() > MAX_TRACK_CACHE {
@@ -10355,8 +10375,60 @@ impl App {
                 self.track_used.remove(&id);
             }
         }
+        self.evict_art_palettes();
+        self.evict_artist_links();
         let current = self.page().clone();
         self.retain_table_rows(&current);
+    }
+
+    /// Holds the covers' colours to `MAX_ART_PALETTES`, keeping the playing
+    /// cover's. A cover's tint goes with its palette, so the next time it is
+    /// shown both are read again instead of the palette staying lost.
+    fn evict_art_palettes(&mut self) {
+        const MAX_ART_PALETTES: usize = 512;
+        if self.art_palettes.len() <= MAX_ART_PALETTES {
+            return;
+        }
+        let playing: Vec<String> = self
+            .now_playing()
+            .map(|now| [now.art_small, now.art_url].into_iter().flatten().collect())
+            .unwrap_or_default();
+        let overflow = self.art_palettes.len() - MAX_ART_PALETTES;
+        let mut victims: Vec<String> = self
+            .art_palettes
+            .keys()
+            .filter(|url| !playing.contains(url))
+            .cloned()
+            .collect();
+        victims.sort();
+        for url in victims.into_iter().take(overflow) {
+            self.art_palettes.remove(&url);
+            self.accents.remove(&url);
+        }
+    }
+
+    /// Holds the accounts' artist links to `MAX_ARTIST_LINKS`. Links to
+    /// artists the listener saved, which Home's news is read from, go last.
+    /// The backend keeps every link and sends the whole set again whenever
+    /// one changes.
+    fn evict_artist_links(&mut self) {
+        const MAX_ARTIST_LINKS: usize = 2048;
+        if self.artist_links.len() <= MAX_ARTIST_LINKS {
+            return;
+        }
+        let overflow = self.artist_links.len() - MAX_ARTIST_LINKS;
+        let mut victims: Vec<(bool, String)> = self
+            .artist_links
+            .iter()
+            .map(|(uri, (id, _))| {
+                let saved = self.is_saved(&format!("spotify:artist:{id}")) == Some(true);
+                (saved, uri.clone())
+            })
+            .collect();
+        victims.sort();
+        for (_, uri) in victims.into_iter().take(overflow) {
+            self.artist_links.remove(&uri);
+        }
     }
 
     // ---- playback --------------------------------------------------------------
@@ -28574,6 +28646,86 @@ mod tests {
             !app.table_rows.contains_key(&Page::Playlist("pl0".into())),
             "its table-row copy must go with it"
         );
+    }
+
+    /// SoundCloud and YouTube pages are held to a size like the others: the
+    /// least recently used go, never the open page or the playing context.
+    #[test]
+    fn evict_stale_pages_drops_old_soundcloud_pages_but_not_the_open_or_playing_one() {
+        let mut app = headless_app();
+        let base = Instant::now();
+        let uri = |i: u64| format!("soundcloud:playlist:{i}");
+        for i in 0..12 {
+            app.soundcloud_pages
+                .insert(uri(i), crate::model::SoundCloudPage::default());
+            app.page_used
+                .insert(Page::SoundCloud(uri(i)), base + Duration::from_millis(i));
+        }
+        // The oldest two are the open page and the playing context.
+        app.history.push(Page::SoundCloud(uri(0)));
+        app.history_index = app.history.len() - 1;
+        app.assumed_context = Some(AssumedContext {
+            uri: uri(1),
+            shuffle: None,
+            at: Instant::now(),
+        });
+        app.evict_stale_pages();
+        assert_eq!(app.soundcloud_pages.len(), 8);
+        assert!(app.soundcloud_pages.contains_key(&uri(0)), "the open page");
+        assert!(
+            app.soundcloud_pages.contains_key(&uri(1)),
+            "the playing one"
+        );
+        for i in 2..6 {
+            assert!(!app.soundcloud_pages.contains_key(&uri(i)), "{i} is oldest");
+            assert!(!app.page_used.contains_key(&Page::SoundCloud(uri(i))));
+        }
+        for i in 6..12 {
+            assert!(app.soundcloud_pages.contains_key(&uri(i)), "{i} is recent");
+        }
+        app.backend.shutdown();
+    }
+
+    /// The covers' colours and the artist links only ever grew. They are
+    /// held to a size, keeping the playing cover and links to saved artists.
+    #[test]
+    fn evict_stale_pages_holds_cover_colours_and_artist_links_to_a_size() {
+        let mut app = headless_app();
+        let art = |i: usize| format!("https://art.example/{i:04}");
+        for i in 0..520 {
+            app.art_palettes.insert(art(i), vec![[1, 2, 3]]);
+            app.accents.insert(art(i), egui::Color32::WHITE);
+        }
+        // The playing cover sorts first, so it would be the first to go.
+        app.local_ready = true;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "spotify:track:a".into(),
+            art_url: Some(art(0)),
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        let link = |i: usize| format!("soundcloud:user:{i:05}");
+        for i in 0..2050 {
+            app.artist_links
+                .insert(link(i), (format!("artist{i}"), format!("Artist {i}")));
+        }
+        app.saved.insert("spotify:artist:artist0".into(), true);
+        app.evict_stale_pages();
+        assert_eq!(app.art_palettes.len(), 512);
+        assert!(app.art_palettes.contains_key(&art(0)), "the playing cover");
+        assert!(app.now_playing_palette().is_some());
+        for i in 1..9 {
+            assert!(!app.art_palettes.contains_key(&art(i)));
+            assert!(
+                !app.accents.contains_key(&art(i)),
+                "a tint goes with its palette, so both are read again"
+            );
+        }
+        assert_eq!(app.artist_links.len(), 2048);
+        assert!(app.artist_links.contains_key(&link(0)), "a saved artist");
+        assert!(!app.artist_links.contains_key(&link(1)));
+        assert!(!app.artist_links.contains_key(&link(2)));
+        app.backend.shutdown();
     }
 
     #[test]
