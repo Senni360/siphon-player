@@ -101,6 +101,10 @@ pub fn playlist_item(text: &str) -> Option<String> {
 /// Personalized playlists report their context with the owner embedded,
 /// `spotify:user:NAME:playlist:ID`, while the app's models hold the plain
 /// `spotify:playlist:ID`; strict comparisons need the one shape.
+///
+/// An account's Liked Songs, `spotify:user:ID:collection`, comes back with
+/// the id percent-encoded as [`liked_songs_uri`] writes it, so a raw and an
+/// already-encoded id name the same collection.
 pub fn canonical_context_uri(uri: &str) -> String {
     if let Some(rest) = uri.strip_prefix("spotify:user:") {
         const PLAYLIST: &str = ":playlist:";
@@ -110,8 +114,30 @@ pub fn canonical_context_uri(uri: &str) -> String {
                 return format!("spotify:playlist:{id}");
             }
         }
+        if let Some(raw) = rest.strip_suffix(":collection")
+            && !raw.is_empty()
+            && !raw.contains(':')
+            && let Ok(user_id) = percent_encoding::percent_decode_str(raw).decode_utf8()
+        {
+            return liked_songs_uri(&user_id);
+        }
     }
     uri.to_owned()
+}
+
+/// The URI of an account's Liked Songs. Spotify user ids can hold any
+/// character, so everything but the RFC 3986 unreserved set is
+/// percent-encoded and the id can never break the URI's `:` structure.
+pub fn liked_songs_uri(user_id: &str) -> String {
+    const USER_ID: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~');
+    format!(
+        "spotify:user:{}:collection",
+        percent_encoding::utf8_percent_encode(user_id, USER_ID)
+    )
 }
 
 /// The canonical `spotify:<kind>:<id>` behind `text`, or `None` when it is
@@ -500,6 +526,55 @@ mod tests {
         ] {
             assert_eq!(parse(invalid), None, "{invalid}");
         }
+    }
+
+    #[test]
+    fn liked_songs_uri_encodes_everything_but_unreserved_characters() {
+        assert_eq!(
+            liked_songs_uri("Plain-user_1.2~3"),
+            "spotify:user:Plain-user_1.2~3:collection"
+        );
+        assert_eq!(
+            liked_songs_uri("a b"),
+            "spotify:user:a%20b:collection",
+            "a space"
+        );
+        assert_eq!(
+            liked_songs_uri("Jürgen"),
+            "spotify:user:J%C3%BCrgen:collection",
+            "UTF-8 bytes"
+        );
+        assert_eq!(
+            liked_songs_uri("x:y/z?#%+"),
+            "spotify:user:x%3Ay%2Fz%3F%23%25%2B:collection",
+            "punctuation, including the URI's own separator"
+        );
+    }
+
+    #[test]
+    fn raw_and_encoded_liked_songs_contexts_share_one_uri() {
+        for id in ["plain", "a b", "Jürgen", "x/y?#%+", "名前"] {
+            let encoded = liked_songs_uri(id);
+            let raw = format!("spotify:user:{id}:collection");
+            assert_eq!(canonical_context_uri(&raw), encoded, "raw {id}");
+            assert_eq!(canonical_context_uri(&encoded), encoded, "encoded {id}");
+        }
+        assert_eq!(
+            canonical_context_uri("spotify:user:a%3Ab:collection"),
+            "spotify:user:a%3Ab:collection",
+            "an encoded separator stays encoded"
+        );
+        for unchanged in [
+            "spotify:user::collection",
+            "spotify:user:a:b:collection",
+            "spotify:user:bad%FFutf8:collection",
+        ] {
+            assert_eq!(canonical_context_uri(unchanged), unchanged);
+        }
+        assert_eq!(
+            canonical_context_uri("spotify:user:me:playlist:abc"),
+            "spotify:playlist:abc"
+        );
     }
 }
 #[test]

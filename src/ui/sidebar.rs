@@ -57,7 +57,7 @@ fn entry_play_uri(app: &App, entry: &Entry) -> Option<String> {
     if entry.liked {
         app.user
             .as_ref()
-            .map(|user| format!("spotify:user:{}:collection", user.id))
+            .map(|user| crate::link::liked_songs_uri(&user.id))
     } else if entry.uri.is_empty() {
         None
     } else {
@@ -496,18 +496,24 @@ fn order_entries(app: &App, shelf: Filter, sort: LibrarySort, entries: &mut [Ent
         }
         LibrarySort::RecentlyPlayed => {
             let ranks = first_ranks(app.recent_contexts.iter().map(String::as_str));
-            let liked_uri = app
+            // Play history may name the collection with the id raw or
+            // encoded, so Liked Songs compares canonical forms.
+            let liked_rank = app
                 .user_id()
-                .map(|id| format!("spotify:user:{id}:collection"));
+                .map(crate::link::liked_songs_uri)
+                .and_then(|liked| {
+                    app.recent_contexts.iter().position(|held| {
+                        held.ends_with(":collection")
+                            && crate::link::canonical_context_uri(held) == liked
+                    })
+                });
             entries.sort_by_cached_key(|entry| {
-                let key = if entry.liked {
-                    liked_uri.as_deref()
+                if entry.liked {
+                    liked_rank
                 } else {
-                    Some(entry.uri.as_str())
-                };
-                key.and_then(|key| ranks.get(key))
-                    .copied()
-                    .unwrap_or(usize::MAX)
+                    ranks.get(entry.uri.as_str()).copied()
+                }
+                .unwrap_or(usize::MAX)
             });
         }
         LibrarySort::RecentlyAdded => entries
@@ -3029,7 +3035,7 @@ fn entry_menu(app: &mut App, response: &egui::Response, entry: &Entry, custom_or
                 ) && let Some(user) = &app.user
                 {
                     app.actions.push(Action::PlayContext {
-                        uri: format!("spotify:user:{}:collection", user.id),
+                        uri: crate::link::liked_songs_uri(&user.id),
                         offset_uri: None,
                         offset_index: None,
                     });
@@ -4128,7 +4134,7 @@ mod ordering_tests {
         app.settings.liked_songs_pinned = false;
         app.recent_contexts = vec![
             uri("a"),
-            format!("spotify:user:{}:collection", app.user_id().unwrap()),
+            crate::link::liked_songs_uri(app.user_id().unwrap()),
             uri("c"),
         ];
         app.settings
@@ -4180,6 +4186,43 @@ mod ordering_tests {
         drop_playlist_row(&mut app, &entries, 0, end, LIKED_SONGS_KEY);
         apply_actions(&mut app);
         assert_eq!(full_playlist_order(&app).last().unwrap(), LIKED_SONGS_KEY);
+        app.backend.shutdown();
+    }
+
+    /// An account id outside ASCII still finds Liked Songs in the play
+    /// history, whether Spotify reported the collection encoded or raw.
+    #[test]
+    fn recent_play_places_liked_songs_for_a_non_ascii_account() {
+        let mut app = app("liked-non-ascii");
+        app.settings.liked_songs_pinned = false;
+        app.user.as_mut().unwrap().id = "Jürgen 名前".into();
+        app.settings
+            .library_sort
+            .insert(Filter::Playlists, LibrarySort::RecentlyPlayed);
+        let expected = [
+            uri("a"),
+            LIKED_SONGS_KEY.into(),
+            uri("c"),
+            uri("b"),
+            uri("d"),
+        ];
+        for liked in [
+            crate::link::liked_songs_uri("Jürgen 名前"),
+            "spotify:user:Jürgen 名前:collection".to_string(),
+        ] {
+            app.recent_contexts = vec![uri("a"), liked.clone(), uri("c")];
+            assert_eq!(full_playlist_order(&app), expected, "{liked}");
+        }
+        app.recent_contexts = vec![
+            uri("a"),
+            crate::link::liked_songs_uri("someone-else"),
+            uri("c"),
+        ];
+        assert_eq!(
+            full_playlist_order(&app).last().unwrap(),
+            LIKED_SONGS_KEY,
+            "another account's collection is not this one's Liked Songs"
+        );
         app.backend.shutdown();
     }
 
