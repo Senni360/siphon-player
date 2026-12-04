@@ -1714,11 +1714,6 @@ pub enum Action {
         name: String,
         purpose: GroupPlaylistUse,
     },
-    /// A party's link was opened: ask first, then join.
-    JoinPartyLink {
-        group: String,
-        party: String,
-    },
     SetDiscordPresence(bool),
     ShowToast(String),
     /// The Group page's statistics.

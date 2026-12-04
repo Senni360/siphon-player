@@ -265,10 +265,6 @@ impl HybridQueue {
         self.state.current.as_ref().map(|played| &played.entry)
     }
 
-    pub fn current_source(&self) -> Option<Source> {
-        self.current().map(Entry::source)
-    }
-
     /// The occurrence an explicit Next would play, ignoring repeat-one.
     pub fn next_entry(&self) -> Option<&Entry> {
         self.state.manual.front().or_else(|| {
@@ -283,12 +279,6 @@ impl HybridQueue {
         })
     }
 
-    /// Source for an explicit Next. Use [`Self::upcoming_source`] instead when
-    /// preloading for natural completion, which honors repeat-one.
-    pub fn next_source(&self) -> Option<Source> {
-        self.next_entry().map(Entry::source)
-    }
-
     /// The occurrence to preload for natural track completion. Repeat-one
     /// preloads the current occurrence, even with manual songs waiting.
     pub fn upcoming(&self) -> Option<&Entry> {
@@ -297,10 +287,6 @@ impl HybridQueue {
         } else {
             self.next_entry()
         }
-    }
-
-    pub fn upcoming_source(&self) -> Option<Source> {
-        self.upcoming().map(Entry::source)
     }
 
     /// Up to `limit` future occurrences in the order they sound, beginning
@@ -458,15 +444,6 @@ impl HybridQueue {
         let entries = self.manual_entries(tracks);
         let ids = entries.iter().map(|entry| entry.id).collect();
         self.state.manual.extend(entries);
-        ids
-    }
-
-    pub fn play_next(&mut self, tracks: Vec<Track>) -> Vec<EntryId> {
-        let entries = self.manual_entries(tracks);
-        let ids = entries.iter().map(|entry| entry.id).collect();
-        for entry in entries.into_iter().rev() {
-            self.state.manual.push_front(entry);
-        }
         ids
     }
 
@@ -869,27 +846,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn play_next_puts_the_whole_selection_first_in_given_order() {
-        let mut queue = queue(&["a", "b"]);
-        queue.add_to_queue(tracks(&["old", "last"]));
-        let current_id = queue.current().unwrap().id;
-        let ids = queue.play_next(tracks(&["x", "y", "x"]));
-        assert_eq!(queue.current().unwrap().id, current_id);
-        assert_eq!(upcoming_names(&queue), ["x", "y", "x", "old", "last", "b"]);
-        assert_eq!(
-            queue
-                .playing_next(3)
-                .iter()
-                .map(|entry| entry.id)
-                .collect::<Vec<_>>(),
-            ids
-        );
-        assert_ne!(ids[0], ids[2]);
-        queue.play_next(tracks(&["new"]));
-        assert_eq!(names(queue.playing_next(2)), ["new", "x"]);
-    }
-
     /// Rule 5: skip_to is precisely repeated Next, not URI matching.
     #[test]
     fn skip_to_a_manual_copy_consumes_rows_above_and_keeps_rows_below() {
@@ -988,7 +944,10 @@ mod tests {
         queue.set_position_ms(12345);
         let mut restored = round_trip(&queue);
         assert_eq!(restored.position_ms(), 12345);
-        assert_eq!(restored.current_source(), Some(Source::SoundCloud));
+        assert_eq!(
+            restored.current().map(Entry::source),
+            Some(Source::SoundCloud)
+        );
         for _ in 0..12 {
             assert_eq!(queue.next(), restored.next());
             assert_eq!(queue.snapshot(), restored.snapshot());
@@ -1114,9 +1073,9 @@ mod tests {
             unavailable("bad2"),
         ]);
         assert_eq!(ids.len(), 1);
-        let ids = queue.play_next(vec![track("first"), unavailable("bad3"), track("last")]);
+        let ids = queue.add_to_queue(vec![track("first"), unavailable("bad3"), track("last")]);
         assert_eq!(ids.len(), 2);
-        assert_eq!(upcoming_names(&queue), ["first", "last", "unknown", "b"]);
+        assert_eq!(upcoming_names(&queue), ["unknown", "first", "last", "b"]);
     }
 
     #[test]
@@ -1401,33 +1360,7 @@ mod tests {
     }
 
     #[test]
-    fn source_queries_follow_mixed_context_manual_priority_and_repeat_track() {
-        let mut queue = queue(&["spotify", "soundcloud:track:2", "last"]);
-        assert_eq!(queue.current_source(), Some(Source::Spotify));
-        assert_eq!(queue.upcoming_source(), Some(Source::SoundCloud));
-        queue.add_to_queue(tracks(&["manual"]));
-        assert_eq!(queue.upcoming_source(), Some(Source::Spotify));
-        queue.play_next(tracks(&["soundcloud:track:4"]));
-        assert_eq!(queue.upcoming_source(), Some(Source::SoundCloud));
-        queue.set_repeat(Repeat::Track);
-        assert_eq!(queue.upcoming_source(), Some(Source::Spotify));
-        assert_eq!(queue.next_source(), Some(Source::SoundCloud));
-        queue.next();
-        assert_eq!(queue.current_source(), Some(Source::SoundCloud));
-        queue.set_repeat(Repeat::Off);
-        for expected in [Source::Spotify, Source::SoundCloud, Source::Spotify] {
-            assert_eq!(queue.upcoming_source(), Some(expected));
-            queue.next();
-            assert_eq!(queue.current_source(), Some(expected));
-        }
-        assert_eq!(queue.upcoming_source(), None);
-        queue.next();
-        assert_eq!(queue.current_source(), None);
-        assert_eq!(queue.next_source(), None);
-    }
-
-    #[test]
-    fn next_source_skips_unavailable_rows_and_wraps_only_in_context_repeat() {
+    fn next_entry_skips_unavailable_rows_and_wraps_only_in_context_repeat() {
         let mut queue = HybridQueue::new(42);
         queue.start(
             Context {
@@ -1442,16 +1375,18 @@ mod tests {
             false,
             Repeat::Off,
         );
-        assert_eq!(queue.current_source(), Some(Source::SoundCloud));
-        assert_eq!(queue.next_source(), Some(Source::Spotify));
+        let next = |queue: &HybridQueue| queue.next_entry().map(|entry| entry.track.name.clone());
+        let upcoming = |queue: &HybridQueue| queue.upcoming().map(|entry| entry.track.name.clone());
+        assert_eq!(current(&queue), Some("soundcloud:track:2"));
+        assert_eq!(next(&queue).as_deref(), Some("last"));
         queue.next();
-        assert_eq!(queue.next_source(), None);
+        assert_eq!(next(&queue), None);
         queue.set_repeat(Repeat::Track);
-        assert_eq!(queue.next_source(), None);
-        assert_eq!(queue.upcoming_source(), Some(Source::Spotify));
+        assert_eq!(next(&queue), None);
+        assert_eq!(upcoming(&queue).as_deref(), Some("last"));
         queue.set_repeat(Repeat::Context);
-        assert_eq!(queue.next_source(), Some(Source::SoundCloud));
-        assert_eq!(queue.upcoming_source(), Some(Source::SoundCloud));
+        assert_eq!(next(&queue).as_deref(), Some("soundcloud:track:2"));
+        assert_eq!(upcoming(&queue).as_deref(), Some("soundcloud:track:2"));
     }
 
     #[test]
@@ -1478,7 +1413,10 @@ mod tests {
         assert_eq!(queue.position_ms(), 0);
         queue.set_shuffle(true);
         queue.add_to_queue(tracks(&["soundcloud:track:1"]));
-        assert_eq!(queue.upcoming_source(), Some(Source::SoundCloud));
+        assert_eq!(
+            queue.upcoming().map(Entry::source),
+            Some(Source::SoundCloud)
+        );
         queue.next();
         round_trip(&queue);
         queue.next();
@@ -1549,7 +1487,11 @@ mod tests {
                         queue.add_to_queue(tracks(&["x", "soundcloud:track:7", "x"]));
                     }
                     1 => {
-                        queue.play_next(vec![track("y"), unavailable("bad"), track("y")]);
+                        let ids =
+                            queue.add_to_queue(vec![track("y"), unavailable("bad"), track("y")]);
+                        for (index, id) in ids.into_iter().enumerate() {
+                            queue.move_entry(id, index);
+                        }
                     }
                     2 => {
                         let expected = queue.next_entry().map(|entry| entry.id);

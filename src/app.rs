@@ -12751,7 +12751,6 @@ impl App {
             Action::GroupPlaylist { uri, name, purpose } => {
                 self.group_playlist(uri, name, purpose);
             }
-            Action::JoinPartyLink { group, party } => self.join_party_link(group, party),
             Action::SetDiscordPresence(on) => {
                 self.settings.discord_presence = on;
                 self.mark_settings_dirty();

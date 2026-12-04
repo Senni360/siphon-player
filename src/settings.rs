@@ -358,7 +358,6 @@ pub struct Settings {
     /// Windows always autoscrolls and macOS never does.
     pub middle_click_autoscroll: bool,
     pub search_history: Vec<String>,
-    pub show_shortcut_hints: bool,
     /// An optional personal Spotify Web API application id. The shared
     /// application remains active for coverage when this is present.
     pub web_client_id: Option<String>,
@@ -547,7 +546,6 @@ impl Default for Settings {
             tracklist_compact: false,
             middle_click_autoscroll: false,
             search_history: Vec::new(),
-            show_shortcut_hints: true,
             web_client_id: None,
             phone_linked: false,
             edge_enabled: true,
@@ -1188,6 +1186,22 @@ mod tests {
             assert!(saved.get("audio_backend").is_none());
             assert_eq!(saved["audio_device"], "PipeWire Sound Server");
         }
+    }
+
+    /// Older builds wrote `show_shortcut_hints`. A file that has it still
+    /// loads with every other setting, and the key is not written back.
+    #[test]
+    fn an_old_shortcut_hints_key_is_read_and_ignored() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "show_shortcut_hints": false,
+            "search_history": ["daft punk"],
+            "volume": 37,
+        }))
+        .unwrap();
+        assert_eq!(settings.volume, 37);
+        assert_eq!(settings.search_history, ["daft punk"]);
+        let saved: serde_json::Value = serde_json::from_str(&settings.encode().unwrap()).unwrap();
+        assert!(saved.get("show_shortcut_hints").is_none());
     }
 
     #[test]
