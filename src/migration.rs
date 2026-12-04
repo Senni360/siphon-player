@@ -139,9 +139,7 @@ pub(crate) fn migrate_window_state() -> io::Result<()> {
 }
 
 fn legacy_window_dir() -> Option<std::path::PathBuf> {
-    crate::paths::legacy_flatpak_root()
-        .map(|root| root.join("data/spotifast"))
-        .or_else(|| eframe::storage_dir("spotifast"))
+    eframe::storage_dir("spotifast")
 }
 
 /// The saved window remains usable if migration failed on a read-only folder.

@@ -43,13 +43,6 @@ fn portable() -> fastframe_dirs::Portable {
     }
 }
 
-/// The old Flatpak sandbox's home. Flatpak was Linux-only, which Siphon no
-/// longer builds for, so there is never one; the migration and credential
-/// code that asks keeps its non-Flatpak path.
-pub(crate) fn legacy_flatpak_root() -> Option<PathBuf> {
-    None
-}
-
 pub(crate) fn legacy_installed() -> AppDirs {
     LEGACY_FOLDERS
         .installed()
@@ -319,7 +312,12 @@ impl AppDirs {
     }
 
     pub fn account_playlist_cache_dir(&self, account_id: &str) -> PathBuf {
-        self.playlist_cache_dir().join(account_id)
+        self.playlist_cache_dir().join(path_component(account_id))
+    }
+
+    pub fn playlist_cache_file(&self, account_id: &str, playlist_id: &str) -> PathBuf {
+        self.account_playlist_cache_dir(account_id)
+            .join(format!("{}.json", path_component(playlist_id)))
     }
 
     pub fn liked_songs_cache_file(&self, account_id: &str) -> PathBuf {
@@ -363,6 +361,23 @@ impl AppDirs {
         }
         Ok(())
     }
+}
+
+/// `id` as one file or folder name every supported system accepts. Plain
+/// ASCII names stay as they are, so existing cache folders keep working; any
+/// other name, such as one with `|`, `:` or a leading dot, becomes `~` and
+/// the hex of its bytes.
+fn path_component(id: &str) -> String {
+    let plain = !id.is_empty()
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if plain {
+        return id.to_owned();
+    }
+    let hex: String = id.bytes().map(|byte| format!("{byte:02x}")).collect();
+    format!("~{hex}")
 }
 
 /// One account's JSON file name. Hex encoding also keeps unusual account
@@ -542,6 +557,42 @@ mod tests {
                 dirs.playlist_overlay_file(),
                 dirs.state.join("playlist-overlay.json")
             );
+        }
+    }
+
+    #[test]
+    fn playlist_cache_files_have_names_every_system_accepts() {
+        let dirs = AppDirs {
+            config: PathBuf::from("root").join("config"),
+            state: PathBuf::from("root").join("state"),
+            cache: PathBuf::from("root").join("cache"),
+        };
+        let playlists = dirs.cache.join("playlists");
+        assert_eq!(
+            dirs.playlist_cache_file("alice_1", "37i9dQZF1DXcBWIGoYBM5M"),
+            playlists
+                .join("alice_1")
+                .join("37i9dQZF1DXcBWIGoYBM5M.json")
+        );
+        assert_eq!(
+            dirs.account_playlist_cache_dir("user.name-2"),
+            playlists.join("user.name-2")
+        );
+        assert_eq!(
+            dirs.account_playlist_cache_dir("|-|shadow|-|"),
+            playlists.join("~7c2d7c736861646f777c2d7c")
+        );
+        for (id, name) in [
+            ("|-|shadow|-|", "~7c2d7c736861646f777c2d7c.json"),
+            ("", "~.json"),
+            (".hidden", "~2e68696464656e.json"),
+            ("a/b", "~612f62.json"),
+            ("a:b c", "~613a622063.json"),
+            ("é", "~c3a9.json"),
+        ] {
+            let file = dirs.playlist_cache_file("alice", id);
+            assert_eq!(file, playlists.join("alice").join(name), "{id:?}");
+            assert_eq!(file.parent(), Some(playlists.join("alice").as_path()));
         }
     }
 }

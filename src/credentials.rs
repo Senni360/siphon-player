@@ -615,17 +615,7 @@ pub fn keep_profile(state: &Path) -> std::io::Result<()> {
 /// Record the old folder's key identity inside a staged migration copy.
 /// Never hash the temporary path or rewrite the source profile.
 pub(crate) fn preserve_profile(copy: &Path, source: &Path) -> std::io::Result<()> {
-    let recorded = recorded_profile(source, PROFILE_FILE);
-    // Older Flatpak mapped ~/.local/state into the sandbox without setting
-    // XDG_STATE_HOME. Those grants hashed the logical path, not its host path.
-    if recorded.is_none()
-        && crate::paths::legacy_flatpak_root().is_some()
-        && let Some(home) = std::env::home_dir()
-    {
-        let fallback = profile_of(&home.join(".local/state/spotifast"));
-        fastframe_file::write(&copy.join(ADOPT_FILE), fallback)?;
-    }
-    let profile = recorded.unwrap_or_else(|| profile_of(source));
+    let profile = recorded_profile(source, PROFILE_FILE).unwrap_or_else(|| profile_of(source));
     fastframe_file::write(&copy.join(PROFILE_FILE), profile)
 }
 
