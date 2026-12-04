@@ -14,7 +14,7 @@
 //! is the only output on every platform; on Linux it plays through cpal's
 //! default host, PipeWire, then PulseAudio, then ALSA.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -135,7 +135,29 @@ pub struct AudioControl {
     /// The engine's current retry task, ended when a session takes over the
     /// output's own.
     recovery: Mutex<Option<tokio::task::AbortHandle>>,
+    /// How many [`OutputBusy`] guards are held: the writer or the retry is
+    /// opening the device or waiting on it, so playback that does not move
+    /// meanwhile has not stalled. A count, so a nested guard's drop leaves
+    /// the outer one's hold in place.
+    output_busy: AtomicUsize,
     buffer_ms: u32,
+}
+
+/// Marks the output busy for as long as it lives. Dropping it, on return or
+/// on unwind, gives the hold back.
+struct OutputBusy<'a>(&'a AtomicUsize);
+
+impl<'a> OutputBusy<'a> {
+    fn hold(count: &'a AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(count)
+    }
+}
+
+impl Drop for OutputBusy<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Default)]
@@ -160,6 +182,7 @@ impl AudioControl {
             output_failed: tokio::sync::Notify::new(),
             output: Mutex::new(Weak::new()),
             recovery: Mutex::new(None),
+            output_busy: AtomicUsize::new(0),
             buffer_ms: buffer_ms.clamp(*BUFFER_MS_RANGE.start(), *BUFFER_MS_RANGE.end()),
         })
     }
@@ -258,6 +281,18 @@ impl AudioControl {
         self.waiting().recovered()
     }
 
+    /// Whether the output is busy rather than stalled: a device is being
+    /// opened, a write waits for room in a full queue, or a song is held for
+    /// a device another app took, between the engine's attempts as well as
+    /// during them.
+    pub fn output_busy(&self) -> bool {
+        self.output_busy.load(Ordering::Acquire) > 0 || self.output_waiting()
+    }
+
+    fn hold_output_busy(&self) -> OutputBusy<'_> {
+        OutputBusy::hold(&self.output_busy)
+    }
+
     fn waiting(&self) -> MutexGuard<'_, Waiting> {
         self.output_wait
             .lock()
@@ -269,6 +304,8 @@ impl AudioControl {
     /// and it says nothing: a device that is still busy is retried, not
     /// reported again.
     pub(crate) fn reopen_output(&self) -> Result<(), String> {
+        // Busy while waiting for the writer to let go of the sink, too.
+        let _busy = self.hold_output_busy();
         let sink = self
             .output
             .lock()
@@ -1319,6 +1356,7 @@ impl RodioSink {
 
     /// Opens the output if it is not open, and has it ask for sound.
     fn open_if_needed(&mut self) -> Result<(), OpenError> {
+        let _busy = self.control.hold_output_busy();
         // librespot's player thread decodes and queues every packet; ahead
         // of ordinary work, a busy or swapping machine keeps it waiting less
         // than the queue lasts (#88, #785). Once per thread, then free.
@@ -1509,6 +1547,7 @@ impl Sink for RodioSink {
         // decoded into memory at once. A full queue sleeps until rodio has
         // played `REFILL` of it, then is topped up in one go.
         let refill = u64::from(output.sample_rate) * REFILL.as_millis() as u64 / 1_000;
+        let busy = self.control.hold_output_busy();
         while queue_is_full(output.queued.frames(), output.sample_rate) {
             // Headphones that connect, a new default output, a device that
             // went away or a stream that stopped asking for sound: the
@@ -1536,6 +1575,7 @@ impl Sink for RodioSink {
             }
             output.queued.wait_for_room(refill);
         }
+        drop(busy);
         self.apply_volume();
         Ok(())
     }
@@ -2358,6 +2398,79 @@ mod tests {
         control.choose_output(Wanted::Stay);
         assert!(!control.output_waiting());
         assert_eq!(control.next_output_attempt(), None);
+    }
+
+    #[test]
+    fn the_output_is_not_busy_by_default() {
+        let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        assert!(!control.output_busy());
+    }
+
+    #[test]
+    fn a_busy_guard_marks_the_output_busy_until_it_drops() {
+        let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        let busy = control.hold_output_busy();
+        assert!(control.output_busy());
+        drop(busy);
+        assert!(!control.output_busy());
+    }
+
+    #[test]
+    fn a_nested_busy_guard_leaves_the_outer_hold_in_place() {
+        let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        let outer = control.hold_output_busy();
+        let inner = control.hold_output_busy();
+        assert!(control.output_busy());
+        drop(inner);
+        assert!(control.output_busy(), "the outer guard still holds it");
+        drop(outer);
+        assert!(!control.output_busy());
+    }
+
+    #[test]
+    fn a_busy_guard_is_given_back_when_its_scope_unwinds() {
+        let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _busy = control.hold_output_busy();
+            panic!("opening the device panicked");
+        }));
+        assert!(unwound.is_err());
+        assert!(!control.output_busy());
+    }
+
+    /// A device another app holds is waited out, not a stalled playback:
+    /// the output stays busy between the retry's attempts, and every failed
+    /// open gives its own hold back.
+    #[test]
+    fn a_device_taken_by_another_app_keeps_the_output_busy_until_the_wait_ends() {
+        let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        let sink = Arc::new(Mutex::new(RodioSink {
+            open: taken_device,
+            ..RodioSink::new(
+                None,
+                Arc::new(|_: String| {}),
+                Box::new(librespot_playback::mixer::NoOpVolume),
+                DEFAULT_BUFFER_MS,
+                Arc::clone(&control),
+            )
+        }));
+        control.watch_output(&sink);
+        let mut converter = Converter::new(None);
+        let packet = AudioPacket::Samples(vec![0.0; 441 * NUM_CHANNELS as usize]);
+
+        // A failed open before anything was lost leaves nothing held.
+        assert!(control.reopen_output().is_err());
+        assert!(!control.output_busy());
+
+        assert!(sink.lock().unwrap().write(packet, &mut converter).is_err());
+        assert!(control.output_busy(), "the song is held for the device");
+        assert_eq!(control.output_busy.load(Ordering::Acquire), 0);
+        assert!(control.reopen_output().is_err(), "still taken");
+        assert!(control.output_busy(), "between attempts as well");
+        assert_eq!(control.output_busy.load(Ordering::Acquire), 0);
+
+        control.choose_output(Wanted::Stay);
+        assert!(!control.output_busy());
     }
 
     /// A rate that keeps a ramp short enough to step through in a test.
