@@ -332,6 +332,10 @@ pub struct Settings {
     pub streamer_mode: bool,
     /// Mixed playback set Soloist aside, to come back when it ends.
     pub soloist_resume: bool,
+    /// The level, 0..=100, Soloist was last left at, given back to it each
+    /// time it starts. [`None`] until the listener has played through it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub soloist_volume: Option<u8>,
     /// How many frames a second the player bar's visualizer and the mini
     pub visualizer_fps: u32,
     /// Last local volume, 0..=65535.
@@ -530,6 +534,7 @@ impl Default for Settings {
             beat_key_after_secs: default_beat_key_after_secs(),
             streamer_mode: false,
             soloist_resume: false,
+            soloist_volume: None,
             visualizer_fps: crate::vis::DEFAULT_FPS,
             volume: (u16::MAX as u32 * 70 / 100) as u16,
             sidebar_visible: true,
@@ -1122,6 +1127,23 @@ mod tests {
         };
         let reloaded: Settings = serde_json::from_str(&off.encode().unwrap()).unwrap();
         assert!(!reloaded.edge_enabled);
+    }
+
+    /// Soloist's kept level: none for files from before it was kept, and the
+    /// saved level after that.
+    #[test]
+    fn soloist_s_kept_volume_survives_files_from_every_version() {
+        assert_eq!(Settings::default().soloist_volume, None);
+        let old_file: Settings = serde_json::from_value(serde_json::json!({"volume": 37})).unwrap();
+        assert_eq!(old_file.soloist_volume, None);
+        for level in [None, Some(0), Some(42), Some(100)] {
+            let saved = Settings {
+                soloist_volume: level,
+                ..Default::default()
+            };
+            let reloaded: Settings = serde_json::from_str(&saved.encode().unwrap()).unwrap();
+            assert_eq!(reloaded.soloist_volume, level);
+        }
     }
 
     /// A beat's BPM and key: ten seconds for files from before the setting

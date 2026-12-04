@@ -3,6 +3,7 @@
 pub mod install;
 mod owned;
 mod protocol;
+mod volume;
 use crate::{
     credentials::{Grant, Lease},
     http::Http,
@@ -67,9 +68,13 @@ impl Status {
 #[derive(Clone, Debug)]
 pub enum Update {
     Status(Status),
-    Changed { queue: bool },
+    Changed {
+        queue: bool,
+    },
     UpdateReady(String),
     UpdateFailed,
+    /// The listener chose this level, 0..=100, to keep for the next start.
+    Volume(u8),
 }
 pub type Notify = Arc<dyn Fn(Update) + Send + Sync>;
 
@@ -80,6 +85,8 @@ pub struct Handle {
     pub client: Client,
 }
 impl Handle {
+    /// `volume` is the level the listener left Soloist at, which every start
+    /// of the player is given again.
     pub fn start(
         dirs: AppDirs,
         account: String,
@@ -87,6 +94,7 @@ impl Handle {
         lease: Lease,
         http: Http,
         notify: Notify,
+        volume: Option<u8>,
     ) -> Self {
         let (stop, stopped) = watch::channel(false);
         let client = Client::default();
@@ -102,6 +110,7 @@ impl Handle {
                     http,
                     notify: notify.clone(),
                     client: running.clone(),
+                    volume,
                 },
                 stopped,
             )
@@ -159,6 +168,7 @@ struct Run {
     http: Http,
     notify: Notify,
     client: Client,
+    volume: Option<u8>,
 }
 async fn run(args: Run, mut stopped: watch::Receiver<bool>) -> Result<()> {
     let Run {
@@ -169,6 +179,7 @@ async fn run(args: Run, mut stopped: watch::Receiver<bool>) -> Result<()> {
         http,
         notify,
         client,
+        volume,
     } = args;
     ensure!(
         install::supported(),
@@ -242,6 +253,8 @@ async fn run(args: Run, mut stopped: watch::Receiver<bool>) -> Result<()> {
     let _ = install::collect(&root, &build.digest).await;
     let mut expired_retries = 0;
     let mut restarts = 0;
+    // The listener's level outlives each player, so a restart keeps it.
+    let mut kept = volume.map(|level| level.min(100));
     loop {
         if *stopped.borrow() {
             return Ok(());
@@ -260,6 +273,7 @@ async fn run(args: Run, mut stopped: watch::Receiver<bool>) -> Result<()> {
                 notify: &notify,
                 client: &client,
                 trial: &mut trial,
+                kept: &mut kept,
             },
             stopped.clone(),
             &mut health,
@@ -411,6 +425,7 @@ struct Player<'a> {
     notify: &'a Notify,
     client: &'a Client,
     trial: &'a mut install::Trial,
+    kept: &'a mut Option<u8>,
 }
 struct CancelDownload(tokio::task::AbortHandle);
 impl Drop for CancelDownload {
@@ -433,6 +448,7 @@ async fn process(
         notify,
         client,
         trial,
+        kept,
     } = player;
     for file in ["ws.addr", "ws.port"] {
         let _ = tokio::fs::remove_file(data.join(file)).await;
@@ -524,6 +540,7 @@ async fn process(
         let mut pending_queue = false;
         let mut last_reconnect = None;
         let mut proven = false;
+        let mut volume = volume::ListeningVolume::default();
         loop {
             let mut reconnected = false;
             tokio::select! {
@@ -601,6 +618,14 @@ async fn process(
                         }
                     }
                     idle = !active || player_idle;
+                    let (send, chosen) = volume.observe(&message, logged_in && active, *kept, Instant::now());
+                    if let Some(level) = send {
+                        reconnected |= protocol::send_reconnecting(&mut socket, port, json!({"command":"set_volume", "volume":level})).await?;
+                    }
+                    if let Some(level) = chosen && Some(level) != *kept {
+                        *kept = Some(level);
+                        notify(Update::Volume(level));
+                    }
                     if matches!(kind, "track_changed" | "playback_changed" | "device_changed" | "context_changed" | "options_changed" | "queue_changed" | "position_sync" | "volume_changed") {
                         pending_queue |= matches!(kind, "queue_changed" | "track_changed" | "options_changed");
                         if changed.elapsed() >= Duration::from_millis(400) {
@@ -803,6 +828,7 @@ mod tests {
             Arc::new(move |event| {
                 let _ = events.send(event);
             }),
+            None,
         );
         let result = tokio::time::timeout(Duration::from_secs(120), async {
             while let Some(event) = receive.recv().await {

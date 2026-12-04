@@ -3463,6 +3463,12 @@ impl App {
                     if queue { self.queue_fetched_at = None; }
                 }
             }
+            Update::Volume(level) => {
+                if self.settings.soloist_volume != Some(level) {
+                    self.settings.soloist_volume = Some(level);
+                    self.mark_settings_dirty();
+                }
+            }
             Update::UpdateReady(version) => self.soloist_update = Some(version),
             Update::UpdateFailed => self.toast_error(gettext(self.locale, "Soloist could not download its renewal. It will retry tomorrow; the current build is still installed.")),
         }
@@ -3504,6 +3510,8 @@ impl App {
             AuthStatus::Connected { .. } => {
                 self.sign_in_url = None;
                 if self.settings.soloist_enabled {
+                    self.backend
+                        .send(Command::SoloistVolume(self.settings.soloist_volume));
                     self.backend.send(Command::Soloist {
                         enabled: true,
                         key: None,
@@ -14075,6 +14083,8 @@ impl App {
                 if !enabled {
                     self.clear_soloist_target();
                 }
+                self.backend
+                    .send(Command::SoloistVolume(self.settings.soloist_volume));
                 self.backend.send(Command::Soloist {
                     enabled,
                     key: (!key.trim().is_empty()).then_some(key),
@@ -24199,6 +24209,20 @@ mod tests {
         app.backend.shutdown();
         assert_eq!(track.duration_ms, 180_000);
         assert_eq!(track.artists[0].name, "Ana");
+    }
+
+    /// The level the listener leaves Soloist at is saved for its next start.
+    #[test]
+    fn soloist_s_chosen_volume_is_saved() {
+        let mut app = test_app("soloist-volume");
+        app.settings_dirty = false;
+        app.on_soloist(crate::soloist::Update::Volume(35));
+        assert_eq!(app.settings.soloist_volume, Some(35));
+        assert!(app.settings_dirty);
+        app.settings_dirty = false;
+        app.on_soloist(crate::soloist::Update::Volume(35));
+        assert!(!app.settings_dirty, "the same level is not saved again");
+        app.backend.shutdown();
     }
 
     /// Soloist steps aside for a mixed playlist and comes back by itself.

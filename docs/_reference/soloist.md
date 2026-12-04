@@ -73,6 +73,15 @@ gapless playback or crossfade. Its
 include a cache-size limit and a PipeWire output on Linux; Siphon does not
 yet expose those as Soloist preferences.
 
+Encore keeps the level Soloist was last left at, from Encore or from a phone,
+as `soloist_volume` in its settings. Each start of the player, including a
+restart, is given that level again once it is signed in; Encore asks up to five
+times, two seconds apart, until Soloist reports it, and otherwise keeps
+Soloist's own level. A new stream (a new song, or playing again after a pause)
+can come up at another level for a moment: a level Soloist reports in the
+first two seconds of a stream is answered once with the kept level and never
+saved. A change after those two seconds is the listener's, and is kept.
+
 Library browsing, search and playlist management keep using Siphon's
 existing Spotify connections. Soloist's loopback API handles basic playback
 controls, state and queue reads. Starting a collection at a chosen row goes

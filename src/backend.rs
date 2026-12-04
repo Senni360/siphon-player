@@ -962,6 +962,8 @@ pub enum Command {
         key: Option<String>,
     },
     SoloistDevice(Option<crate::api::models::Device>),
+    /// The level Soloist was last left at, for its next start.
+    SoloistVolume(Option<u8>),
     SoloistUpdate {
         generation: u64,
         update: crate::soloist::Update,
@@ -2233,6 +2235,9 @@ struct Worker {
     edge_allowed: bool,
     soloist: Option<crate::soloist::Handle>,
     soloist_generation: u64,
+    /// The level the next Soloist starts at: the saved one, then whatever the
+    /// running player reports the listener chose.
+    soloist_volume: Option<u8>,
     dirs: AppDirs,
     credentials: CredentialStore,
     web_tokens: Option<Arc<WebTokens>>,
@@ -2378,6 +2383,7 @@ impl Worker {
             track_details: track_details::Jobs::default(),
             soloist: None,
             soloist_generation: 0,
+            soloist_volume: None,
             #[cfg(not(test))]
             credentials: CredentialStore::new(dirs.clone()),
             #[cfg(test)]
@@ -3015,6 +3021,7 @@ impl Worker {
                             self.credentials.lease(CredentialSlot::Soloist),
                             self.http.clone(),
                             notify,
+                            self.soloist_volume,
                         ));
                     }
                 }
@@ -3023,7 +3030,13 @@ impl Worker {
                         soloist.client.bind(device);
                     }
                 }
+                Command::SoloistVolume(level) => self.soloist_volume = level,
                 Command::SoloistUpdate { generation, update } => {
+                    if let crate::soloist::Update::Volume(level) = update {
+                        // Kept even from a player since replaced, so the next
+                        // start never goes back to an older level.
+                        self.soloist_volume = Some(level);
+                    }
                     if generation == self.soloist_generation {
                         self.emit(Event::Soloist(update));
                     }
