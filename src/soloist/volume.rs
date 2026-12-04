@@ -84,27 +84,31 @@ impl ListeningVolume {
         if reported.is_some() {
             self.last = reported;
         }
+        let mut kept = kept;
         if let Some(listener) = listener.map(|level| level.min(100)) {
             // The listener's own change outranks the kept level, during a
             // restore and a new stream's window as well: it is never sent
             // back to what it was.
-            let Some(level) = reported else {
+            if let Some(level) = reported {
+                if same_level(level, listener) {
+                    self.restored = true;
+                    self.unconfirmed = None;
+                    return (None, Some(listener));
+                }
+                // A new stream's jump is answered with the listener's level;
+                // anything else is from before the ask.
+                if let Some((since, false)) = self.fresh
+                    && now.saturating_duration_since(since) < FRESH_STREAM
+                {
+                    self.fresh = Some((since, true));
+                    return (Some(listener), None);
+                }
                 return (None, None);
-            };
-            if same_level(level, listener) {
-                self.restored = true;
-                self.unconfirmed = None;
-                return (None, Some(listener));
             }
-            // A new stream's jump is answered with the listener's level;
-            // anything else is from before the ask.
-            if let Some((since, false)) = self.fresh
-                && now.saturating_duration_since(since) < FRESH_STREAM
-            {
-                self.fresh = Some((since, true));
-                return (Some(listener), None);
-            }
-            return (None, None);
+            // An event with no level, such as a sign-in or a new song, still
+            // counts: a restore it makes due sets the level the listener
+            // asked for, not the older kept one.
+            kept = Some(listener);
         }
         let Some(kept) = kept.map(|level| level.min(100)) else {
             // Nothing to restore: whatever Soloist plays at is the level.
@@ -142,7 +146,11 @@ impl ListeningVolume {
         };
         if let Some((since, answered)) = self.fresh {
             if now.saturating_duration_since(since) < FRESH_STREAM {
-                if !same_level(level, kept) && !answered {
+                // Soloist's own level from a restore it never confirmed has
+                // played a whole song already: a new song reporting it is no
+                // jump, and answering it would turn the music down mid-play.
+                let own = self.unconfirmed.is_some_and(|own| same_level(level, own));
+                if !same_level(level, kept) && !answered && !own {
                     self.fresh = Some((since, true));
                     return (Some(kept), None);
                 }
@@ -432,6 +440,99 @@ mod tests {
                 later + Duration::from_secs(1),
             ),
             (None, Some(70))
+        );
+    }
+
+    /// After a restore Soloist never confirmed, its own level has played a
+    /// whole song. The next song reporting that level again is not a new
+    /// stream's jump, so it is not turned down to the kept level.
+    #[test]
+    fn a_restore_let_go_is_not_forced_on_the_next_song() {
+        let start = Instant::now();
+        let mut volume = ListeningVolume::default();
+        let state = json!({"type":"playback_state","status":"playing","volume":100});
+        for tenth in 0..=200 {
+            let at = start + Duration::from_millis(tenth * 100);
+            volume.observe(&state, true, Some(30), None, at);
+        }
+        assert!(volume.restored);
+        let song = start + Duration::from_secs(240);
+        assert_eq!(
+            volume.observe(&json!({"type":"track_changed"}), true, Some(30), None, song),
+            (None, None)
+        );
+        assert_eq!(
+            volume.observe(
+                &json!({"type":"volume_changed","volume":100}),
+                true,
+                Some(30),
+                None,
+                song + Duration::from_millis(300),
+            ),
+            (None, None),
+            "Soloist's own level is left as it was"
+        );
+        assert_eq!(
+            volume.observe(
+                &json!({"type":"playback_state","status":"playing","volume":99}),
+                true,
+                Some(30),
+                None,
+                song + Duration::from_millis(600),
+            ),
+            (None, None)
+        );
+    }
+
+    /// An event with no level during the listener's ask is still read: a
+    /// started Soloist is given the level the listener just asked for, and
+    /// a new song's jump is answered with it.
+    #[test]
+    fn events_without_a_level_count_during_the_listener_s_ask() {
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        let mut volume = ListeningVolume::default();
+        assert_eq!(
+            volume.observe(
+                &json!({"type":"auth_state","logged_in":true}),
+                true,
+                Some(30),
+                Some(60),
+                start,
+            ),
+            (Some(60), None),
+            "the restore sets the asked level, not the older kept one"
+        );
+        assert_eq!(
+            volume.observe(
+                &json!({"type":"volume_changed","volume":60}),
+                true,
+                Some(30),
+                Some(60),
+                at(300),
+            ),
+            (None, Some(60))
+        );
+        // A song starts while the ask is recent, with no level in the event.
+        assert_eq!(
+            volume.observe(
+                &json!({"type":"playback_changed","status":"playing"}),
+                true,
+                Some(60),
+                Some(60),
+                at(1_000),
+            ),
+            (None, None)
+        );
+        assert_eq!(
+            volume.observe(
+                &json!({"type":"volume_changed","volume":100}),
+                true,
+                Some(60),
+                Some(60),
+                at(1_300),
+            ),
+            (Some(60), None)
         );
     }
 

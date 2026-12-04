@@ -91,6 +91,8 @@ struct Endpoint {
     device: Option<Device>,
     active: bool,
 }
+/// A level asked for and when, with the ask it replaced.
+type VolumeAsk = ((u8, Instant), Option<(u8, Instant)>);
 #[derive(Clone, Default)]
 pub struct Client {
     endpoint: Arc<RwLock<Endpoint>>,
@@ -109,9 +111,22 @@ impl Client {
             .filter(|(_, at)| now.saturating_duration_since(*at) < super::volume::LISTENER_ASK)
             .map(|(level, _)| level)
     }
-    fn note_volume(&self, level: u8) {
-        *self.asked_volume.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((level.min(100), Instant::now()));
+    /// Notes the listener's ask before it is sent, so the report that
+    /// answers it, which can reach the event connection before the
+    /// acknowledgement does, is already the listener's. Returns the ask and
+    /// the one it replaced, for [`Self::withdraw_volume`].
+    fn note_volume(&self, level: u8) -> VolumeAsk {
+        let ask = (level.min(100), Instant::now());
+        let mut asked = self.asked_volume.lock().unwrap_or_else(|e| e.into_inner());
+        (ask, asked.replace(ask))
+    }
+    /// Takes back an ask Soloist never took, unless a newer one has replaced
+    /// it, so a failed send does not hold off its reports.
+    fn withdraw_volume(&self, (ask, before): VolumeAsk) {
+        let mut asked = self.asked_volume.lock().unwrap_or_else(|e| e.into_inner());
+        if *asked == Some(ask) {
+            *asked = before;
+        }
     }
     pub fn bind(&self, device: Option<Device>) {
         self.endpoint
@@ -195,11 +210,10 @@ impl Client {
                 if device_id.is_some() && device_id == &device.id =>
             {
                 let commands = commands(request)?;
-                // Noted before it is sent, so the report that answers it is
-                // already the listener's.
-                if let RemoteAction::Volume { percent, .. } = action {
-                    self.note_volume(*percent);
-                }
+                let noted = match action {
+                    RemoteAction::Volume { percent, .. } => Some(self.note_volume(*percent)),
+                    _ => None,
+                };
                 let result = async {
                     let _guard = self.serial.lock().await;
                     for command in commands {
@@ -209,6 +223,11 @@ impl Client {
                 }
                 .await
                 .map_err(failure);
+                if result.is_err()
+                    && let Some(noted) = noted
+                {
+                    self.withdraw_volume(noted);
+                }
                 Some(ApiResponse::Remote {
                     action: action.clone(),
                     result,
@@ -573,9 +592,26 @@ mod tests {
     }
     #[tokio::test]
     async fn the_listener_s_volume_is_noted_for_a_few_seconds() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let command = socket.next().await.unwrap().unwrap();
+            let command: Value = serde_json::from_str(command.to_text().unwrap()).unwrap();
+            assert_eq!(command["command"], "set_volume");
+            assert_eq!(command["volume"], 100);
+            socket
+                .send(Message::Text(
+                    json!({"type":"command_result", "command":"set_volume"})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+        });
         let client = Client::default();
-        // No port can answer; the ask is noted all the same.
-        client.listening(Some(0));
+        client.listening(Some(port));
         client.bind(Some(Device {
             id: Some("soloist".into()),
             ..Default::default()
@@ -586,10 +622,47 @@ mod tests {
             percent: 140,
             request: 1,
         });
-        assert!(client.dispatch(&request).await.is_some());
+        let Some(ApiResponse::Remote { result, .. }) = client.dispatch(&request).await else {
+            panic!("the volume did not reach Soloist");
+        };
+        assert!(result.is_ok());
+        server.await.unwrap();
         assert_eq!(client.recent_volume(asked), Some(100));
         let later = Instant::now() + super::super::volume::LISTENER_ASK;
         assert_eq!(client.recent_volume(later), None);
+        // Soloist has gone: the failed ask is taken back, and the one before
+        // it still counts.
+        let Some(ApiResponse::Remote { result, .. }) = client
+            .dispatch(&remote(RemoteAction::Volume {
+                percent: 30,
+                request: 2,
+            }))
+            .await
+        else {
+            panic!("the volume was not dispatched");
+        };
+        assert!(result.is_err());
+        assert_eq!(client.recent_volume(asked), Some(100));
+    }
+    #[tokio::test]
+    async fn a_volume_soloist_never_took_is_not_noted() {
+        let client = Client::default();
+        // No port can answer.
+        client.listening(Some(0));
+        client.bind(Some(Device {
+            id: Some("soloist".into()),
+            ..Default::default()
+        }));
+        let asked = Instant::now();
+        let request = remote(RemoteAction::Volume {
+            percent: 70,
+            request: 1,
+        });
+        let Some(ApiResponse::Remote { result, .. }) = client.dispatch(&request).await else {
+            panic!("the volume was not dispatched");
+        };
+        assert!(result.is_err());
+        assert_eq!(client.recent_volume(asked), None);
     }
     #[test]
     fn repeat_track_does_not_also_enable_context_repeat() {
