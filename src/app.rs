@@ -660,6 +660,10 @@ pub struct App {
     pub accents: HashMap<String, Color32>,
     /// Each cover's colours, as read from the art, by the same URL.
     art_palettes: HashMap<String, Vec<[u8; 3]>>,
+    /// When each cover's colours were last read or used, by the count of
+    /// `art_palette_clock`, so the longest unused go first.
+    art_palette_seen: HashMap<String, u64>,
+    art_palette_clock: u64,
     accent_pending: HashSet<String>,
 
     pub dialog: Option<Dialog>,
@@ -1361,6 +1365,8 @@ impl App {
             saved_writes: HashMap::new(),
             accents: HashMap::new(),
             art_palettes: HashMap::new(),
+            art_palette_seen: HashMap::new(),
+            art_palette_clock: 0,
             accent_pending: HashSet::new(),
             dialog: None,
             open_shared_files: false,
@@ -2773,8 +2779,9 @@ impl App {
 
     pub fn tint_for(&mut self, url: Option<&str>) -> Option<Color32> {
         let url = url?;
-        if let Some(color) = self.accents.get(url) {
-            return Some(*color);
+        if let Some(color) = self.accents.get(url).copied() {
+            self.note_art_palette_use(url);
+            return Some(color);
         }
         if self.accent_pending.insert(url.to_string()) {
             self.backend.send(Command::Accent {
@@ -2782,6 +2789,18 @@ impl App {
             });
         }
         None
+    }
+
+    /// Marks a cover's colours as just used, so they are among the last to
+    /// be let go.
+    fn note_art_palette_use(&mut self, url: &str) {
+        self.art_palette_clock += 1;
+        let clock = self.art_palette_clock;
+        if let Some(seen) = self.art_palette_seen.get_mut(url) {
+            *seen = clock;
+        } else if self.art_palettes.contains_key(url) {
+            self.art_palette_seen.insert(url.to_owned(), clock);
+        }
     }
 
     /// Finds a playlist already loaded in the library, search, or a Home shelf.
@@ -3214,6 +3233,7 @@ impl App {
                     self.accent_pending.remove(&url);
                     let tint = self.palette.tint_from_art(color);
                     self.art_palettes.insert(url.clone(), palette);
+                    self.note_art_palette_use(&url);
                     self.accents.insert(url, tint);
                 }
                 Event::ProxyRestored { config, password } => {
@@ -4756,7 +4776,6 @@ impl App {
 
     fn tick(&mut self, ctx: &egui::Context) {
         self.remote_tick(ctx);
-        self.edge_tick();
         // The group is read while something shows it: its page, Home's
         // shelf, the friends panel, or the sidebar's unread count.
         let feed_visible = (self.show_friends_panel
@@ -7321,7 +7340,8 @@ impl App {
             }
         }
         let mut skips = index + 1;
-        let mut skipped: Vec<String> = Vec::new();
+        let mut skipped: Vec<Vec<String>> = Vec::new();
+        let mut chosen_uris: Vec<String> = Vec::new();
         let mut consumed: Vec<String> = Vec::new();
         if let Loadable::Loaded(queue) = &mut self.queue {
             // The click names a song; if the rows shifted under the
@@ -7342,10 +7362,8 @@ impl App {
             skips = position + 1 - lead;
             let mut items: Vec<_> = queue.queue.drain(..=position).collect();
             let chosen = items.pop().expect("the chosen row was just drained");
-            skipped = items[lead..]
-                .iter()
-                .map(|item| item.uri().to_string())
-                .collect();
+            skipped = items[lead..].iter().map(player_queue_uris).collect();
+            chosen_uris = player_queue_uris(&chosen);
             consumed = items.iter().map(|item| item.uri().to_string()).collect();
             consumed.push(chosen.uri().to_string());
             queue.currently_playing = Some(chosen);
@@ -7361,13 +7379,14 @@ impl App {
         self.optimistic_playing = Some((true, Instant::now()));
         match self.target() {
             Target::Local => {
-                // Each removal takes the player's first next track, which is
-                // the next row passed over; one Next then plays the chosen.
-                for uri in skipped {
-                    self.backend
-                        .player(PlayerCommand::RemoveNextTrack { index: 0, uri });
-                }
-                self.backend.player(PlayerCommand::Next);
+                // The player checks its own next tracks against these rows
+                // before taking any out; a list that drifted from them, by a
+                // song another device queued, falls back to a Next per row.
+                self.backend.player(PlayerCommand::JumpNextQueue {
+                    skipped,
+                    chosen: chosen_uris,
+                    fallback_steps: skips,
+                });
             }
             Target::Remote(device_id) => {
                 // With nothing to act on, one call earns the "pick
@@ -8316,6 +8335,14 @@ impl App {
                     self.user = Some(user);
                     if changed || due {
                         self.request_youtube_likes();
+                        // A playlist cache read answered before the profile
+                        // arrived was set aside, as it could not be matched
+                        // to an account. Those pages read their cache again.
+                        for page in self.playlist_pages.values_mut() {
+                            if !page.cache_checked {
+                                page.cache_requested = None;
+                            }
+                        }
                     }
                     let page = self.page().clone();
                     self.ensure_loaded(page);
@@ -10292,6 +10319,13 @@ impl App {
         {
             protected_soundcloud.insert(uri);
         }
+        // A page still loading would start again from nothing, its answer
+        // set aside as stale.
+        for (uri, page) in &self.soundcloud_pages {
+            if page.loading {
+                protected_soundcloud.insert(uri.clone());
+            }
+        }
         match self.page() {
             Page::Playlist(id) => {
                 protected_playlists.insert(id.clone());
@@ -10403,14 +10437,14 @@ impl App {
             }
         }
         self.evict_art_palettes();
-        self.evict_artist_links();
         let current = self.page().clone();
         self.retain_table_rows(&current);
     }
 
-    /// Holds the covers' colours to `MAX_ART_PALETTES`, keeping the playing
-    /// cover's. A cover's tint goes with its palette, so the next time it is
-    /// shown both are read again instead of the palette staying lost.
+    /// Holds the covers' colours to `MAX_ART_PALETTES`, letting the longest
+    /// unused go first and keeping the playing cover's. A cover's tint goes
+    /// with its palette, so the next time it is shown both are read again
+    /// instead of the palette staying lost.
     fn evict_art_palettes(&mut self) {
         const MAX_ART_PALETTES: usize = 512;
         if self.art_palettes.len() <= MAX_ART_PALETTES {
@@ -10421,40 +10455,20 @@ impl App {
             .map(|now| [now.art_small, now.art_url].into_iter().flatten().collect())
             .unwrap_or_default();
         let overflow = self.art_palettes.len() - MAX_ART_PALETTES;
-        let mut victims: Vec<String> = self
+        let mut victims: Vec<(u64, String)> = self
             .art_palettes
             .keys()
             .filter(|url| !playing.contains(url))
-            .cloned()
-            .collect();
-        victims.sort();
-        for url in victims.into_iter().take(overflow) {
-            self.art_palettes.remove(&url);
-            self.accents.remove(&url);
-        }
-    }
-
-    /// Holds the accounts' artist links to `MAX_ARTIST_LINKS`. Links to
-    /// artists the listener saved, which Home's news is read from, go last.
-    /// The backend keeps every link and sends the whole set again whenever
-    /// one changes.
-    fn evict_artist_links(&mut self) {
-        const MAX_ARTIST_LINKS: usize = 2048;
-        if self.artist_links.len() <= MAX_ARTIST_LINKS {
-            return;
-        }
-        let overflow = self.artist_links.len() - MAX_ARTIST_LINKS;
-        let mut victims: Vec<(bool, String)> = self
-            .artist_links
-            .iter()
-            .map(|(uri, (id, _))| {
-                let saved = self.is_saved(&format!("spotify:artist:{id}")) == Some(true);
-                (saved, uri.clone())
+            .map(|url| {
+                let seen = self.art_palette_seen.get(url).copied().unwrap_or(0);
+                (seen, url.clone())
             })
             .collect();
         victims.sort();
-        for (_, uri) in victims.into_iter().take(overflow) {
-            self.artist_links.remove(&uri);
+        for (_, url) in victims.into_iter().take(overflow) {
+            self.art_palettes.remove(&url);
+            self.art_palette_seen.remove(&url);
+            self.accents.remove(&url);
         }
     }
 
@@ -10911,7 +10925,8 @@ impl App {
             return;
         }
         if let Some(page) = self.playlist_pages.get_mut(id) {
-            if page.generation != generation {
+            // A read asked again after sign-in can answer twice.
+            if page.generation != generation || page.cache_checked {
                 return;
             }
             page.cache_checked = true;
@@ -12646,6 +12661,14 @@ impl App {
             }
             actions = std::mem::take(&mut self.actions);
         }
+    }
+
+    /// Applies the pass's actions, then lets the edge look at what they
+    /// changed, so a queue or playlist edit is noticed in this pass and its
+    /// wait is scheduled, rather than found by a later one.
+    fn apply_actions_and_offer_edge(&mut self, ctx: &egui::Context) {
+        self.apply_actions(ctx);
+        self.edge_tick();
     }
 
     fn leave_lyrics_fullscreen(&mut self, ctx: &egui::Context) {
@@ -14786,7 +14809,7 @@ impl App {
         self.arm_beats();
         // MilkDrop runs in a child process and can outlive the main window.
         // Poll it before applying actions because its keys produce actions.
-        self.apply_actions(ctx);
+        self.apply_actions_and_offer_edge(ctx);
         self.sync_media_controls(ctx);
         self.sync_window_title(ctx);
         self.remember_geometry(ctx);
@@ -16043,6 +16066,21 @@ fn cap_uris(uris: &[String], index: u32) -> (Vec<String>, u32) {
     let start = (index as usize).min(uris.len().saturating_sub(1));
     let end = (start + MAX).min(uris.len());
     (uris[start..end].to_vec(), 0)
+}
+
+/// Every URI a queue row may carry in the player's next tracks: the Web
+/// API's, and for a relinked song the one it was linked from, which is what
+/// the player itself may hold.
+fn player_queue_uris(item: &PlayableItem) -> Vec<String> {
+    let mut uris = vec![item.uri().to_string()];
+    if let PlayableItem::Track(track) = item
+        && let Some(linked) = track.linked_from.as_ref()
+        && !linked.uri.is_empty()
+        && linked.uri != track.uri
+    {
+        uris.push(linked.uri.clone());
+    }
+    uris
 }
 
 fn evict_lru_map<V>(
@@ -20972,22 +21010,83 @@ mod tests {
         );
         assert_eq!(
             app.backend.take_player_commands(),
-            vec![
-                PlayerCommand::RemoveNextTrack {
-                    index: 0,
-                    uri: "spotify:track:b".into(),
-                },
-                PlayerCommand::RemoveNextTrack {
-                    index: 0,
-                    uri: "spotify:track:c".into(),
-                },
-                PlayerCommand::Next,
-            ]
+            vec![PlayerCommand::JumpNextQueue {
+                skipped: vec![
+                    vec!["spotify:track:b".to_string()],
+                    vec!["spotify:track:c".to_string()],
+                ],
+                chosen: vec!["spotify:track:d".into()],
+                fallback_steps: 3,
+            }]
         );
         let (current, next) = queue_uris(&app);
         assert_eq!(current.as_deref(), Some("spotify:track:d"));
         assert_eq!(next, vec!["spotify:track:e"]);
         assert!(app.play_pending("spotify:track:d"));
+        app.backend.shutdown();
+    }
+
+    /// The Web API names a relinked song by the version it plays, while the
+    /// player may hold the one it was linked from. Both go to the player,
+    /// which takes out whichever it holds (#1316).
+    #[test]
+    fn a_queue_jump_names_a_relinked_row_by_both_its_uris() {
+        let ctx = egui::Context::default();
+        let mut app = headless_app();
+        app.local_ready = true;
+        app.local.track = Some(crate::player::LocalTrack {
+            uri: "spotify:track:a".into(),
+            ..Default::default()
+        });
+        app.local.playback = Playback::Playing;
+        let relinked = |uri: &str, from: &str| {
+            crate::api::models::PlayableItem::Track(crate::api::models::Track {
+                uri: uri.into(),
+                linked_from: Some(Box::new(crate::api::models::LinkedTrack {
+                    id: None,
+                    uri: from.into(),
+                })),
+                ..Default::default()
+            })
+        };
+        app.queue = Loadable::Loaded(Queue {
+            currently_playing: Some(queued_song("spotify:track:a")),
+            queue: vec![
+                relinked("spotify:track:b", "spotify:track:b-original"),
+                queued_song("spotify:track:c"),
+                relinked("spotify:track:d", "spotify:track:d-original"),
+            ],
+        });
+        app.backend.take_player_commands();
+        app.apply(
+            Action::PlayFromRow {
+                context: RowContext::Queue,
+                uri: "spotify:track:d".into(),
+                index: 2,
+            },
+            &ctx,
+        );
+        assert_eq!(
+            app.backend.take_player_commands(),
+            vec![PlayerCommand::JumpNextQueue {
+                skipped: vec![
+                    vec![
+                        "spotify:track:b".to_string(),
+                        "spotify:track:b-original".to_string(),
+                    ],
+                    vec!["spotify:track:c".to_string()],
+                ],
+                chosen: vec![
+                    "spotify:track:d".to_string(),
+                    "spotify:track:d-original".to_string(),
+                ],
+                fallback_steps: 3,
+            }],
+            "each relinked row is named by both of its URIs"
+        );
+        let (current, next) = queue_uris(&app);
+        assert_eq!(current.as_deref(), Some("spotify:track:d"));
+        assert!(next.is_empty());
         app.backend.shutdown();
     }
 
@@ -28801,45 +28900,83 @@ mod tests {
         app.backend.shutdown();
     }
 
-    /// The covers' colours and the artist links only ever grew. They are
-    /// held to a size, keeping the playing cover and links to saved artists.
+    /// A SoundCloud or YouTube page still loading is kept: dropped, it
+    /// would start over and set its own answer aside as stale.
     #[test]
-    fn evict_stale_pages_holds_cover_colours_and_artist_links_to_a_size() {
+    fn evict_stale_pages_keeps_a_soundcloud_page_that_is_still_loading() {
+        let mut app = headless_app();
+        let base = Instant::now();
+        let uri = |i: u64| format!("soundcloud:playlist:{i}");
+        for i in 0..12 {
+            app.soundcloud_pages
+                .insert(uri(i), crate::model::SoundCloudPage::default());
+            app.page_used
+                .insert(Page::SoundCloud(uri(i)), base + Duration::from_millis(i));
+        }
+        for i in [0, 1] {
+            let page = app.soundcloud_pages.get_mut(&uri(i)).unwrap();
+            page.loading = true;
+            page.generation = 7;
+        }
+        app.evict_stale_pages();
+        assert_eq!(app.soundcloud_pages.len(), 8);
+        for i in [0, 1] {
+            let page = &app.soundcloud_pages[&uri(i)];
+            assert!(page.loading, "{i} is still loading");
+            assert_eq!(page.generation, 7, "{i} keeps its load");
+            assert!(app.page_used.contains_key(&Page::SoundCloud(uri(i))));
+        }
+        for i in 2..6 {
+            assert!(!app.soundcloud_pages.contains_key(&uri(i)), "{i} is oldest");
+        }
+        for i in 6..12 {
+            assert!(app.soundcloud_pages.contains_key(&uri(i)), "{i} is recent");
+        }
+        app.backend.shutdown();
+    }
+
+    /// The covers' colours only ever grew. They are held to a size, the
+    /// longest unused going first, never the playing cover's.
+    #[test]
+    fn evict_stale_pages_holds_cover_colours_to_a_size_longest_unused_first() {
         let mut app = headless_app();
         let art = |i: usize| format!("https://art.example/{i:04}");
-        for i in 0..520 {
+        // Read newest name first, so the order of use is not the order of
+        // the names.
+        for i in (0..520).rev() {
             app.art_palettes.insert(art(i), vec![[1, 2, 3]]);
+            app.note_art_palette_use(&art(i));
             app.accents.insert(art(i), egui::Color32::WHITE);
         }
-        // The playing cover sorts first, so it would be the first to go.
+        // A cover shown again is the most recently used.
+        assert_eq!(app.tint_for(Some(&art(515))), Some(egui::Color32::WHITE));
+        // The playing cover is among the longest unused.
         app.local_ready = true;
         app.local.track = Some(crate::player::LocalTrack {
             uri: "spotify:track:a".into(),
-            art_url: Some(art(0)),
+            art_url: Some(art(518)),
             ..Default::default()
         });
         app.local.playback = Playback::Playing;
-        let link = |i: usize| format!("soundcloud:user:{i:05}");
-        for i in 0..2050 {
-            app.artist_links
-                .insert(link(i), (format!("artist{i}"), format!("Artist {i}")));
-        }
-        app.saved.insert("spotify:artist:artist0".into(), true);
         app.evict_stale_pages();
         assert_eq!(app.art_palettes.len(), 512);
-        assert!(app.art_palettes.contains_key(&art(0)), "the playing cover");
+        assert!(
+            app.art_palettes.contains_key(&art(518)),
+            "the playing cover"
+        );
         assert!(app.now_playing_palette().is_some());
-        for i in 1..9 {
-            assert!(!app.art_palettes.contains_key(&art(i)));
+        assert!(app.art_palettes.contains_key(&art(515)), "shown again");
+        for i in [519, 517, 516, 514, 513, 512, 511, 510] {
+            assert!(!app.art_palettes.contains_key(&art(i)), "{i} is unused");
+            assert!(!app.art_palette_seen.contains_key(&art(i)));
             assert!(
                 !app.accents.contains_key(&art(i)),
                 "a tint goes with its palette, so both are read again"
             );
         }
-        assert_eq!(app.artist_links.len(), 2048);
-        assert!(app.artist_links.contains_key(&link(0)), "a saved artist");
-        assert!(!app.artist_links.contains_key(&link(1)));
-        assert!(!app.artist_links.contains_key(&link(2)));
+        for i in 0..510 {
+            assert!(app.art_palettes.contains_key(&art(i)), "{i} is recent");
+        }
         app.backend.shutdown();
     }
 
@@ -35258,6 +35395,46 @@ mod tests {
             app.playlist_cache_reads,
             vec![(id.clone(), generation), (id, generation + 1)]
         );
+        app.backend.shutdown();
+    }
+
+    /// A playlist opened before the profile arrived has its cache answer
+    /// set aside, as it cannot be matched to an account yet. Signing in
+    /// reads the cache again rather than leaving the page without it.
+    #[test]
+    fn a_playlist_opened_before_the_profile_reads_its_disk_cache_again() {
+        let mut app = headless_app();
+        app.auth = AuthStatus::Connected {
+            username: "listener".into(),
+        };
+        let id = "opened_early".to_string();
+        app.network_reachable = false;
+        app.ensure_loaded(Page::Playlist(id.clone()));
+        let generation = app.playlist_pages[&id].generation;
+        app.receive_playlist_cache("listener", &id, generation, None);
+        assert!(!app.playlist_pages[&id].cache_checked);
+        app.ensure_loaded(Page::Playlist(id.clone()));
+        assert_eq!(app.playlist_cache_reads.len(), 1);
+
+        app.handle_api(ApiResponse::Me(Ok(User {
+            id: "listener".into(),
+            ..User::default()
+        })));
+        app.ensure_loaded(Page::Playlist(id.clone()));
+        assert_eq!(
+            app.playlist_cache_reads,
+            vec![(id.clone(), generation), (id.clone(), generation)]
+        );
+        app.receive_playlist_cache("listener", &id, generation, None);
+        assert!(app.playlist_pages[&id].cache_checked);
+
+        // Once answered, the profile coming again reads nothing more.
+        app.handle_api(ApiResponse::Me(Ok(User {
+            id: "listener".into(),
+            ..User::default()
+        })));
+        app.ensure_loaded(Page::Playlist(id.clone()));
+        assert_eq!(app.playlist_cache_reads.len(), 2);
         app.backend.shutdown();
     }
 

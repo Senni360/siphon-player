@@ -182,7 +182,8 @@ a deletion failed. Changing the personal Client ID clears that app's old
 grant. Signing out keeps the Client ID, so the next sign-in needs no setup.
 Since 0.14.2 Settings no longer removes the personal app: it is what the
 session signs in with. A shared grant saved before 0.14.2 is deleted at the
-next start and never signed in with.
+next start and never signed in with, including one that can no longer be
+read, which is logged rather than reported.
 
 Version 0.7.1 and earlier use the legacy unencrypted files listed above. Their
 Web API writer requests owner-only permissions for newly created Unix files;

@@ -3738,10 +3738,7 @@ impl Worker {
                 } => {
                     if let Some(account) = self.api.account() {
                         let account_id = account.as_str().to_string();
-                        let path = self
-                            .dirs
-                            .account_playlist_cache_dir(&account_id)
-                            .join(format!("{id}.json"));
+                        let path = self.dirs.playlist_cache_file(&account_id, &id);
                         if let Err(error) =
                             cache_writes.try_send(PlaylistCacheJob::Write(PlaylistCacheWrite {
                                 path,
@@ -4028,30 +4025,49 @@ impl Worker {
             return;
         }
         self.restore_pending[slot.index()] = false;
-        let grant = match result {
-            Ok(loaded) => {
-                if let Some(error) = loaded.warning {
-                    self.emit(Event::Error(error.to_string()));
+        let grant = if slot == CredentialSlot::Shared {
+            // Retired: a grant saved before 0.14.2 through the app Siphon
+            // used to share is deleted, never signed in with. One that can
+            // no longer be read goes too, logged rather than shown, since
+            // nothing it could say is anything the listener can act on.
+            match result {
+                Ok(loaded) => {
+                    if let Some(error) = loaded.warning {
+                        log::warn!("the old shared Spotify grant had a problem: {error}");
+                    }
                 }
-                loaded.grant
+                Err(error) => log::warn!("could not read the old shared Spotify grant: {error}"),
             }
-            Err(error) => {
-                self.emit(Event::Error(error.to_string()));
-                None
+            if let Err(error) = self.credentials.revoke(CredentialSlot::Shared) {
+                log::warn!("could not retire the old shared Spotify grant: {error}");
+            }
+            // The revocation marker keeps it from signing in meanwhile; a
+            // deletion that fails is tried again at the next start.
+            let pending = self.credentials.lease(CredentialSlot::Shared).delete();
+            tokio::spawn(async move {
+                if let Err(error) = pending.await {
+                    log::warn!("could not delete the old shared Spotify grant: {error}");
+                }
+            });
+            None
+        } else {
+            match result {
+                Ok(loaded) => {
+                    if let Some(error) = loaded.warning {
+                        self.emit(Event::Error(error.to_string()));
+                    }
+                    loaded.grant
+                }
+                Err(error) => {
+                    self.emit(Event::Error(error.to_string()));
+                    None
+                }
             }
         };
         match grant {
             Some(StoredGrant::Playback(grant)) => {
                 self.playback_grant = Some(grant);
                 self.resume_engine();
-            }
-            Some(StoredGrant::Web(_)) if slot == CredentialSlot::Shared => {
-                // Retired: a grant saved before 0.14.2 through the app Siphon
-                // used to share is deleted, never signed in with.
-                if let Err(error) = self.credentials.revoke(CredentialSlot::Shared) {
-                    log::warn!("could not retire the old shared Spotify grant: {error}");
-                }
-                self.delete_stored_grant(CredentialSlot::Shared);
             }
             Some(StoredGrant::Web(token)) => {
                 if self.web_client_id.as_deref() == Some(token.client_id.as_str()) {
@@ -5683,10 +5699,7 @@ impl Worker {
         };
         let events = self.events.clone();
         let waker = self.waker.clone();
-        let path = self
-            .dirs
-            .account_playlist_cache_dir(account.as_str())
-            .join(format!("{id}.json"));
+        let path = self.dirs.playlist_cache_file(account.as_str(), &id);
         let account_id = account.as_str().to_string();
         tokio::spawn(async move {
             let cache = read_playlist_cache(path)
@@ -9977,21 +9990,63 @@ mod authorization_tests {
             .unwrap();
         worker.restore_pending[CredentialSlot::Shared.index()] = true;
         let loaded = runtime.block_on(lease.load());
+        assert!(loaded.as_ref().unwrap().grant.is_some());
         worker.on_credentials_restored(CredentialSlot::Shared, lease, loaded);
         assert!(!worker.restore_pending[CredentialSlot::Shared.index()]);
-        assert!(
-            runtime
-                .block_on(worker.credentials.lease(CredentialSlot::Shared).load())
-                .unwrap()
-                .grant
-                .is_none()
-        );
+        // The revocation marker alone hides the grant. Without it, a read
+        // reaches the store, which no longer holds the record.
+        std::fs::remove_file(retired_grant_marker(&worker)).unwrap();
+        let reread = runtime
+            .block_on(worker.credentials.lease(CredentialSlot::Shared).load())
+            .unwrap();
+        assert!(reread.grant.is_none());
+        assert!(reread.warning.is_none());
         assert!(!worker.signed_in);
         assert!(worker.web_tokens.is_none());
         assert!(
+            !events.try_iter().any(|event| matches!(
+                event,
+                Event::Auth(AuthStatus::Connecting) | Event::Error(_)
+            ))
+        );
+        let _ = std::fs::remove_dir_all(worker.dirs.state.parent().unwrap());
+    }
+
+    fn retired_grant_marker(worker: &Worker) -> std::path::PathBuf {
+        worker
+            .dirs
+            .state
+            .join("credential-storage")
+            .join("shared-web.json")
+    }
+
+    /// An old shared grant that can no longer be read is deleted at start
+    /// all the same, without an error the listener can do nothing about.
+    #[test]
+    fn an_unreadable_retired_shared_grant_is_deleted_quietly_at_start() {
+        let (runtime, mut worker, events) = worker("unreadable-retired-shared-grant");
+        let _entered = runtime.enter();
+        let legacy = worker.dirs.shared_web_token_file();
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, b"{ not a grant").unwrap();
+        let lease = worker.credentials.lease(CredentialSlot::Shared);
+        worker.restore_pending[CredentialSlot::Shared.index()] = true;
+        let loaded = runtime.block_on(lease.load());
+        assert!(loaded.is_err(), "the damaged grant fails to load");
+        worker.on_credentials_restored(CredentialSlot::Shared, lease, loaded);
+        assert!(!worker.restore_pending[CredentialSlot::Shared.index()]);
+        assert!(!legacy.exists(), "the damaged grant is removed");
+        std::fs::remove_file(retired_grant_marker(&worker)).unwrap();
+        let reread = runtime
+            .block_on(worker.credentials.lease(CredentialSlot::Shared).load())
+            .unwrap();
+        assert!(reread.grant.is_none());
+        assert!(!worker.signed_in);
+        assert!(
             !events
                 .try_iter()
-                .any(|event| matches!(event, Event::Auth(AuthStatus::Connecting)))
+                .any(|event| matches!(event, Event::Error(_))),
+            "nothing is shown about a retired grant"
         );
         let _ = std::fs::remove_dir_all(worker.dirs.state.parent().unwrap());
     }

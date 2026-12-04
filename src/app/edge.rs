@@ -488,6 +488,30 @@ mod tests {
         app.backend.shutdown();
     }
 
+    /// A playlist made by an action is looked at in the pass that applies
+    /// it, so its wait to settle is scheduled there and then.
+    #[test]
+    fn an_action_is_looked_at_in_the_pass_that_applies_it() {
+        let mut app = linked_app("edge-after-actions");
+        app.edge_tick();
+        app.edge.dirty = Some(Instant::now() - SETTLE);
+        app.edge.looked = Some(Instant::now() - LOOK);
+        app.edge_tick();
+        assert!(app.edge.dirty.is_none(), "the first documents were written");
+        app.edge.looked = Some(Instant::now() - LOOK);
+        app.actions.push(Action::SaveMixedPlaylist {
+            id: None,
+            name: "On the phone".into(),
+            description: String::new(),
+            tracks: Vec::new(),
+        });
+        app.apply_actions_and_offer_edge(&egui::Context::default());
+        assert_eq!(app.mixed_playlists.playlists.len(), 1);
+        assert!(app.edge.dirty.is_some(), "the new playlist waits to settle");
+        assert!(app.edge_next_pass().is_some());
+        app.backend.shutdown();
+    }
+
     /// A pass that comes while the last look is too recent is not lost: it
     /// asks for one more pass once `LOOK` has passed, and only that one.
     #[test]

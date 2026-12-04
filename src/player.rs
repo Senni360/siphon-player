@@ -322,12 +322,19 @@ pub enum PlayerCommand {
     ClearQueue,
     /// Queue a track, episode or local file after the ones already queued.
     AddToQueue(String),
-    /// Take the next track at `index` out of the queue without playing it,
-    /// if it still holds `uri`. A queue row chosen further down takes the
-    /// rows above it out this way, then plays with one `Next`.
-    RemoveNextTrack {
-        index: usize,
-        uri: String,
+    /// Play a queue row further down without starting the rows above it.
+    /// `skipped` holds, for each row passed over in order, every URI it may
+    /// carry in the player's next tracks: the Web API's and the one it was
+    /// relinked from; `chosen` holds the chosen row's. When the player's
+    /// next tracks begin with exactly those rows and then the chosen one,
+    /// the rows are taken out and one `Next` plays the chosen song. When
+    /// they do not, as when another device queued a song in between, the
+    /// removals would miss and `Next` would play a song passed over, so
+    /// `fallback_steps` Nexts reach the chosen row one row at a time.
+    JumpNextQueue {
+        skipped: Vec<Vec<String>>,
+        chosen: Vec<String>,
+        fallback_steps: usize,
     },
     Seek(u32),
     /// The volume to keep: applied at once and told to Spotify Connect.
@@ -1044,8 +1051,30 @@ impl Engine {
             PlayerCommand::Previous => spirc.prev()?,
             PlayerCommand::ClearQueue => spirc.clear_queue()?,
             PlayerCommand::AddToQueue(uri) => spirc.add_to_queue(SpotifyUri::from_uri(&uri)?)?,
-            PlayerCommand::RemoveNextTrack { index, uri } => {
-                spirc.remove_next_track(index, SpotifyUri::from_uri(&uri)?)?
+            PlayerCommand::JumpNextQueue {
+                skipped,
+                chosen,
+                fallback_steps,
+            } => {
+                let next_tracks = spirc.watch_queue_list().borrow().next_tracks.clone();
+                match queue_jump_removals(&next_tracks, &skipped, &chosen) {
+                    Some(removals) => {
+                        // Each removal takes the first next track, which is
+                        // then the next row passed over.
+                        for uri in removals {
+                            spirc.remove_next_track(0, uri)?;
+                        }
+                        spirc.next()?;
+                    }
+                    None => {
+                        log::info!(
+                            "the player's next tracks differ from the queue shown;                              skipping {fallback_steps} rows one at a time"
+                        );
+                        for _ in 0..fallback_steps {
+                            spirc.next()?;
+                        }
+                    }
+                }
             }
             PlayerCommand::Seek(position_ms) => spirc.set_position_ms(position_ms)?,
             PlayerCommand::Volume(volume) => self.note_volume(volume, false)?,
@@ -1176,8 +1205,36 @@ fn command_interrupts_audio(state: &LocalState, command: &PlayerCommand) -> bool
     state.playback == Playback::Playing
         && matches!(
             command,
-            PlayerCommand::Next | PlayerCommand::Previous | PlayerCommand::Load(_)
+            PlayerCommand::Next
+                | PlayerCommand::Previous
+                | PlayerCommand::JumpNextQueue { .. }
+                | PlayerCommand::Load(_)
         )
+}
+
+/// The player's next tracks to take out so that one `Next` plays the chosen
+/// row: `None` unless `next_tracks` begins with every skipped row, in order,
+/// and then the chosen one. A row matches by any URI it may carry there.
+fn queue_jump_removals(
+    next_tracks: &[String],
+    skipped: &[Vec<String>],
+    chosen: &[String],
+) -> Option<Vec<SpotifyUri>> {
+    if !chosen.contains(next_tracks.get(skipped.len())?) {
+        return None;
+    }
+    skipped
+        .iter()
+        .zip(next_tracks)
+        .map(|(candidates, live)| {
+            if !candidates.contains(live) {
+                return None;
+            }
+            // librespot compares the URI written out again with its own.
+            let uri = SpotifyUri::from_uri(live).ok()?;
+            (uri.to_uri() == *live).then_some(uri)
+        })
+        .collect()
 }
 
 /// Builds the audio sink and chooses where volume is applied.
@@ -2712,11 +2769,73 @@ mod tests {
         assert!(command_interrupts_audio(&playing, &PlayerCommand::Next));
         assert!(command_interrupts_audio(&playing, &PlayerCommand::Previous));
         assert!(command_interrupts_audio(&playing, &load));
+        assert!(command_interrupts_audio(
+            &playing,
+            &PlayerCommand::JumpNextQueue {
+                skipped: Vec::new(),
+                chosen: Vec::new(),
+                fallback_steps: 1,
+            }
+        ));
         assert!(!command_interrupts_audio(&stopped, &PlayerCommand::Next));
         assert!(!command_interrupts_audio(
             &playing,
             &PlayerCommand::Seek(10)
         ));
+    }
+
+    fn track_uri(n: u8) -> String {
+        format!("spotify:track:00000000000000000000{n:02}")
+    }
+
+    fn jump(next: &[String], skipped: &[Vec<String>], chosen: &[String]) -> Option<Vec<String>> {
+        queue_jump_removals(next, skipped, chosen)
+            .map(|uris| uris.iter().map(SpotifyUri::to_uri).collect())
+    }
+
+    /// #1316: the rows passed over are taken out by the URI the player holds
+    /// for them, which for a relinked song is the one it was linked from.
+    #[test]
+    fn a_queue_jump_takes_out_the_rows_passed_over_by_the_players_own_uri() {
+        let next = [track_uri(1), track_uri(2), track_uri(3), track_uri(4)];
+        // The Web API names song 2 by its relinked URI, 12; the player kept 2.
+        let skipped = [vec![track_uri(1)], vec![track_uri(12), track_uri(2)]];
+        assert_eq!(
+            jump(&next, &skipped, &[track_uri(3)]),
+            Some(vec![track_uri(1), track_uri(2)])
+        );
+        // The chosen row matches by the URI it was linked from as well.
+        assert_eq!(
+            jump(&next, &skipped, &[track_uri(13), track_uri(3)]),
+            Some(vec![track_uri(1), track_uri(2)])
+        );
+        // The first row needs no removals.
+        assert_eq!(jump(&next, &[], &[track_uri(1)]), Some(Vec::new()));
+    }
+
+    /// A player whose next tracks no longer follow the queue shown, as when
+    /// another device queued a song in between, takes no song out: Next
+    /// would then play one passed over, so the jump goes row by row.
+    #[test]
+    fn a_queue_jump_takes_nothing_out_of_next_tracks_that_differ() {
+        let skipped = [vec![track_uri(1)], vec![track_uri(2)]];
+        let chosen = [track_uri(3)];
+        // Another device's song came first.
+        let added = [track_uri(9), track_uri(1), track_uri(2), track_uri(3)];
+        assert_eq!(jump(&added, &skipped, &chosen), None);
+        // One came between the rows passed over and the chosen one.
+        let between = [track_uri(1), track_uri(2), track_uri(9), track_uri(3)];
+        assert_eq!(jump(&between, &skipped, &chosen), None);
+        // The player holds fewer songs than the queue shown.
+        let short = [track_uri(1), track_uri(2)];
+        assert_eq!(jump(&short, &skipped, &chosen), None);
+        assert_eq!(jump(&[], &[], &chosen), None);
+        // A URI the player cannot read is not taken out.
+        let unreadable = ["spotify:track:nonsense".to_string(), track_uri(3)];
+        assert_eq!(
+            jump(&unreadable, &[vec![unreadable[0].clone()]], &chosen),
+            None
+        );
     }
 
     /// Spotify making this Connect device inactive must not be mistaken for
