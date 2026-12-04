@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use super::{ASSUMED_CONTEXT_HOLD, OPTIMISTIC_HOLD, PLAYBACK_HOLD};
+use crate::api::models::Track;
 use crate::held::{Held, Latest};
+use crate::model::Loadable;
 
 /// How long a shuffle change made here outranks the engine's or Spotify's
 /// report of the old state.
@@ -174,6 +176,57 @@ impl ProxyState {
             request: Latest::new(),
             last_applied: 0,
             form_edited: false,
+        }
+    }
+}
+
+/// How much Home's recommendations had to go on when they were asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ForYouInputs {
+    pub(super) playback: bool,
+    pub(super) new_releases: usize,
+    pub(super) likes: usize,
+    pub(super) channels: usize,
+    pub(super) followed: usize,
+    pub(super) artist_news: usize,
+}
+
+impl ForYouInputs {
+    /// Whether something has arrived since `asked`. Less than before (a list
+    /// reloading) is no reason to ask again.
+    pub(super) fn knows_more_than(&self, asked: &Self) -> bool {
+        (self.playback && !asked.playback)
+            || self.new_releases > asked.new_releases
+            || self.likes > asked.likes
+            || self.channels > asked.channels
+            || self.followed > asked.followed
+            || self.artist_news > asked.artist_news
+    }
+}
+
+/// Home's recommendations, the followed artists' new uploads, and when each
+/// was asked for.
+pub(crate) struct ForYouState {
+    pub(crate) shown: Loadable<crate::for_you::ForYou>,
+    pub(crate) asked: Option<Instant>,
+    /// Which request for Home's recommendations was sent last.
+    pub(super) serial: Latest,
+    /// What was known when it was sent: asked again once more is known.
+    pub(super) inputs: Option<ForYouInputs>,
+    /// New SoundCloud uploads from artists the listener follows.
+    pub(crate) artist_news: Vec<Track>,
+    pub(super) artist_news_asked: Option<Instant>,
+}
+
+impl ForYouState {
+    pub(super) const fn new() -> Self {
+        Self {
+            shown: Loadable::NotLoaded,
+            asked: None,
+            serial: Latest::new(),
+            inputs: None,
+            artist_news: Vec::new(),
+            artist_news_asked: None,
         }
     }
 }

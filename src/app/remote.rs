@@ -662,7 +662,7 @@ impl App {
     pub(super) fn remote_answer(&mut self, question: &Phone) -> Option<Value> {
         Some(match question {
             Phone::Home => {
-                let shown = self.for_you.get()?;
+                let shown = self.for_you.shown.get()?;
                 let made: Vec<Value> = self
                     .home
                     .made_for_you
@@ -694,7 +694,7 @@ impl App {
                     "picks": songs(shown.picks.iter().map(|pick| &pick.track)),
                     "following": songs(&shown.following),
                     "recent": songs(self.recents_view.iter().take(12).map(|play| &play.track)),
-                    "news": songs(&self.artist_news),
+                    "news": songs(&self.for_you.artist_news),
                     "made_for_you": made,
                     "releases": releases,
                 })

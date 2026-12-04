@@ -45,8 +45,8 @@ use fastframe_now_playing::{
     Repeat as MediaRepeat, State as MediaState, Track as MediaTrack,
 };
 use state::{
-    AssumedContext, PendingRemoteVolume, PlaybackHolds, ProxyState, QueueShufflePending, QueueSync,
-    TrackConfirmation, TrackIntent,
+    AssumedContext, ForYouInputs, ForYouState, PendingRemoteVolume, PlaybackHolds, ProxyState,
+    QueueShufflePending, QueueSync, TrackConfirmation, TrackIntent,
 };
 
 const REMOTE_POLL_ACTIVE: Duration = Duration::from_secs(4);
@@ -61,29 +61,6 @@ const REMOTE_COMMAND_WINDOW: Duration = Duration::from_secs(10);
 /// With nobody able to see the window and nothing playing anywhere.
 const REMOTE_POLL_UNSEEN: Duration = Duration::from_secs(30);
 
-/// How much Home's recommendations had to go on when they were asked for.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct ForYouInputs {
-    playback: bool,
-    new_releases: usize,
-    likes: usize,
-    channels: usize,
-    followed: usize,
-    artist_news: usize,
-}
-
-impl ForYouInputs {
-    /// Whether something has arrived since `asked`. Less than before (a list
-    /// reloading) is no reason to ask again.
-    fn knows_more_than(&self, asked: &Self) -> bool {
-        (self.playback && !asked.playback)
-            || self.new_releases > asked.new_releases
-            || self.likes > asked.likes
-            || self.channels > asked.channels
-            || self.followed > asked.followed
-            || self.artist_news > asked.artist_news
-    }
-}
 const REMOTE_FRESH: Duration = Duration::from_secs(60);
 /// How often the open Friend activity panel asks for news.
 const FRIENDS_POLL: Duration = Duration::from_secs(15);
@@ -495,22 +472,14 @@ pub struct App {
     liked_songs: crate::liked::LikedSongs,
     liked_recheck_at: Option<Instant>,
     pub home: HomeData,
-    /// Home's recommendations, and when they were asked for.
-    pub for_you: Loadable<crate::for_you::ForYou>,
-    pub for_you_asked: Option<Instant>,
-    /// Which request for Home's recommendations was sent last.
-    for_you_serial: Latest,
-    /// What was known when it was sent: asked again once more is known.
-    for_you_inputs: Option<ForYouInputs>,
+    /// Home's recommendations and the followed artists' new uploads.
+    pub(crate) for_you: ForYouState,
     /// A linked phone's connection.
     pub phone: remote::Remote,
     pub edge: edge::Edge,
     /// Which artist each SoundCloud and YouTube account page leads back to.
     pub artist_links: HashMap<String, (String, String)>,
     artist_links_asked: bool,
-    /// New SoundCloud uploads from artists the listener follows, and when asked.
-    pub artist_news: Vec<Track>,
-    artist_news_asked: Option<Instant>,
     /// Account pages already asked about, this run.
     artist_links_sought: std::collections::HashSet<String>,
     /// Local play history. See [`crate::history`].
@@ -1216,16 +1185,11 @@ impl App {
             liked_songs: crate::liked::LikedSongs::default(),
             liked_recheck_at: None,
             home: HomeData::default(),
-            for_you: Loadable::NotLoaded,
-            for_you_asked: None,
-            for_you_serial: Latest::new(),
-            for_you_inputs: None,
+            for_you: ForYouState::new(),
             phone: remote::Remote::default(),
             edge: edge::Edge::default(),
             artist_links: HashMap::new(),
             artist_links_asked: false,
-            artist_news: Vec::new(),
-            artist_news_asked: None,
             artist_links_sought: Default::default(),
             plays,
             files: std::sync::Arc::new(fastframe_file::Writer::new()),
@@ -3128,7 +3092,7 @@ impl App {
                 Event::ArtistLinks(links) => self.artist_links = links,
                 Event::ArtistNews(news) => {
                     self.cache_soundcloud_tracks(&news);
-                    self.artist_news = news;
+                    self.for_you.artist_news = news;
                 }
                 Event::Remote(event) => self.remote_event(event),
                 Event::Edge(event) => self.edge_event(event),
@@ -3143,11 +3107,11 @@ impl App {
                     self.cache_soundcloud_tracks(&tracks);
                     // An answer to an older request than the one shown is stale.
                     if self
-                        .for_you
+                        .for_you.shown
                         .get()
                         .is_none_or(|current| current.asked <= shown.asked)
                     {
-                        self.for_you = Loadable::Loaded(*shown);
+                        self.for_you.shown = Loadable::Loaded(*shown);
                     }
                 }
                 Event::SoundCloudLibrary(response) => self.handle_soundcloud_library(response),
@@ -6369,6 +6333,7 @@ impl App {
         const FRESH: Duration = Duration::from_secs(30 * 60);
         self.ask_artist_links();
         if self
+            .for_you
             .artist_news_asked
             .is_some_and(|at| at.elapsed() < FRESH)
             || !self.network_reachable
@@ -6389,7 +6354,7 @@ impl App {
         if accounts.is_empty() {
             return;
         }
-        self.artist_news_asked = Some(Instant::now());
+        self.for_you.artist_news_asked = Some(Instant::now());
         self.backend.send(Command::ArtistNews(accounts));
     }
 
@@ -6413,7 +6378,7 @@ impl App {
                 + self.youtube_likes().map_or(0, |likes| likes.len()),
             channels: self.youtube_channels().len(),
             followed: self.soundcloud_library.snapshot.following.items.len(),
-            artist_news: self.artist_news.len(),
+            artist_news: self.for_you.artist_news.len(),
         }
     }
 
@@ -6423,24 +6388,25 @@ impl App {
         const SETTLE: Duration = Duration::from_secs(8);
         let inputs = self.for_you_inputs();
         let grew = self
-            .for_you_inputs
+            .for_you
+            .inputs
             .is_some_and(|asked| inputs.knows_more_than(&asked));
-        if grew && self.for_you_asked.is_some_and(|at| at.elapsed() >= SETTLE) {
-            self.for_you_asked = None;
+        if grew && self.for_you.asked.is_some_and(|at| at.elapsed() >= SETTLE) {
+            self.for_you.asked = None;
             self.ask_for_you();
         }
     }
 
     pub(crate) fn ask_for_you(&mut self) {
         const FRESH: Duration = Duration::from_secs(30 * 60);
-        if self.for_you_asked.is_some_and(|at| at.elapsed() < FRESH) {
+        if self.for_you.asked.is_some_and(|at| at.elapsed() < FRESH) {
             return;
         }
-        self.for_you_asked = Some(Instant::now());
-        self.for_you_inputs = Some(self.for_you_inputs());
-        let asked = self.for_you_serial.next();
-        if self.for_you.get().is_none() {
-            self.for_you = Loadable::Loading;
+        self.for_you.asked = Some(Instant::now());
+        self.for_you.inputs = Some(self.for_you_inputs());
+        let asked = self.for_you.serial.next();
+        if self.for_you.shown.get().is_none() {
+            self.for_you.shown = Loadable::Loading;
         }
         let mut likes = self.soundcloud_library.snapshot.likes.clone();
         likes.extend(self.youtube_likes().unwrap_or_default().iter().cloned());
@@ -6475,7 +6441,7 @@ impl App {
             heard: self.recents_view.to_vec(),
             spotify_new: self.home.new_releases.get().cloned().unwrap_or_default(),
             asked,
-            artist_news: self.artist_news.clone(),
+            artist_news: self.for_you.artist_news.clone(),
         }));
     }
 

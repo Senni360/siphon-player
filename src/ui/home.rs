@@ -49,7 +49,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // YouTube is only for beats here, so a YouTube upload that is not a beat
     // never reaches More for you or the featured card, whatever the backend
     // answered.
-    let picks = app.for_you.get().map_or_else(Vec::new, |shown| {
+    let picks = app.for_you.shown.get().map_or_else(Vec::new, |shown| {
         shown
             .picks
             .iter()
@@ -57,7 +57,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .cloned()
             .collect()
     });
-    let projects = app.for_you.get().map_or_else(Vec::new, |shown| {
+    let projects = app.for_you.shown.get().map_or_else(Vec::new, |shown| {
         shown
             .projects
             .iter()
@@ -65,7 +65,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .cloned()
             .collect()
     });
-    let beats = app.for_you.get().map_or_else(Vec::new, |shown| {
+    let beats = app.for_you.shown.get().map_or_else(Vec::new, |shown| {
         shown
             .beats
             .iter()
@@ -246,7 +246,7 @@ fn featured(app: &mut App, ui: &mut egui::Ui, features: &[Feature]) {
     let width = ui.available_width();
     const HEIGHT: f32 = 268.0;
     // With nothing to show and nothing on its way, there's no card to hold a place for.
-    if features.is_empty() && !app.for_you.is_loading() {
+    if features.is_empty() && !app.for_you.shown.is_loading() {
         return;
     }
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, HEIGHT), egui::Sense::hover());
@@ -255,7 +255,7 @@ fn featured(app: &mut App, ui: &mut egui::Ui, features: &[Feature]) {
     }
     let Some(first) = features.first() else {
         ui.painter().rect_filled(rect, 18.0, palette.surface);
-        if app.for_you.is_loading() {
+        if app.for_you.shown.is_loading() {
             motion::glint(
                 ui.painter(),
                 rect,

@@ -438,7 +438,7 @@ fn the_phone_glows_with_the_playing_covers_accent_once_it_is_read() {
 #[test]
 fn the_phones_home_carries_new_releases_as_what_they_are() {
     let mut app = test_app("remote-releases");
-    app.for_you = Loadable::Loaded(crate::for_you::ForYou {
+    app.for_you.shown = Loadable::Loaded(crate::for_you::ForYou {
         projects: vec![crate::for_you::Project {
             uri: "spotify:album:abc".into(),
             name: "Fragments".into(),
