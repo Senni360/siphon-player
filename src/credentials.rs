@@ -1,4 +1,5 @@
-//! Durable grants and proxy passwords in the platform credential store.
+//! Durable grants and proxy passwords: sealed with DPAPI for the Windows
+//! user in the state directory on Windows, and in the Keychain on macOS.
 //!
 //! All native calls run on one dedicated thread. A locked store cannot hold
 //! the UI, command loop, or runtime shutdown hostage. Generation checks reject
@@ -229,100 +230,83 @@ fn windows_error_code(text: &str) -> bool {
     }
 }
 
-/// Windows writes with Enterprise persistence, which survives a restart and
-/// roams with the profile. Some machines refuse it, or keep the credential
-/// for the logon session only, so the grant is gone after a restart (#815).
-/// Either way, write it again with Local persistence, which also survives a
-/// restart. `enterprise` returns the persistence the store reports after the
-/// write, when it can tell.
-#[cfg(any(windows, test))]
-fn write_preferring_enterprise(
-    enterprise: impl FnOnce() -> Result<Option<String>, keyring_core::Error>,
-    local: impl FnOnce() -> Result<(), keyring_core::Error>,
-) -> Result<(), Error> {
-    let kept = match enterprise() {
-        Ok(persistence) if persistence.as_deref().is_none_or(|kind| kind != "Session") => {
-            return Ok(());
-        }
-        Ok(_) => {
-            log::warn!(
-                "credential store kept the grant for this logon session only; writing it with Local persistence"
-            );
-            true
-        }
-        Err(error) => {
-            native_error("write with Enterprise persistence", error);
-            false
-        }
-    };
-    match local() {
-        Ok(()) => {
-            log::info!("credential store write with Local persistence succeeded");
-            Ok(())
-        }
-        // The session-only copy still serves until the restart.
-        Err(error) if kept => {
-            native_error("write with Local persistence", error);
-            Ok(())
-        }
-        Err(error) => Err(native_error("write with Local persistence", error)),
-    }
-}
-
 trait ProtectedStore: Send {
     fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error>;
     fn write(&mut self, key: &str, secret: &[u8]) -> Result<(), Error>;
     fn delete(&mut self, key: &str) -> Result<(), Error>;
+    /// Reads without moving the grant between stores. Another folder's grant
+    /// is read this way, so its entries stay where that folder looks for them.
+    fn peek(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.read(key)
+    }
 }
 
+/// The platform's own credential store: Keychain on macOS, and on Windows
+/// Credential Manager, which is only read from and cleared (see
+/// [`SealedStore`]).
 struct NativeStore {
     store: Option<Arc<keyring_core::api::CredentialStore>>,
     service: &'static str,
 }
 
-impl Default for NativeStore {
-    fn default() -> Self {
+impl NativeStore {
+    fn new(service: &'static str) -> Self {
         Self {
             store: None,
-            service: SERVICE,
+            service,
         }
     }
-}
 
-impl NativeStore {
     fn entry(&mut self, key: &str) -> Result<keyring_core::Entry, Error> {
-        self.entry_with(key, None)
-    }
-
-    fn entry_with(
-        &mut self,
-        key: &str,
-        modifiers: Option<&std::collections::HashMap<&str, &str>>,
-    ) -> Result<keyring_core::Entry, Error> {
         if self.store.is_none() {
-            #[cfg(target_os = "linux")]
-            let store = zbus_secret_service_keyring_store::Store::new();
             #[cfg(target_os = "macos")]
             let store = apple_native_keyring_store::keychain::Store::new();
             #[cfg(windows)]
             let store = windows_native_keyring_store::Store::new();
+            // No other platform is supported or has a store.
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let store: Result<Arc<keyring_core::api::CredentialStore>, _> =
+                Err(keyring_core::Error::NoDefaultStore);
             self.store = Some(store.map_err(|error| native_error("open", error))?);
         }
         self.store
             .as_ref()
             .ok_or(Error::Unavailable)?
-            .build(self.service, key, modifiers)
+            .build(self.service, key, None)
             .map_err(|error| native_error("entry", error))
+    }
+}
+
+impl ProtectedStore for NativeStore {
+    fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        match self.entry(key)?.get_secret() {
+            Ok(secret) => Ok(Some(secret)),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
+            Err(error) => Err(native_error("read", error)),
+        }
+    }
+    fn write(&mut self, key: &str, secret: &[u8]) -> Result<(), Error> {
+        self.entry(key)?
+            .set_secret(secret)
+            .map_err(|error| native_error("write", error))
+    }
+    fn delete(&mut self, key: &str) -> Result<(), Error> {
+        match self.entry(key)?.delete_credential() {
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+            Err(error) => Err(native_error("delete", error)),
+        }
     }
 }
 
 /// Move native entries only after the new service has retained the bytes.
 /// Failed writes keep the old entry usable and are retried on the next read.
+#[cfg(any(not(windows), test))]
 struct MigratingStore<N, L> {
     current: N,
     legacy: L,
 }
 
+#[cfg(any(not(windows), test))]
 impl<N: ProtectedStore, L: ProtectedStore> ProtectedStore for MigratingStore<N, L> {
     fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
         if let Some(secret) = self.current.read(key)? {
@@ -363,110 +347,96 @@ impl<N: ProtectedStore, L: ProtectedStore> ProtectedStore for MigratingStore<N, 
     }
 }
 
-impl ProtectedStore for NativeStore {
-    fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
-        match self.entry(key)?.get_secret() {
-            Ok(secret) => Ok(Some(secret)),
-            Err(keyring_core::Error::NoEntry) => Ok(None),
-            Err(error) => Err(native_error("read", error)),
+/// Windows keeps grants only as files sealed for this Windows user in the
+/// state directory. Credential Manager refused writes on some machines
+/// (#748) and dropped entries at restart on others (#815), so it is no
+/// longer written. A grant an older version left there, under the current
+/// or the pre-rebrand service, is imported once: sealed, read back, and
+/// only then deleted from Credential Manager. Saves and sign-out also clear
+/// any entry left there, so an older grant cannot outlive its replacement.
+#[cfg(any(windows, test))]
+struct SealedStore<S, N> {
+    sealed: S,
+    /// Credential Manager under the current service, then the legacy one.
+    old: [N; 2],
+}
+
+#[cfg(any(windows, test))]
+impl<S: ProtectedStore, N: ProtectedStore> SealedStore<S, N> {
+    /// The first grant Credential Manager holds for `key`. An unreadable
+    /// entry is reported only when no other one holds the grant.
+    fn find_old(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        let mut failure = None;
+        for old in &mut self.old {
+            match old.read(key) {
+                Ok(Some(secret)) => return Ok(Some(secret)),
+                Ok(None) => {}
+                Err(error) => failure = failure.or(Some(error)),
+            }
         }
+        failure.map_or(Ok(None), Err)
     }
-    #[cfg(not(windows))]
-    fn write(&mut self, key: &str, secret: &[u8]) -> Result<(), Error> {
-        self.entry(key)?
-            .set_secret(secret)
-            .map_err(|error| native_error("write", error))
-    }
-    #[cfg(windows)]
-    fn write(&mut self, key: &str, secret: &[u8]) -> Result<(), Error> {
-        let enterprise = self.entry(key)?;
-        let local = self.entry_with(
-            key,
-            Some(&std::collections::HashMap::from([("persistence", "Local")])),
-        )?;
-        write_preferring_enterprise(
-            || {
-                enterprise.set_secret(secret)?;
-                Ok(enterprise
-                    .get_attributes()
-                    .ok()
-                    .and_then(|mut attributes| attributes.remove("persistence")))
-            },
-            || local.set_secret(secret),
-        )
-    }
-    fn delete(&mut self, key: &str) -> Result<(), Error> {
-        match self.entry(key)?.delete_credential() {
-            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
-            Err(error) => Err(native_error("delete", error)),
+
+    /// Best effort: a leftover entry is never read while a sealed grant or
+    /// a revocation marker exists, so failing to delete it is only logged.
+    fn clear_old(&mut self, key: &str) {
+        for old in &mut self.old {
+            if let Err(error) = old.delete(key) {
+                log::warn!("could not delete a leftover Credential Manager entry: {error:?}");
+            }
         }
     }
 }
 
-/// Credential Manager first, and a copy sealed for this Windows user in the
-/// state directory. On some machines Credential Manager refuses the write
-/// (#748) or drops the entries during a restart (#815); the sealed copy then
-/// serves instead. Every save writes both, and sign-out deletes both.
 #[cfg(any(windows, test))]
-struct WithSealedCopy<P, C> {
-    primary: P,
-    copy: C,
-}
-
-#[cfg(any(windows, test))]
-impl<P: ProtectedStore, C: ProtectedStore> ProtectedStore for WithSealedCopy<P, C> {
+impl<S: ProtectedStore, N: ProtectedStore> ProtectedStore for SealedStore<S, N> {
     fn read(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
-        let primary = self.primary.read(key);
-        if let Ok(Some(secret)) = &primary {
-            // A grant saved before the copy existed gains one here, so it
-            // survives the next time the native store loses it.
-            if !matches!(self.copy.read(key), Ok(Some(copy)) if copy == *secret)
-                && let Err(error) = self.copy.write(key, secret)
-            {
-                log::warn!("could not keep a sealed copy of the grant: {error:?}");
-            }
-            return primary;
+        if let Some(secret) = self.sealed.read(key)? {
+            return Ok(Some(secret));
         }
-        match self.copy.read(key) {
-            Ok(Some(secret)) => {
-                log::info!(
-                    "credential store {}; using the sealed copy",
-                    if primary.is_ok() {
-                        "no longer has the grant"
-                    } else {
-                        "is unavailable"
-                    }
-                );
-                Ok(Some(secret))
+        let Some(secret) = self.find_old(key)? else {
+            return Ok(None);
+        };
+        let imported = self.sealed.write(key, &secret).and_then(|()| {
+            if self.sealed.read(key)?.as_deref() == Some(secret.as_slice()) {
+                Ok(())
+            } else {
+                Err(Error::Verification)
             }
-            Ok(None) => primary,
-            // The native store's own error says more, when it has one.
-            Err(error) => primary.and(Err(error)),
+        });
+        match imported {
+            Ok(()) => {
+                log::info!("imported a grant from Credential Manager into the sealed store");
+                self.clear_old(key);
+            }
+            Err(error) => {
+                // Credential Manager keeps the grant, and the next read tries again.
+                log::warn!("could not import a grant from Credential Manager: {error:?}");
+                let _ = self.sealed.delete(key);
+            }
         }
+        Ok(Some(secret))
     }
 
     fn write(&mut self, key: &str, secret: &[u8]) -> Result<(), Error> {
-        let primary = self.primary.write(key, secret);
-        if primary.is_err() {
-            // An older grant left there must not shadow the new copy.
-            let _ = self.primary.delete(key);
+        self.sealed.write(key, secret)?;
+        if matches!(self.sealed.read(key), Ok(Some(saved)) if saved == secret) {
+            self.clear_old(key);
         }
-        let copy = self.copy.write(key, secret);
-        if let Err(error) = copy {
-            log::warn!("could not write the sealed copy of the grant: {error:?}");
-            // Nor may an older copy outlive the grant that replaced it.
-            let _ = self.copy.delete(key);
-        }
-        match (primary, copy) {
-            (Err(error), Err(_)) => Err(error),
-            _ => Ok(()),
-        }
+        Ok(())
     }
 
     fn delete(&mut self, key: &str) -> Result<(), Error> {
-        let primary = self.primary.delete(key);
-        let copy = self.copy.delete(key);
-        primary.and(copy)
+        let sealed = self.sealed.delete(key);
+        self.clear_old(key);
+        sealed
+    }
+
+    fn peek(&mut self, key: &str) -> Result<Option<Vec<u8>>, Error> {
+        match self.sealed.read(key)? {
+            Some(secret) => Ok(Some(secret)),
+            None => self.find_old(key),
+        }
     }
 }
 
@@ -701,23 +671,19 @@ pub struct Loaded {
 
 impl Store {
     pub fn new(dirs: AppDirs) -> Self {
-        let native = MigratingStore {
-            current: NativeStore::default(),
-            legacy: NativeStore {
-                store: None,
-                service: LEGACY_SERVICE,
-            },
-        };
         #[cfg(windows)]
-        let backend = Box::new(WithSealedCopy {
-            primary: native,
-            copy: SealedFiles {
+        let backend = Box::new(SealedStore {
+            sealed: SealedFiles {
                 dir: dirs.state.join("credential-storage"),
                 sealer: Dpapi,
             },
+            old: [NativeStore::new(SERVICE), NativeStore::new(LEGACY_SERVICE)],
         });
         #[cfg(not(windows))]
-        let backend = Box::new(native);
+        let backend = Box::new(MigratingStore {
+            current: NativeStore::new(SERVICE),
+            legacy: NativeStore::new(LEGACY_SERVICE),
+        });
         Self::with_backend(dirs, backend)
     }
 
@@ -774,7 +740,8 @@ impl Store {
                 {
                     return Ok(());
                 }
-                let Some(bytes) = backend.read(&from)? else {
+                // The source folder still uses its own entries.
+                let Some(bytes) = backend.peek(&from)? else {
                     return Ok(());
                 };
                 backend.write(&own, &bytes)?;
@@ -784,8 +751,8 @@ impl Store {
                 Ok(())
             })();
             match adopted {
-                // The copied sealed copy of the source's grant has done its
-                // job; the source's own entries stay with the source.
+                // The source's sealed grant, copied with the folder, has
+                // done its job; the source's own entries stay with the source.
                 Ok(()) => {
                     let _ = remove_file(
                         &self
@@ -1281,51 +1248,6 @@ mod tests {
         );
     }
 
-    /// A refused or session-only Enterprise write falls back to Local
-    /// persistence, which survives a restart (#815, #748, #803).
-    #[test]
-    fn windows_write_falls_back_to_local_persistence() {
-        let local_called = std::cell::Cell::new(0);
-        let local_ok = || {
-            local_called.set(local_called.get() + 1);
-            Ok(())
-        };
-        assert_eq!(
-            write_preferring_enterprise(|| Ok(Some("Enterprise".into())), local_ok),
-            Ok(())
-        );
-        assert_eq!(write_preferring_enterprise(|| Ok(None), local_ok), Ok(()));
-        assert_eq!(local_called.get(), 0);
-
-        assert_eq!(
-            write_preferring_enterprise(|| Err(platform("Windows error code 1312")), local_ok),
-            Ok(())
-        );
-        assert_eq!(
-            write_preferring_enterprise(|| Ok(Some("Session".into())), local_ok),
-            Ok(())
-        );
-        assert_eq!(local_called.get(), 2);
-
-        assert_eq!(
-            write_preferring_enterprise(
-                || Err(platform("Windows error code 1312")),
-                || Err(keyring_core::Error::NoStorageAccess(Box::new(Platform(
-                    "x"
-                ))))
-            ),
-            Err(Error::Locked)
-        );
-        // The session copy still serves this run when Local is refused too.
-        assert_eq!(
-            write_preferring_enterprise(
-                || Ok(Some("Session".into())),
-                || Err(platform("Windows error code 1312"))
-            ),
-            Ok(())
-        );
-    }
-
     #[derive(Default)]
     struct Fake {
         values: HashMap<String, Vec<u8>>,
@@ -1333,6 +1255,7 @@ mod tests {
         write_error: Option<Error>,
         delete_error: Option<Error>,
         discard_write: bool,
+        writes: usize,
         entered: Option<tokio::sync::oneshot::Sender<()>>,
         release: Option<mpsc::Receiver<()>>,
     }
@@ -1354,6 +1277,7 @@ mod tests {
         fn write(&mut self, key: &str, value: &[u8]) -> Result<(), Error> {
             let (entered, release) = {
                 let mut fake = self.0.lock().unwrap();
+                fake.writes += 1;
                 if let Some(error) = fake.write_error {
                     return Err(error);
                 }
@@ -2125,7 +2049,7 @@ mod tests {
         let f = Fixture::new();
         let key = f.store.lease(Slot::Shared).key();
         tokio::task::spawn_blocking(move || {
-            let mut native = NativeStore::default();
+            let mut native = NativeStore::new(SERVICE);
             assert_eq!(native.read(&key).unwrap(), None);
             native.write(&key, b"dummy-probe").unwrap();
             assert_eq!(
@@ -2134,10 +2058,7 @@ mod tests {
             );
             native.delete(&key).unwrap();
             assert_eq!(native.read(&key).unwrap(), None);
-            let mut legacy = NativeStore {
-                store: None,
-                service: LEGACY_SERVICE,
-            };
+            let mut legacy = NativeStore::new(LEGACY_SERVICE);
             assert_eq!(legacy.read(&key).unwrap(), None);
             legacy.write(&key, b"dummy-legacy-probe").unwrap();
             let mut migrating = MigratingStore {
@@ -2245,22 +2166,42 @@ mod tests {
         assert_eq!(files.read(&key).unwrap().unwrap(), b"dummy-saved-grant");
     }
 
-    /// The Windows arrangement: a native store, here the fake, and sealed
-    /// files in the fixture's state directory.
-    fn sealed_backend(f: &Fixture) -> Box<dyn ProtectedStore> {
-        Box::new(WithSealedCopy {
-            primary: Backend(f.fake.clone()),
-            copy: sealed_files(f),
-        })
+    /// The Windows arrangement: sealed files in the fixture's state
+    /// directory, and Credential Manager's current and legacy services,
+    /// here the fixture's fake and a second one.
+    struct Sealed {
+        f: Fixture,
+        legacy: Arc<Mutex<Fake>>,
+    }
+    impl Sealed {
+        fn new() -> Self {
+            Self {
+                f: Fixture::new(),
+                legacy: Arc::new(Mutex::new(Fake::default())),
+            }
+        }
+        fn backend(&self) -> SealedStore<SealedFiles<TestSealer>, Backend> {
+            SealedStore {
+                sealed: sealed_files(&self.f),
+                old: [Backend(self.f.fake.clone()), Backend(self.legacy.clone())],
+            }
+        }
+        fn store(&self) -> Store {
+            Store::with_backend(self.f.dirs.clone(), Box::new(self.backend()))
+        }
+        fn path(&self, slot: Slot) -> PathBuf {
+            sealed_files(&self.f).path(&self.f.store.lease(slot).key())
+        }
+        fn native_is_empty(&self) -> bool {
+            self.f.fake.lock().unwrap().values.is_empty()
+                && self.legacy.lock().unwrap().values.is_empty()
+        }
     }
     fn sealed_files(f: &Fixture) -> SealedFiles<TestSealer> {
         SealedFiles {
             dir: f.dirs.state.join("credential-storage"),
             sealer: TestSealer,
         }
-    }
-    fn with_sealed_copy(f: &Fixture) -> Store {
-        Store::with_backend(f.dirs.clone(), sealed_backend(f))
     }
 
     #[test]
@@ -2289,13 +2230,8 @@ mod tests {
         assert_eq!(files.read(&key), Ok(None));
     }
 
-    /// Credential Manager refuses every write on some machines (#748).
-    #[tokio::test]
-    async fn a_refused_native_write_is_remembered_by_the_sealed_copy() {
-        let f = Fixture::new();
-        f.fake.lock().unwrap().write_error = Some(Error::Unavailable);
-        let store = with_sealed_copy(&f);
-        let grants = [
+    fn every_grant() -> [Grant; 5] {
+        [
             web(SHARED_CLIENT),
             web("dummy-personal-client"),
             playback(),
@@ -2304,155 +2240,302 @@ mod tests {
                 account: "dummy-account".into(),
                 value: "dummy-soloist-key".into(),
             }),
-        ];
-        for (slot, grant) in Slot::ALL
+        ]
+    }
+    fn grant_slots() -> impl Iterator<Item = Slot> {
+        Slot::ALL
             .into_iter()
             .filter(|slot| !matches!(slot, Slot::SoundCloud | Slot::Friends | Slot::YouTube))
-            .zip(grants.iter())
-        {
-            store.lease(slot).save(grant.clone()).await.unwrap();
+    }
+
+    /// Credential Manager refused writes on some machines (#748) and lost
+    /// them at restart on others (#815): Windows saves never touch it.
+    #[tokio::test]
+    async fn windows_saves_go_only_to_the_sealed_store() {
+        let s = Sealed::new();
+        let store = s.store();
+        for (slot, grant) in grant_slots().zip(every_grant()) {
+            store.lease(slot).save(grant).await.unwrap();
+            assert!(s.path(slot).exists());
         }
-        assert!(f.fake.lock().unwrap().values.is_empty());
-        let restarted = with_sealed_copy(&f);
-        for (slot, grant) in Slot::ALL
-            .into_iter()
-            .filter(|slot| !matches!(slot, Slot::SoundCloud | Slot::Friends | Slot::YouTube))
-            .zip(grants)
-        {
+        store
+            .lease(Slot::SoundCloud)
+            .save_secret(b"dummy-soundcloud-token".to_vec())
+            .await
+            .unwrap();
+        assert!(s.path(Slot::SoundCloud).exists());
+        assert_eq!(s.f.fake.lock().unwrap().writes, 0);
+        assert_eq!(s.legacy.lock().unwrap().writes, 0);
+        assert!(s.native_is_empty());
+        let restarted = s.store();
+        for (slot, grant) in grant_slots().zip(every_grant()) {
             let loaded = restarted.lease(slot).load().await.unwrap();
             assert!(loaded.grant == Some(grant));
             assert_eq!(loaded.warning, None);
         }
+        assert_eq!(
+            restarted
+                .lease(Slot::SoundCloud)
+                .load_secret()
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(b"dummy-soundcloud-token".as_slice())
+        );
     }
 
-    /// Credential Manager keeps the entries until Windows restarts, then
-    /// drops them (#815).
+    /// A sealed grant is read without asking Credential Manager, so an
+    /// unavailable one does not hide it.
     #[tokio::test]
-    async fn a_grant_the_native_store_loses_comes_back_from_the_sealed_copy() {
-        let f = Fixture::new();
+    async fn an_unavailable_credential_manager_does_not_hide_a_sealed_grant() {
+        let s = Sealed::new();
         let grant = web(SHARED_CLIENT);
-        let store = with_sealed_copy(&f);
-        store.lease(Slot::Shared).save(grant.clone()).await.unwrap();
-        assert_eq!(f.fake.lock().unwrap().values.len(), 1);
-        f.fake.lock().unwrap().values.clear();
-        assert!(
-            with_sealed_copy(&f)
-                .lease(Slot::Shared)
-                .load()
-                .await
-                .unwrap()
-                .grant
-                == Some(grant.clone())
-        );
-        // An unavailable native store does not hide the copy either.
-        f.fake.lock().unwrap().read_error = Some(Error::Locked);
-        assert!(
-            with_sealed_copy(&f)
-                .lease(Slot::Shared)
-                .load()
-                .await
-                .unwrap()
-                .grant
-                == Some(grant)
-        );
-    }
-
-    /// Grants saved before the sealed copy existed gain one on load, and
-    /// then survive the native store losing them.
-    #[tokio::test]
-    async fn native_only_grants_gain_a_sealed_copy_on_load() {
-        let f = Fixture::new();
-        let grant = playback();
-        f.store
-            .lease(Slot::Playback)
+        s.store()
+            .lease(Slot::Shared)
             .save(grant.clone())
             .await
             .unwrap();
-        let key = f.store.lease(Slot::Playback).key();
-        assert!(!sealed_files(&f).path(&key).exists());
-        assert!(
-            with_sealed_copy(&f)
-                .lease(Slot::Playback)
-                .load()
-                .await
-                .unwrap()
-                .grant
-                == Some(grant.clone())
-        );
-        assert!(sealed_files(&f).path(&key).exists());
-        f.fake.lock().unwrap().values.clear();
-        assert!(
-            with_sealed_copy(&f)
-                .lease(Slot::Playback)
-                .load()
-                .await
-                .unwrap()
-                .grant
-                == Some(grant)
-        );
+        s.f.fake.lock().unwrap().read_error = Some(Error::Locked);
+        s.legacy.lock().unwrap().read_error = Some(Error::Locked);
+        assert!(s.store().lease(Slot::Shared).load().await.unwrap().grant == Some(grant));
     }
 
-    /// A refused write must not leave the older native entry to win the
-    /// next read over the newer copy.
+    /// Grants older versions saved in Credential Manager, under either
+    /// service, are sealed, read back, and only then deleted there.
     #[tokio::test]
-    async fn a_refused_native_write_drops_the_older_native_entry() {
-        let f = Fixture::new();
-        let store = with_sealed_copy(&f);
-        let old = web("dummy-old-personal-client");
-        let new = web("dummy-new-personal-client");
-        store.lease(Slot::Personal).save(old).await.unwrap();
-        f.fake.lock().unwrap().write_error = Some(Error::Unavailable);
-        store.lease(Slot::Personal).save(new.clone()).await.unwrap();
-        assert!(f.fake.lock().unwrap().values.is_empty());
-        assert!(
-            with_sealed_copy(&f)
-                .lease(Slot::Personal)
-                .load()
-                .await
-                .unwrap()
-                .grant
-                == Some(new)
-        );
+    async fn credential_manager_grants_are_imported_once_then_deleted() {
+        let s = Sealed::new();
+        let grants = every_grant();
+        // Every other slot under the current service, the rest under the
+        // pre-rebrand one, as the old native store saved them.
+        let mut old = [Backend(s.f.fake.clone()), Backend(s.legacy.clone())];
+        for (index, (slot, grant)) in grant_slots().zip(&grants).enumerate() {
+            let bytes = serde_json::to_vec(&Record {
+                version: 1,
+                slot,
+                grant: grant.clone(),
+            })
+            .unwrap();
+            let key = s.f.store.lease(slot).key();
+            old[index % 2].write(&key, &bytes).unwrap();
+        }
+        let store = s.store();
+        for (slot, grant) in grant_slots().zip(grants.iter()) {
+            assert!(!s.path(slot).exists());
+            let loaded = store.lease(slot).load().await.unwrap();
+            assert!(loaded.grant.as_ref() == Some(grant));
+            assert_eq!(loaded.warning, None);
+            assert!(s.path(slot).exists());
+        }
+        assert!(s.native_is_empty());
+        let restarted = s.store();
+        for (slot, grant) in grant_slots().zip(grants) {
+            assert!(restarted.lease(slot).load().await.unwrap().grant == Some(grant));
+        }
     }
 
-    #[tokio::test]
-    async fn the_native_error_stands_when_neither_store_keeps_the_grant() {
-        let f = Fixture::new();
-        f.fake.lock().unwrap().write_error = Some(Error::Locked);
-        // A file where the copies' directory should be makes their writes fail.
-        std::fs::write(f.dirs.state.join("credential-storage"), b"not a directory").unwrap();
-        let store = with_sealed_copy(&f);
+    /// The current service's entry is the one imported, and both go.
+    #[test]
+    fn the_current_service_wins_an_import_and_both_entries_go() {
+        let s = Sealed::new();
+        let key = s.f.store.lease(Slot::Shared).key();
+        s.f.fake
+            .lock()
+            .unwrap()
+            .values
+            .insert(key.clone(), b"dummy-new".to_vec());
+        s.legacy
+            .lock()
+            .unwrap()
+            .values
+            .insert(key.clone(), b"dummy-old".to_vec());
+        let mut backend = s.backend();
+        assert_eq!(backend.read(&key).unwrap().unwrap(), b"dummy-new");
+        assert!(s.native_is_empty());
         assert_eq!(
-            store.lease(Slot::Shared).save(web(SHARED_CLIENT)).await,
-            Err(Error::Locked)
+            sealed_files(&s.f).read(&key).unwrap().unwrap(),
+            b"dummy-new"
         );
     }
 
+    /// An import that cannot be sealed, or does not read back, leaves the
+    /// Credential Manager entry for the next read, which tries again.
+    #[test]
+    fn a_failed_import_keeps_the_credential_manager_entry() {
+        let s = Sealed::new();
+        let key = s.f.store.lease(Slot::Playback).key();
+        s.legacy
+            .lock()
+            .unwrap()
+            .values
+            .insert(key.clone(), b"dummy-saved-grant".to_vec());
+        // A file where the sealed directory should be makes its writes fail.
+        let dir = s.f.dirs.state.join("credential-storage");
+        std::fs::write(&dir, b"not a directory").unwrap();
+        let mut backend = s.backend();
+        assert_eq!(backend.read(&key).unwrap().unwrap(), b"dummy-saved-grant");
+        assert!(s.legacy.lock().unwrap().values.contains_key(&key));
+        std::fs::remove_file(&dir).unwrap();
+        assert_eq!(backend.read(&key).unwrap().unwrap(), b"dummy-saved-grant");
+        assert!(s.native_is_empty());
+        assert_eq!(
+            sealed_files(&s.f).read(&key).unwrap().unwrap(),
+            b"dummy-saved-grant"
+        );
+    }
+
+    /// With nothing sealed, an unreadable Credential Manager is reported,
+    /// not taken for a signed-out user, so the grant can still be imported.
     #[tokio::test]
-    async fn sign_out_deletes_the_sealed_copy_too() {
-        let f = Fixture::new();
-        let store = with_sealed_copy(&f);
+    async fn an_unreadable_credential_manager_is_reported_until_it_imports() {
+        let s = Sealed::new();
+        let grant = playback();
+        let bytes = serde_json::to_vec(&Record {
+            version: 1,
+            slot: Slot::Playback,
+            grant: grant.clone(),
+        })
+        .unwrap();
+        let key = s.f.store.lease(Slot::Playback).key();
+        s.legacy.lock().unwrap().values.insert(key, bytes);
+        s.f.fake.lock().unwrap().read_error = Some(Error::Locked);
+        // The other service still holds the grant.
+        assert!(s.store().lease(Slot::Playback).load().await.unwrap().grant == Some(grant));
+        assert!(s.native_is_empty());
+        assert!(s.path(Slot::Playback).exists());
+        // Nothing anywhere but an error: the error stands.
+        assert_eq!(
+            s.store().lease(Slot::Shared).load().await.err(),
+            Some(Error::Locked)
+        );
+    }
+
+    /// A save clears a grant an older version left in Credential Manager,
+    /// so it can never come back in place of the newer one.
+    #[tokio::test]
+    async fn a_save_clears_a_leftover_credential_manager_entry() {
+        let s = Sealed::new();
+        let key = s.f.store.lease(Slot::Personal).key();
+        for fake in [&s.f.fake, &s.legacy] {
+            fake.lock()
+                .unwrap()
+                .values
+                .insert(key.clone(), b"dummy-older-grant".to_vec());
+        }
+        let new = web("dummy-new-personal-client");
+        s.store()
+            .lease(Slot::Personal)
+            .save(new.clone())
+            .await
+            .unwrap();
+        assert!(s.native_is_empty());
+        assert!(s.store().lease(Slot::Personal).load().await.unwrap().grant == Some(new));
+    }
+
+    /// Without the sealed store, a save fails; it is not kept anywhere else.
+    #[tokio::test]
+    async fn a_refused_sealed_write_is_reported() {
+        let s = Sealed::new();
+        std::fs::write(
+            s.f.dirs.state.join("credential-storage"),
+            b"not a directory",
+        )
+        .unwrap();
+        assert_eq!(
+            s.store().lease(Slot::Shared).save(web(SHARED_CLIENT)).await,
+            Err(Error::Filesystem)
+        );
+        assert_eq!(s.f.fake.lock().unwrap().writes, 0);
+        assert_eq!(s.legacy.lock().unwrap().writes, 0);
+    }
+
+    /// Sign-out deletes the sealed grant and any Credential Manager entry
+    /// left under either service. A leftover that cannot be deleted does
+    /// not fail sign-out, and the revocation marker keeps it from returning.
+    #[tokio::test]
+    async fn sign_out_deletes_sealed_and_leftover_credential_manager_entries() {
+        let s = Sealed::new();
+        let store = s.store();
         let lease = store.lease(Slot::Shared);
         lease.save(web(SHARED_CLIENT)).await.unwrap();
-        let path = sealed_files(&f).path(&lease.key());
-        assert!(path.exists());
+        for fake in [&s.f.fake, &s.legacy] {
+            fake.lock()
+                .unwrap()
+                .values
+                .insert(lease.key(), b"dummy-leftover".to_vec());
+        }
         store.revoke_spotify().unwrap();
         lease.delete().await.unwrap();
-        assert!(!path.exists());
-        assert!(f.fake.lock().unwrap().values.is_empty());
+        assert!(!s.path(Slot::Shared).exists());
+        assert!(s.native_is_empty());
+
         // A grant signed in again after the revocation is restored as usual.
         let grant = web(SHARED_CLIENT);
         store.lease(Slot::Shared).save(grant.clone()).await.unwrap();
-        f.fake.lock().unwrap().values.clear();
+        assert!(s.store().lease(Slot::Shared).load().await.unwrap().grant == Some(grant));
+
+        // A leftover Credential Manager cannot delete stays revoked.
+        s.legacy
+            .lock()
+            .unwrap()
+            .values
+            .insert(lease.key(), b"dummy-leftover".to_vec());
+        s.legacy.lock().unwrap().delete_error = Some(Error::Locked);
+        store.revoke_spotify().unwrap();
+        store.lease(Slot::Shared).delete().await.unwrap();
+        assert!(!s.path(Slot::Shared).exists());
         assert!(
-            with_sealed_copy(&f)
+            s.store()
                 .lease(Slot::Shared)
                 .load()
                 .await
                 .unwrap()
                 .grant
-                == Some(grant)
+                .is_none()
         );
+    }
+
+    /// A portable folder takes over a grant its source kept only in
+    /// Credential Manager without deleting it there: the source folder
+    /// still reads it from that entry.
+    #[tokio::test]
+    async fn a_portable_copy_leaves_the_source_credential_manager_entry() {
+        let s = Sealed::new();
+        let grant = web(SHARED_CLIENT);
+        let bytes = serde_json::to_vec(&Record {
+            version: 1,
+            slot: Slot::Shared,
+            grant: grant.clone(),
+        })
+        .unwrap();
+        let source = s.f.store.lease(Slot::Shared).key();
+        s.f.fake
+            .lock()
+            .unwrap()
+            .values
+            .insert(source.clone(), bytes);
+        let root = s.f.dirs.state.parent().unwrap();
+        let portable = AppDirs {
+            config: root.join("portable-config"),
+            state: root.join("portable-state"),
+            cache: root.join("portable-cache"),
+        };
+        copy_tree(&s.f.dirs.state, &portable.state);
+        adopt_profile(&portable.state, &s.f.dirs.state).unwrap();
+        let store = Store::with_backend(
+            portable.clone(),
+            Box::new(SealedStore {
+                sealed: SealedFiles {
+                    dir: portable.state.join("credential-storage"),
+                    sealer: TestSealer,
+                },
+                old: [Backend(s.f.fake.clone()), Backend(s.legacy.clone())],
+            }),
+        );
+        assert!(store.lease(Slot::Shared).load().await.unwrap().grant == Some(grant.clone()));
+        assert!(!portable.state.join(ADOPT_FILE).exists());
+        assert!(s.f.fake.lock().unwrap().values.contains_key(&source));
+        assert!(s.store().lease(Slot::Shared).load().await.unwrap().grant == Some(grant));
     }
 
     #[cfg(windows)]
