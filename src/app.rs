@@ -9,6 +9,7 @@ mod live;
 pub(crate) mod playlist_sources;
 pub(crate) mod remote;
 mod soundcloud_library;
+mod state;
 pub mod stats;
 mod youtube;
 pub use hybrid::{PendingHybridSnapshot, PlaybackOwner};
@@ -29,6 +30,7 @@ use crate::backend::{
     ApiRequest, ApiResponse, AuthStatus, Backend, Command, Event, LocalPlayback, LyricsRequest,
     PLAYLIST_PAGE_SIZE, PlaylistCacheRows, RecentsFor, RemoteAction, Waker,
 };
+use crate::held::Held;
 use crate::i18n::{Locale, gettext, ngettext};
 use crate::model::QueueTab;
 use crate::model::*;
@@ -41,6 +43,10 @@ use crate::util;
 use fastframe_now_playing::{
     Command as MediaCommand, NowPlaying as MediaControls, Playback as MediaPlayback,
     Repeat as MediaRepeat, State as MediaState, Track as MediaTrack,
+};
+use state::{
+    AssumedContext, PendingRemoteVolume, PlaybackHolds, QueueShufflePending, QueueSync,
+    TrackConfirmation, TrackIntent,
 };
 
 const REMOTE_POLL_ACTIVE: Duration = Duration::from_secs(4);
@@ -129,6 +135,8 @@ const QUEUE_RECHECK: Duration = Duration::from_millis(700);
 const QUEUE_STALE_RETRIES: u8 = 6;
 /// Duplicate queue requests within this window count as one click.
 const QUEUE_ADD_DEBOUNCE: Duration = Duration::from_millis(1500);
+/// How long an activated receiver may take to appear in Spotify's device list.
+const TRANSFER_WAIT: Duration = Duration::from_secs(20);
 /// How many played contexts the sidebar's Recently played order keeps.
 const RECENT_CONTEXTS_KEPT: usize = 60;
 const CONTAINS_BATCH: usize = 40;
@@ -136,38 +144,6 @@ const CONTAINS_BATCH: usize = 40;
 pub struct RemoteSnapshot {
     pub state: PlaybackState,
     pub received_at: Instant,
-}
-
-/// Keep the chosen volume until a poll sent after its write completes can
-/// replace it. A cached snapshot or an in-flight poll cannot confirm a write.
-struct PendingRemoteVolume {
-    percent: u8,
-    device_id: Option<String>,
-    request: u64,
-    /// Polls already sent when the write completed still describe the past.
-    /// None while the write is waiting for Spotify.
-    after_poll: Option<u64>,
-    mismatches: u8,
-}
-
-/// A context shown as playing before Spotify confirms it.
-struct AssumedContext {
-    uri: String,
-    /// Shuffle state included in the play request, if any.
-    shuffle: Option<bool>,
-    at: Instant,
-}
-
-/// A track the interface shows before playback has reported its new state.
-///
-/// Local engine events are ordered, so its next track report settles the
-/// intent. Remote playback is polled and may lag; one contradictory poll is
-/// ignored and a second one settles on what Spotify actually reports.
-struct TrackIntent {
-    uri: String,
-    position_ms: u32,
-    at: Instant,
-    confirmation: TrackConfirmation,
 }
 
 /// The row a song was started from, so a list holding that song more than
@@ -189,20 +165,6 @@ struct PlaylistDetailChanges {
     public: Option<bool>,
     /// The description was cleared, which Spotify doesn't allow.
     kept_description: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TrackConfirmation {
-    Local,
-    Remote { after_poll: u64, mismatches: u8 },
-}
-
-/// Upcoming context order before shuffle was toggled, used to detect lagging responses.
-#[derive(Clone, Debug)]
-struct QueueShufflePending {
-    current_uri: Option<String>,
-    context_uris: Vec<String>,
-    at: Instant,
 }
 
 /// The playing item as the interface sees it, whichever device plays it.
@@ -530,22 +492,8 @@ pub struct App {
     devices_fetched_at: Option<Instant>,
     pub selected_device: Option<String>,
     pub queue: Loadable<Queue>,
-    queue_fetched_at: Option<Instant>,
-    /// Latest queue request sequence. Older responses are discarded.
-    queue_seq: u64,
-    /// When to retry after a stale queue response.
-    queue_recheck_at: Option<Instant>,
-    queue_stale_retries: u8,
-    /// Rows removed by Clear queue, used to detect stale responses.
-    queue_cleared: Option<(std::collections::HashSet<String>, Instant)>,
-    /// Upcoming context order before shuffle was toggled, used to detect lagging responses.
-    queue_shuffle_pending: Option<QueueShufflePending>,
-    /// When a local reorder or positional insert last landed, used to
-    /// reject a fetch whose queued rows still show the pre-move order.
-    queue_reorder_pending: Option<Instant>,
-    /// Songs taken out of Playing next one by one, and when, used to
-    /// reject a fetch that still has one right after the queued rows.
-    queue_removed: Option<(std::collections::HashSet<String>, Instant)>,
+    /// The queue's requests and the changes made here a late fetch must not undo.
+    queue_sync: QueueSync,
     /// What the window's title bar says, as last set.
     window_title: String,
 
@@ -747,7 +695,7 @@ pub struct App {
     /// Artwork to fetch ahead for that share, on the next frame.
     group_pick_art: Option<String>,
     /// Activated receiver waiting to appear in Spotify's device list.
-    pending_transfer_to: Option<(String, Instant)>,
+    pending_transfer_to: Held<String>,
     /// When to take a confirming look at remote playback after a command.
     remote_recheck_at: Option<Instant>,
     pub seek_preview: Option<f32>,
@@ -768,18 +716,8 @@ pub struct App {
     pub sign_in_url: Option<String>,
     /// The verified personal Web API application, when acceleration is ready.
     pub web_app: Option<String>,
-    pending_remote_position: Option<(u32, Instant)>,
-    pending_remote_volume: Option<PendingRemoteVolume>,
-    remote_volume_request: u64,
-    /// A local volume set here that the engine has not echoed back yet. It
-    /// reports `VolumeChanged` asynchronously while position snapshots land
-    /// every second, so a snapshot must not undo the change on its way past.
-    pending_local_volume: Option<(u16, Instant)>,
-    /// A local seek position set here that the engine has not confirmed yet.
-    pending_local_position: Option<(u32, Instant)>,
-    optimistic_playing: Option<(bool, Instant)>,
-    /// Track shown immediately after a play or skip, until playback reports.
-    intent_track: Option<TrackIntent>,
+    /// Playback state shown before the engine or Spotify reports it.
+    holds: PlaybackHolds,
     /// The row the current song was started from, while it still plays.
     played_row: Option<PlayedRow>,
     /// The songs found in the local files folder, as the `spotify:local:`
@@ -793,8 +731,6 @@ pub struct App {
     /// The repeat mode saved by the last run, which the first local load
     /// starts with: the engine starts at off.
     repeat_wanted: RepeatMode,
-    /// Last local shuffle change, used to ignore its echo from the engine.
-    shuffle_set_at: Option<Instant>,
     /// When tracks recently came up unavailable, to spot a key-service
     /// cascade and reconnect once instead of skipping through an album.
     unavailable_at: Vec<Instant>,
@@ -807,10 +743,6 @@ pub struct App {
     /// The listener closed the audio-key banner, and no song has played
     /// here since: further refusals only toast.
     audio_key_banner_closed: bool,
-    /// Context shown immediately after play, until Spotify confirms it. An
-    /// empty URI means a plain track list, whose lack of a context must also
-    /// hide stale state.
-    assumed_context: Option<AssumedContext>,
     last_now_playing_uri: Option<String>,
     last_now_playing_sequence: u64,
     /// A requested start whose effect on the manual queue is already applied.
@@ -861,7 +793,8 @@ pub struct App {
     /// still names it: a newer search or anything the user started since
     /// takes precedence over a search that finishes late.
     play_search_serial: u64,
-    last_album_queue: Option<(String, Instant)>,
+    /// The album last queued, so a second click soon after counts as one.
+    last_album_queue: Held<String>,
     /// The account's playlist tree from Spotify, folders and all; empty
     /// until the session answers.
     pub rootlist: Vec<crate::player::RootlistEntry>,
@@ -1288,14 +1221,7 @@ impl App {
             } else {
                 Loadable::NotLoaded
             },
-            queue_fetched_at: None,
-            queue_seq: 0,
-            queue_recheck_at: None,
-            queue_stale_retries: 0,
-            queue_cleared: None,
-            queue_shuffle_pending: None,
-            queue_reorder_pending: None,
-            queue_removed: None,
+            queue_sync: QueueSync::new(),
             window_title: String::new(),
             library: Library::default(),
             liked_songs: crate::liked::LikedSongs::default(),
@@ -1417,7 +1343,7 @@ impl App {
             local_list: None,
             group_pick: None,
             group_pick_art: None,
-            pending_transfer_to: None,
+            pending_transfer_to: Held::new(TRANSFER_WAIT),
             remote_recheck_at: None,
             seek_preview: None,
             volume_preview: None,
@@ -1432,24 +1358,16 @@ impl App {
             frame_now: None,
             sign_in_url: None,
             web_app: None,
-            pending_remote_position: None,
-            pending_remote_volume: None,
-            remote_volume_request: 0,
-            pending_local_volume: None,
-            pending_local_position: None,
-            optimistic_playing: None,
-            intent_track: None,
+            holds: PlaybackHolds::new(),
             played_row: None,
             local_files: None,
             shuffle_wanted: session.shuffle_on,
             repeat_wanted: RepeatMode::from_api(&session.repeat),
-            shuffle_set_at: None,
             unavailable_at: Vec::new(),
             last_unavailable_reconnect: None,
             premium_notice_shown: false,
             audio_key_banner: false,
             audio_key_banner_closed: false,
-            assumed_context: None,
             last_now_playing_uri: None,
             last_now_playing_sequence: 0,
             queue_start_pending: None,
@@ -1479,7 +1397,7 @@ impl App {
             pending_queue_batches: HashMap::new(),
             album_queue_serial: 0,
             play_search_serial: 0,
-            last_album_queue: None,
+            last_album_queue: Held::new(QUEUE_ADD_DEBOUNCE),
             rootlist: Vec::new(),
             rootlist_cache: session.rootlist.clone(),
             account_caches_generation: 0,
@@ -2152,14 +2070,16 @@ impl App {
             .as_ref()
             .and_then(|remote| remote.state.context.as_ref())
             .map(|context| crate::link::canonical_context_uri(&context.uri));
-        if let Some(assumed) = &self.assumed_context {
-            let held = assumed.at.elapsed() < ASSUMED_CONTEXT_HOLD;
+        if let Some(assumed) = self.holds.assumed_context.peek()
+            && let Some(since) = self.holds.assumed_context.since()
+        {
+            let held = self.holds.assumed_context.is_active();
             // A filtered or sorted context plays as plain tracks and will not
             // report a context URI. Keep the assumed URI unless contradicted
             // by a poll taken since the request: one from before it still
             // tells the story from before, whatever device it describes.
             let contradicted = self.remote.as_ref().is_some_and(|snapshot| {
-                snapshot.received_at > assumed.at
+                snapshot.received_at > since
                     && snapshot.state.context.as_ref().is_some_and(|context| {
                         crate::link::canonical_context_uri(&context.uri) != assumed.uri
                     })
@@ -2173,12 +2093,20 @@ impl App {
 
     /// Track shown as current, including a recent unconfirmed play request.
     pub fn current_track_uri(&self) -> Option<String> {
-        if let Some(intent) = &self.intent_track
-            && (intent.at.elapsed() < PLAYBACK_HOLD || self.queued_play.is_some())
-        {
+        if let Some(intent) = self.shown_intent() {
             return Some(intent.uri.clone());
         }
         self.now_playing().map(|now| now.uri)
+    }
+
+    /// The requested track while it is shown: until playback had a fair
+    /// chance to report it, or for as long as the play waits for the local
+    /// engine to connect.
+    fn shown_intent(&self) -> Option<&TrackIntent> {
+        self.holds
+            .intent
+            .get()
+            .or_else(|| self.queued_play.as_ref().and(self.holds.intent.peek()))
     }
 
     /// Whether a row holding `uri` may show as the current song. A song
@@ -2285,10 +2213,9 @@ impl App {
                 mismatches: 0,
             },
         };
-        self.intent_track = Some(TrackIntent {
+        self.holds.intent.set(TrackIntent {
             uri,
             position_ms,
-            at: Instant::now(),
             confirmation,
         });
     }
@@ -2296,12 +2223,12 @@ impl App {
     /// The local engine is the playback authority. A real track change wins
     /// even when the queue's optimistic guess named a different track.
     fn reconcile_local_track_intent(&mut self, track_changed: bool, reported: Option<&str>) {
-        let settled = self.intent_track.as_ref().is_some_and(|intent| {
+        let settled = self.holds.intent.peek().is_some_and(|intent| {
             matches!(intent.confirmation, TrackConfirmation::Local)
                 && (track_changed || reported == Some(intent.uri.as_str()))
         });
         if settled {
-            self.intent_track = None;
+            self.holds.intent.clear();
         }
     }
 
@@ -2312,7 +2239,7 @@ impl App {
     fn reconcile_remote_track_intent(&mut self, poll: u64, reported: Option<&str>) {
         let mut settled = false;
         let mut recheck = false;
-        if let Some(intent) = &mut self.intent_track
+        if let Some(intent) = self.holds.intent.peek_mut()
             && let TrackConfirmation::Remote {
                 after_poll,
                 mismatches,
@@ -2328,7 +2255,7 @@ impl App {
             }
         }
         if settled {
-            self.intent_track = None;
+            self.holds.intent.clear();
         } else if recheck {
             self.remote_recheck_at = Some(Instant::now() + REMOTE_RECHECK);
         }
@@ -2336,10 +2263,8 @@ impl App {
 
     /// Playback state shown by the UI, including a recent local request.
     pub fn believed_playing(&self) -> bool {
-        if let Some((playing, at)) = self.optimistic_playing
-            && at.elapsed() < PLAYBACK_HOLD
-        {
-            return playing;
+        if let Some(playing) = self.holds.playing.get() {
+            return *playing;
         }
         self.now_playing().is_some_and(|now| now.playing)
     }
@@ -2437,17 +2362,14 @@ impl App {
         if self.hybrid_owned() {
             return None;
         }
-        let intent = self.intent_track.as_ref()?;
-        if intent.at.elapsed() >= PLAYBACK_HOLD && self.queued_play.is_none() {
-            return None;
-        }
+        let intent = self.shown_intent()?;
         let mut now = self.cached_track_preview(&intent.uri, intent.position_ms)?;
         let actual = self.now_playing_live();
         now.local = matches!(intent.confirmation, TrackConfirmation::Local);
-        now.playing = match self.optimistic_playing {
-            Some((playing, at)) if at.elapsed() < PLAYBACK_HOLD => playing,
-            _ => self.queued_play.is_some() || actual.as_ref().is_some_and(|now| now.playing),
-        };
+        now.playing = self
+            .holds
+            .playing
+            .shown(self.queued_play.is_some() || actual.as_ref().is_some_and(|now| now.playing));
         now.loading = true;
         now.resuming = false;
         if let Some(actual) = actual {
@@ -2481,10 +2403,10 @@ impl App {
                     .map(|cached| cached.artists.clone())
                     .unwrap_or_else(|| track.artists.clone())
             };
-            let playing = match self.optimistic_playing {
-                Some((playing, at)) if at.elapsed() < PLAYBACK_HOLD => playing,
-                _ => self.local.playback == Playback::Playing,
-            };
+            let playing = self
+                .holds
+                .playing
+                .shown(self.local.playback == Playback::Playing);
             return Some(NowPlaying {
                 local: true,
                 device_name: None,
@@ -2506,10 +2428,10 @@ impl App {
                     .or_else(|| track.art_url.clone())
                     .or_else(|| self.local_art(&track.uri)),
                 duration_ms: track.duration_ms,
-                position_ms: match self.pending_local_position {
-                    Some((position, at)) if at.elapsed() < OPTIMISTIC_HOLD => {
+                position_ms: match self.holds.local_position.get_with_age() {
+                    Some((&position, age)) => {
                         if self.local.playback == Playback::Playing {
-                            let elapsed = at.elapsed().as_millis() as u32;
+                            let elapsed = age.as_millis() as u32;
                             let limit = track.duration_ms.max(position);
                             position.saturating_add(elapsed).min(limit)
                         } else {
@@ -2547,13 +2469,10 @@ impl App {
         }
         let item = remote.state.item.as_ref()?;
         let device = remote.state.device.as_ref();
-        let playing = match self.optimistic_playing {
-            Some((playing, at)) if at.elapsed() < PLAYBACK_HOLD => playing,
-            _ => remote.state.is_playing,
-        };
-        let position = match self.pending_remote_position {
-            Some((position, at)) if at.elapsed() < OPTIMISTIC_HOLD => position,
-            _ => {
+        let playing = self.holds.playing.shown(remote.state.is_playing);
+        let position = match self.holds.remote_position.get() {
+            Some(&position) => position,
+            None => {
                 let base = remote.state.progress_ms.unwrap_or(0);
                 if remote.state.is_playing {
                     (base as u64 + remote.received_at.elapsed().as_millis() as u64)
@@ -2563,7 +2482,7 @@ impl App {
                 }
             }
         };
-        let volume = match &self.pending_remote_volume {
+        let volume = match &self.holds.remote_volume {
             Some(pending)
                 if pending.device_id.as_deref()
                     == device.and_then(|device| device.id.as_deref()) =>
@@ -3200,7 +3119,7 @@ impl App {
                                 gettext(self.locale, "{name} is ready").replace("{name}", &name),
                             );
                             // It takes a moment to appear in the device list.
-                            self.pending_transfer_to = Some((name, Instant::now()));
+                            self.pending_transfer_to.set(name);
                             self.devices_fetched_at = None;
                             self.refresh_devices();
                         }
@@ -3519,7 +3438,7 @@ impl App {
             Update::Changed { queue } => {
                 if self.soloist_device_id.is_some() {
                     self.poll_remote_soon();
-                    if queue { self.queue_fetched_at = None; }
+                    if queue { self.queue_sync.fetched_at = None; }
                 }
             }
             // Only a running player moves; one turned off since stays off.
@@ -3672,7 +3591,7 @@ impl App {
                 self.local_ready = false;
                 if self.queued_play.take().is_some() {
                     self.clear_play_pending();
-                    self.intent_track = None;
+                    self.holds.intent.clear();
                 }
                 self.toast_error(
                     // Translators: {error} is an error message from the playback engine.
@@ -3866,12 +3785,12 @@ impl App {
     /// Clears account data while preserving request serials that reject late answers.
     fn reset_data(&mut self) {
         self.reset_youtube();
-        self.pending_remote_volume = None;
+        self.holds.remote_volume = None;
         self.local_transfer_sequence = None;
         self.queue_start_pending = None;
         self.pending_album_queues.clear();
         self.pending_queue_batches.clear();
-        self.last_album_queue = None;
+        self.last_album_queue.clear();
         self.cover_uploads.clear();
         self.uploaded_covers.clear();
         // Pages still on their way belong to the signed-out account's load.
@@ -3930,9 +3849,9 @@ impl App {
         self.saved_recordings.clear();
         self.saved_writes.clear();
         self.queue = Loadable::NotLoaded;
-        self.queue_shuffle_pending = None;
-        self.queue_reorder_pending = None;
-        self.queue_removed = None;
+        self.queue_sync.shuffle_pending.clear();
+        self.queue_sync.reorder_pending.clear();
+        self.queue_sync.removed.clear();
         self.devices.clear();
         self.control_devices_stale = true;
         self.devices_fetched_at = None;
@@ -4031,16 +3950,12 @@ impl App {
         let track_changed =
             state.track != self.local.track || state.track_sequence != self.local.track_sequence;
         let reconnected = state.connected && !self.local.connected;
-        if state.shuffle != self.local.shuffle
-            && self
-                .shuffle_set_at
-                .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
-        {
+        if state.shuffle != self.local.shuffle && !self.holds.shuffle_echo.is_active() {
             // Accept shuffle changes made by another client.
             self.shuffle_wanted = state.shuffle;
         }
         if state.playback != self.local.playback {
-            self.optimistic_playing = None;
+            self.holds.playing.clear();
             if matches!(state.playback, Playback::Playing | Playback::Loading) {
                 self.clear_play_pending();
             }
@@ -4058,7 +3973,7 @@ impl App {
             self.settings_dirty = true;
         }
         if state.seek_sequence != self.local.seek_sequence || track_changed {
-            self.pending_local_position = None;
+            self.holds.local_position.clear();
         }
         if state.seek_sequence != self.local.seek_sequence
             && let Some(controls) = &self.media_controls
@@ -4730,11 +4645,11 @@ impl App {
         self.playback_owner = PlaybackOwner::SpotifyConnect;
         self.remote = None;
         self.frame_now = None;
-        self.intent_track = None;
+        self.holds.intent.clear();
         self.queued_play = None;
         self.local_transfer_sequence = None;
-        self.pending_local_position = None;
-        self.optimistic_playing = None;
+        self.holds.local_position.clear();
+        self.holds.playing.clear();
         self.local_ready = true;
         self.local_device_id = Some("local-demo".into());
         self.local_playback = LocalPlayback::Ready {
@@ -4979,9 +4894,9 @@ impl App {
                     );
                 }
             }
-            if let Some(due) = self.queue_recheck_at {
+            if let Some(due) = self.queue_sync.recheck_at {
                 if Instant::now() >= due {
-                    self.queue_recheck_at = None;
+                    self.queue_sync.recheck_at = None;
                     self.refresh_queue(true);
                 } else {
                     ctx.request_repaint_after(
@@ -7309,11 +7224,9 @@ impl App {
         if !matches!(self.queue, Loadable::Loaded(_)) {
             self.queue = Loadable::Loading;
         }
-        self.queue_fetched_at = Some(Instant::now());
-        self.queue_seq += 1;
-        self.backend.api(ApiRequest::Queue {
-            seq: self.queue_seq,
-        });
+        self.queue_sync.fetched_at = Some(Instant::now());
+        let seq = self.queue_sync.seq.next();
+        self.backend.api(ApiRequest::Queue { seq });
     }
 
     /// A chosen row of Next up plays at once, and the rows above it go
@@ -7408,7 +7321,7 @@ impl App {
         self.expect_track(uri.clone(), 0);
         self.queue_start_pending = Some(self.target());
         self.set_play_pending(vec![uri]);
-        self.optimistic_playing = Some((true, Instant::now()));
+        self.holds.playing.set(true);
         match self.target() {
             Target::Local => {
                 // The player checks its own next tracks against these rows
@@ -7558,12 +7471,10 @@ impl App {
         if removed.is_empty() {
             return;
         }
-        if let Some((earlier, at)) = self.queue_removed.take()
-            && at.elapsed() < PLAYBACK_HOLD
-        {
+        if let Some(earlier) = self.queue_sync.removed.take_fresh() {
             removed.extend(earlier);
         }
-        self.queue_removed = Some((removed, Instant::now()));
+        self.queue_sync.removed.set(removed);
         self.resync_local_queue();
     }
 
@@ -7573,7 +7484,7 @@ impl App {
             return;
         }
         self.pending_album_queues.clear();
-        self.last_album_queue = None;
+        self.last_album_queue.clear();
         // `queue_one` writes every queued song to both lists, so they hold
         // the same wishes and adding their counts asks for twice the rows
         // Next up was given. The extra row taken is the context's own copy
@@ -7610,11 +7521,11 @@ impl App {
         self.manual_queue.clear();
         self.pending_queue_adds.clear();
         if !cleared.is_empty() {
-            self.queue_cleared = Some((cleared, Instant::now()));
+            self.queue_sync.cleared.set(cleared);
         }
         self.backend.player(PlayerCommand::ClearQueue);
         // Refresh to remove queued tracks added by another client.
-        self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+        self.queue_sync.recheck_at = Some(Instant::now() + QUEUE_RECHECK);
         self.toast(gettext(self.locale, "Queue cleared"));
     }
 
@@ -7718,12 +7629,11 @@ impl App {
 
     /// Whether a fetched queue predates the latest local change.
     fn queue_fetch_is_stale(&self, fetched: &Queue) -> bool {
-        if self.queue_stale_retries >= QUEUE_STALE_RETRIES {
+        if self.queue_sync.stale_retries >= QUEUE_STALE_RETRIES {
             return false;
         }
         // A recent play or pop must be reflected in the fetched current row.
-        if let Some(intent) = &self.intent_track
-            && (intent.at.elapsed() < PLAYBACK_HOLD || self.queued_play.is_some())
+        if let Some(intent) = self.shown_intent()
             && fetched
                 .currently_playing
                 .as_ref()
@@ -7743,8 +7653,7 @@ impl App {
             return true;
         }
         // A cleared row still on top means the clear has not landed yet.
-        if let Some((cleared, at)) = &self.queue_cleared
-            && at.elapsed() < PLAYBACK_HOLD
+        if let Some(cleared) = self.queue_sync.cleared.get()
             && fetched
                 .queue
                 .first()
@@ -7754,8 +7663,7 @@ impl App {
         }
         // An unchanged context order right after toggling shuffle means the
         // reordered queue has not landed yet.
-        if let Some(pending) = &self.queue_shuffle_pending
-            && pending.at.elapsed() < PLAYBACK_HOLD
+        if let Some(pending) = self.queue_sync.shuffle_pending.get()
             && fetched.currently_playing.as_ref().map(|item| item.uri())
                 == pending.current_uri.as_deref()
         {
@@ -7772,8 +7680,7 @@ impl App {
         }
         // A local reorder or positional insert is optimistic; reject a
         // fetch whose queued rows have not caught up to it yet.
-        if let Some(at) = self.queue_reorder_pending
-            && at.elapsed() < PLAYBACK_HOLD
+        if self.queue_sync.reorder_pending.is_active()
             && !fetched
                 .queue
                 .iter()
@@ -7786,8 +7693,7 @@ impl App {
         // A removed song still right after the queued rows means the
         // removal has not landed yet: the prefix alone cannot tell, since
         // taking out the last queued row leaves the rest of it unchanged.
-        if let Some((removed, at)) = &self.queue_removed
-            && at.elapsed() < PLAYBACK_HOLD
+        if let Some(removed) = self.queue_sync.removed.get()
             && fetched
                 .queue
                 .get(self.manual_queue.len())
@@ -8408,7 +8314,7 @@ impl App {
                         self.devices = devices;
                         self.bind_soloist_device();
                         self.control_devices_stale = true;
-                        if let Some((name, since)) = self.pending_transfer_to.clone() {
+                        if let Some(name) = self.pending_transfer_to.peek().cloned() {
                             // The receiver's own id keeps another device of the
                             // same name from taking over. A rescan can drop the
                             // receiver; then the name has to do.
@@ -8431,12 +8337,12 @@ impl App {
                                 })
                                 .and_then(|device| device.id.clone());
                             if let Some(id) = matching {
-                                self.pending_transfer_to = None;
+                                self.pending_transfer_to.clear();
                                 let play = self.activating_play
                                     || self.now_playing().is_some_and(|now| now.playing);
                                 self.transfer_remote(id, play);
-                            } else if since.elapsed() > Duration::from_secs(20) {
-                                self.pending_transfer_to = None;
+                            } else if !self.pending_transfer_to.is_active() {
+                                self.pending_transfer_to.clear();
                             } else {
                                 self.devices_fetched_at = None;
                             }
@@ -8491,9 +8397,7 @@ impl App {
                                 .as_ref()
                                 .map(|remote| remote.state.shuffle_state),
                         ) && previous != current
-                            && self
-                                .shuffle_set_at
-                                .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
+                            && !self.holds.shuffle_echo.is_active()
                         {
                             // Accept shuffle changes from another device.
                             self.shuffle_wanted = current;
@@ -8505,10 +8409,11 @@ impl App {
                             .map(|context| context.uri.clone())
                         {
                             // Ignore the old context while a takeover settles.
-                            let stale = self.assumed_context.as_ref().is_some_and(|assumed| {
-                                assumed.at.elapsed() < ASSUMED_CONTEXT_HOLD
-                                    && assumed.uri != context
-                            });
+                            let stale = self
+                                .holds
+                                .assumed_context
+                                .get()
+                                .is_some_and(|assumed| assumed.uri != context);
                             if !stale {
                                 self.note_recent_context(&context);
                             }
@@ -8530,13 +8435,9 @@ impl App {
                             known.is_active = true;
                             known.volume_percent = device.volume_percent;
                         }
-                        if let Some((wanted, _)) = self.optimistic_playing
-                            && self
-                                .remote
-                                .as_ref()
-                                .is_some_and(|remote| remote.state.is_playing == wanted)
-                        {
-                            self.optimistic_playing = None;
+                        // Agreement settles a press however long Spotify took.
+                        if let Some(remote) = &self.remote {
+                            self.holds.playing.resolve(&remote.state.is_playing);
                         }
                         if uri != previous_uri {
                             self.on_now_playing_changed();
@@ -8546,7 +8447,7 @@ impl App {
                 }
             }
             ApiResponse::Queue { seq, result } => {
-                if seq != self.queue_seq {
+                if !self.queue_sync.seq.is_current(seq) {
                     // A newer request supersedes this response.
                     return;
                 }
@@ -8563,16 +8464,13 @@ impl App {
                 {
                     // Keep the optimistic queue and retry after a stale
                     // response. Accept Spotify's state after the retry limit.
-                    self.queue_stale_retries = self.queue_stale_retries.saturating_add(1);
-                    self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+                    self.queue_sync.stale_retries = self.queue_sync.stale_retries.saturating_add(1);
+                    self.queue_sync.recheck_at = Some(Instant::now() + QUEUE_RECHECK);
                     return;
                 }
-                self.queue_stale_retries = 0;
+                self.queue_sync.stale_retries = 0;
                 if result.is_ok() {
-                    self.queue_cleared = None;
-                    self.queue_shuffle_pending = None;
-                    self.queue_reorder_pending = None;
-                    self.queue_removed = None;
+                    self.queue_sync.settle_optimistic();
                 }
                 self.queue = Loadable::from_result(result);
                 self.reconcile_pending_queue();
@@ -9937,7 +9835,7 @@ impl App {
             },
             ApiResponse::Remote { action, result } => {
                 if let RemoteAction::Volume { request, .. } = action {
-                    let Some(pending) = &mut self.pending_remote_volume else {
+                    let Some(pending) = &mut self.holds.remote_volume else {
                         return;
                     };
                     if pending.request != request {
@@ -9956,27 +9854,27 @@ impl App {
                         self.remote_recheck_at = Some(Instant::now() + REMOTE_RECHECK);
                         self.remote_command_at = Some(Instant::now());
                         if matches!(action, RemoteAction::Shuffle(_)) {
-                            self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
-                            if let Some(pending) = &mut self.queue_shuffle_pending {
-                                pending.at = Instant::now();
+                            self.queue_sync.recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+                            if self.queue_sync.shuffle_pending.is_set() {
+                                self.queue_sync.shuffle_pending.touch();
                             } else {
                                 self.note_shuffle_pending();
                             }
                         }
                     }
                     Err(error) => {
-                        self.optimistic_playing = None;
-                        self.pending_remote_position = None;
+                        self.holds.playing.clear();
+                        self.holds.remote_position.clear();
                         if matches!(action, RemoteAction::Volume { .. }) {
-                            self.pending_remote_volume = None;
+                            self.holds.remote_volume = None;
                         }
                         if matches!(
                             action,
                             RemoteAction::Play(_) | RemoteAction::Next | RemoteAction::Previous
-                        ) && self.intent_track.as_ref().is_some_and(|intent| {
+                        ) && self.holds.intent.peek().is_some_and(|intent| {
                             matches!(intent.confirmation, TrackConfirmation::Remote { .. })
                         }) {
-                            self.intent_track = None;
+                            self.holds.intent.clear();
                         }
                         let hint = if error.status() == Some(404) {
                             format!(
@@ -10791,11 +10689,11 @@ impl App {
         // Shuffle applies across contexts until disabled. A selected row still
         // starts first; otherwise choose a random starting track.
         let mut request = request;
-        self.queue_shuffle_pending = None;
+        self.queue_sync.shuffle_pending.clear();
         if shuffle_first {
             self.shuffle_wanted = true;
-            self.shuffle_set_at = Some(Instant::now());
-            self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+            self.holds.shuffle_echo.set(());
+            self.queue_sync.recheck_at = Some(Instant::now() + QUEUE_RECHECK);
         }
         let shuffle = shuffle_first || self.shuffle_wanted;
         if request.offset_uri.is_none()
@@ -10852,7 +10750,7 @@ impl App {
             }
             self.expect_track(uri, request.position_ms);
         } else {
-            self.intent_track = None;
+            self.holds.intent.clear();
         }
         self.set_play_pending(keys);
         if let Some(context) = request.context_uri.clone() {
@@ -10860,10 +10758,9 @@ impl App {
         }
         // Show a context as playing at once, or clear the previous context
         // for a plain track list. Spotify's state catches up behind it.
-        self.assumed_context = Some(AssumedContext {
+        self.holds.assumed_context.set(AssumedContext {
             uri: request.context_uri.clone().unwrap_or_default(),
             shuffle: shuffle.then_some(true),
-            at: Instant::now(),
         });
         self.queue_start_pending = Some(self.target());
         match self.target() {
@@ -10881,7 +10778,7 @@ impl App {
                 if shuffle_after {
                     self.backend.player(PlayerCommand::Shuffle(true));
                 }
-                self.optimistic_playing = Some((true, Instant::now()));
+                self.holds.playing.set(true);
             }
             Target::Remote(Some(device_id)) => {
                 self.queued_play = None;
@@ -10896,7 +10793,7 @@ impl App {
                         device_id: Some(device_id),
                     });
                 }
-                self.optimistic_playing = Some((true, Instant::now()));
+                self.holds.playing.set(true);
             }
             Target::Remote(None) => {
                 // No remote device is active, and this computer's player is
@@ -11318,7 +11215,7 @@ impl App {
             }
         }
         if let Some(playing) = playing {
-            self.optimistic_playing = Some((!playing, Instant::now()));
+            self.holds.playing.set(!playing);
         }
     }
 
@@ -11336,11 +11233,11 @@ impl App {
         }
         match self.target() {
             Target::Local => {
-                self.pending_local_position = Some((position_ms, Instant::now()));
+                self.holds.local_position.set(position_ms);
                 self.backend.player(PlayerCommand::Seek(position_ms));
             }
             Target::Remote(device_id) => {
-                self.pending_remote_position = Some((position_ms, Instant::now()));
+                self.holds.remote_position.set(position_ms);
                 self.backend.api(ApiRequest::Remote {
                     action: RemoteAction::Seek(position_ms),
                     device_id,
@@ -11352,15 +11249,7 @@ impl App {
     /// The volume this side set that the engine has yet to confirm, if the
     /// hold is still good. Clears itself once the engine agrees or it expires.
     fn held_local_volume(&mut self, reported: u16) -> Option<u16> {
-        match self.pending_local_volume {
-            Some((volume, at)) if volume != reported && at.elapsed() < OPTIMISTIC_HOLD => {
-                Some(volume)
-            }
-            _ => {
-                self.pending_local_volume = None;
-                None
-            }
-        }
+        self.holds.local_volume.settle(&reported).copied()
     }
 
     /// Whether the playing device takes volume changes from Siphon.
@@ -11378,7 +11267,7 @@ impl App {
             Target::Local => {
                 let volume = percent_to_volume(percent);
                 self.local.volume = volume;
-                self.pending_local_volume = Some((volume, Instant::now()));
+                self.holds.local_volume.set(volume);
                 // The engine echoes `VolumeChanged` only while this device
                 // holds the Connect session, so the snapshot that would
                 // otherwise persist this may never arrive.
@@ -11394,19 +11283,16 @@ impl App {
             }
             Target::Remote(_) if !settle || !self.can_set_volume() => {}
             Target::Remote(device_id) => {
-                self.remote_volume_request += 1;
-                self.pending_remote_volume = Some(PendingRemoteVolume {
+                let request = self.holds.remote_volume_request.next();
+                self.holds.remote_volume = Some(PendingRemoteVolume {
                     percent,
                     device_id: device_id.clone(),
-                    request: self.remote_volume_request,
+                    request,
                     after_poll: None,
                     mismatches: 0,
                 });
                 self.backend.api(ApiRequest::Remote {
-                    action: RemoteAction::Volume {
-                        percent,
-                        request: self.remote_volume_request,
-                    },
+                    action: RemoteAction::Volume { percent, request },
                     device_id,
                 });
             }
@@ -11414,7 +11300,7 @@ impl App {
     }
 
     fn reconcile_remote_volume(&mut self, seq: u64, state: Option<&PlaybackState>) {
-        let Some(pending) = &mut self.pending_remote_volume else {
+        let Some(pending) = &mut self.holds.remote_volume else {
             return;
         };
         if pending
@@ -11429,14 +11315,14 @@ impl App {
         if device.and_then(|device| device.id.as_deref()) != pending.device_id.as_deref()
             || device.is_none()
         {
-            self.pending_remote_volume = None;
+            self.holds.remote_volume = None;
             return;
         }
         let Some(reported) = device.and_then(|device| device.volume_percent) else {
             return;
         };
         if reported == pending.percent || pending.mismatches > 0 {
-            self.pending_remote_volume = None;
+            self.holds.remote_volume = None;
         } else {
             // Even the first poll after a successful write can lag. Check
             // once more before accepting a volume set elsewhere, as for tracks.
@@ -11454,13 +11340,12 @@ impl App {
                 .map(|item| item.uri().to_string())
                 .collect();
             if context_uris.len() > 1 && context_uris.iter().any(|uri| uri != &context_uris[0]) {
-                self.queue_shuffle_pending = Some(QueueShufflePending {
+                self.queue_sync.shuffle_pending.set(QueueShufflePending {
                     current_uri: self.current_track_uri(),
                     context_uris,
-                    at: Instant::now(),
                 });
             } else {
-                self.queue_shuffle_pending = None;
+                self.queue_sync.shuffle_pending.clear();
             }
         }
     }
@@ -11471,12 +11356,12 @@ impl App {
             return;
         }
         self.shuffle_wanted = shuffle;
-        self.shuffle_set_at = Some(Instant::now());
+        self.holds.shuffle_echo.set(());
         self.session_dirty = true;
-        if let Some(assumed) = &mut self.assumed_context {
+        if let Some(assumed) = self.holds.assumed_context.peek_mut() {
             assumed.shuffle = Some(shuffle);
         }
-        self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+        self.queue_sync.recheck_at = Some(Instant::now() + QUEUE_RECHECK);
         self.note_shuffle_pending();
         match self.target() {
             Target::Local => {
@@ -11594,7 +11479,7 @@ impl App {
             .as_ref()
             .is_some_and(|pending| pending.device_id.as_deref() != Some(device_id.as_str()))
         {
-            self.pending_remote_volume = None;
+            self.holds.remote_volume = None;
         }
         if Some(device_id.as_str()) == self.local_device_id.as_deref() {
             self.selected_device = None;
@@ -11607,9 +11492,9 @@ impl App {
                 self.local_list = None;
                 self.resume_queue.clear();
                 self.queued_play = None;
-                self.intent_track = None;
-                self.assumed_context = None;
-                self.optimistic_playing = None;
+                self.holds.intent.clear();
+                self.holds.assumed_context.clear();
+                self.holds.playing.clear();
                 self.clear_play_pending();
                 self.backend.player(PlayerCommand::Transfer);
             }
@@ -11647,17 +11532,13 @@ impl App {
     }
 
     fn queue_album(&mut self, uri: String, label: String) {
-        if self
-            .last_album_queue
-            .as_ref()
-            .is_some_and(|(previous, at)| previous == &uri && at.elapsed() < QUEUE_ADD_DEBOUNCE)
-        {
+        if self.last_album_queue.get() == Some(&uri) {
             return;
         }
         let Some(id) = util::uri_id(&uri).map(str::to_string) else {
             return;
         };
-        self.last_album_queue = Some((uri, Instant::now()));
+        self.last_album_queue.set(uri);
         if let Some(page) = self.album_pages.get(&id)
             && page.tracks.is_complete()
         {
@@ -11799,7 +11680,7 @@ impl App {
             for uri in uris {
                 self.backend.player(PlayerCommand::AddToQueue(uri));
             }
-            self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+            self.queue_sync.recheck_at = Some(Instant::now() + QUEUE_RECHECK);
         } else {
             self.write_queue_adds(uris, pending_start);
         }
@@ -11868,10 +11749,10 @@ impl App {
         // change gets the full allowance of stale answers: the engine
         // reports every step of the clear and re-add, and a budget spent on
         // an earlier move would let one of those half-done answers through.
-        self.queue_seq += 1;
-        self.queue_stale_retries = 0;
-        self.queue_reorder_pending = Some(Instant::now());
-        self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+        self.queue_sync.seq.invalidate();
+        self.queue_sync.stale_retries = 0;
+        self.queue_sync.reorder_pending.set(());
+        self.queue_sync.recheck_at = Some(Instant::now() + QUEUE_RECHECK);
     }
 
     /// Adds one song after existing manual queue entries.
@@ -11897,7 +11778,7 @@ impl App {
         // local engine. Other targets and item types use the Web API.
         if engine_queues(&uri) && self.queue_locally_reorderable() {
             self.backend.player(PlayerCommand::AddToQueue(uri));
-            self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
+            self.queue_sync.recheck_at = Some(Instant::now() + QUEUE_RECHECK);
             return;
         }
         self.write_queue_adds(vec![uri], pending_start);
@@ -12963,10 +12844,9 @@ impl App {
                     self.play_request(request, false);
                     self.played_row = played;
                     self.note_recent_context(&context_uri);
-                    self.assumed_context = Some(AssumedContext {
+                    self.holds.assumed_context.set(AssumedContext {
                         uri: context_uri,
                         shuffle: self.shuffle_wanted.then_some(true),
-                        at: Instant::now(),
                     });
                 }
             },
@@ -13006,7 +12886,7 @@ impl App {
                 // the engine does. Previous has no forward queue row to name;
                 // discard that expectation or a quick Next, Previous leaves
                 // the row marker stuck on the skipped-to song.
-                self.intent_track = None;
+                self.holds.intent.clear();
                 self.queue_start_pending = Some(self.target());
                 match self.target() {
                     Target::Local => self.backend.player(PlayerCommand::Previous),
@@ -16726,10 +16606,9 @@ mod tests {
     fn a_plain_song_clears_the_sidebar_context() {
         let ctx = egui::Context::default();
         let mut app = headless_app();
-        app.assumed_context = Some(AssumedContext {
+        app.holds.assumed_context.set(AssumedContext {
             uri: "spotify:playlist:sidebar".into(),
             shuffle: None,
-            at: Instant::now(),
         });
         app.remote = Some(RemoteSnapshot {
             state: PlaybackState {
@@ -16773,12 +16652,14 @@ mod tests {
             },
             received_at: Instant::now() - Duration::from_secs(30),
         });
-        app.assumed_context = Some(AssumedContext {
+        app.holds.assumed_context.set(AssumedContext {
             uri: "spotify:playlist:here".into(),
             shuffle: None,
-            at: Instant::now() - ASSUMED_CONTEXT_HOLD - Duration::from_secs(1),
         });
-        app.optimistic_playing = Some((true, Instant::now()));
+        app.holds
+            .assumed_context
+            .backdate(ASSUMED_CONTEXT_HOLD + Duration::from_secs(1));
+        app.holds.playing.set(true);
 
         // #then the hold is over, yet the stale poll does not win
         assert_eq!(
@@ -16850,8 +16731,116 @@ mod tests {
         });
         assert!(!app.believed_playing());
         assert!(
-            app.optimistic_playing.is_none(),
+            app.holds.playing.peek().is_none(),
             "agreement releases the held state"
+        );
+    }
+
+    /// A press stops showing once its hold runs out, but it stays stored:
+    /// Spotify agreeing much later still releases it, and a poll that
+    /// disagrees does not.
+    #[test]
+    fn spotify_agreeing_releases_a_press_whatever_its_age() {
+        let mut app = headless_app();
+        app.local_ready = false;
+        app.selected_device = Some("speaker".into());
+        let state = |is_playing: bool| PlaybackState {
+            device: Some(crate::api::models::Device {
+                id: Some("speaker".into()),
+                name: "Speaker".into(),
+                is_active: true,
+                ..Default::default()
+            }),
+            item: Some(queued_song("spotify:track:playing")),
+            is_playing,
+            ..Default::default()
+        };
+        app.holds.playing.set(false);
+        app.holds.playing.backdate(PLAYBACK_HOLD * 4);
+
+        app.remote_poll_seq = 1;
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: 1,
+            result: Ok(Some(state(true))),
+        });
+        assert_eq!(
+            app.holds.playing.peek(),
+            Some(&false),
+            "a poll that disagrees leaves the press stored"
+        );
+        assert!(
+            app.believed_playing(),
+            "past its hold, Spotify's word shows"
+        );
+
+        app.remote_poll_seq = 2;
+        app.handle_api(ApiResponse::PlaybackState {
+            seq: 2,
+            result: Ok(Some(state(false))),
+        });
+        assert!(
+            app.holds.playing.peek().is_none(),
+            "agreement releases even an old press"
+        );
+    }
+
+    /// A context started here stays lit after its hold while playback goes
+    /// on and no poll from after the start says otherwise.
+    #[test]
+    fn a_started_context_stays_shown_past_its_hold_while_playing() {
+        let mut app = headless_app();
+        app.remote = None;
+        app.holds.assumed_context.set(AssumedContext {
+            uri: "spotify:playlist:started".into(),
+            shuffle: None,
+        });
+        app.holds
+            .assumed_context
+            .backdate(ASSUMED_CONTEXT_HOLD + Duration::from_secs(1));
+        app.holds.playing.set(true);
+        assert_eq!(
+            app.playing_context_uri().as_deref(),
+            Some("spotify:playlist:started"),
+            "the expired hold still names what was started"
+        );
+
+        app.holds.playing.set(false);
+        assert_eq!(
+            app.playing_context_uri(),
+            None,
+            "once nothing plays, the expired hold no longer shows"
+        );
+        assert!(
+            app.holds.assumed_context.is_set(),
+            "expiry is lazy: the context stays stored until cleared"
+        );
+    }
+
+    /// A song asked for while the local engine connects stays the current
+    /// song past the usual hold, for as long as the play still waits.
+    #[test]
+    fn a_waiting_play_keeps_its_song_shown_past_the_hold() {
+        let mut app = headless_app();
+        app.remote = None;
+        app.holds.intent.set(TrackIntent {
+            uri: "spotify:track:asked".into(),
+            position_ms: 0,
+            confirmation: TrackConfirmation::Local,
+        });
+        app.holds
+            .intent
+            .backdate(PLAYBACK_HOLD + Duration::from_secs(1));
+        app.queued_play = Some(PlayRequest::tracks(vec!["spotify:track:asked".into()]));
+        assert_eq!(
+            app.current_track_uri().as_deref(),
+            Some("spotify:track:asked")
+        );
+
+        app.queued_play = None;
+        assert_ne!(
+            app.current_track_uri().as_deref(),
+            Some("spotify:track:asked"),
+            "without a waiting play, the expired intent no longer shows"
         );
     }
 
@@ -20679,7 +20668,7 @@ mod tests {
             Some("spotify:track:honey"),
             "an unanchored row is not presented as Next's destination"
         );
-        assert!(app.intent_track.is_none());
+        assert!(app.holds.intent.peek().is_none());
         assert_eq!(
             queue_uris(&app).1,
             vec!["spotify:track:stale"],
@@ -20771,7 +20760,7 @@ mod tests {
             Some("spotify:track:black-dove"),
             "the real engine track wins without waiting for a timeout"
         );
-        assert!(app.intent_track.is_none());
+        assert!(app.holds.intent.peek().is_none());
     }
 
     /// Remote state is polled rather than pushed. Ignore a poll already in
@@ -20786,19 +20775,19 @@ mod tests {
 
         app.reconcile_remote_track_intent(7, Some("spotify:track:old"));
         assert!(
-            app.intent_track.is_some(),
+            app.holds.intent.peek().is_some(),
             "the in-flight poll predates the command"
         );
 
         app.reconcile_remote_track_intent(8, Some("spotify:track:old"));
         assert!(
-            app.intent_track.is_some(),
+            app.holds.intent.peek().is_some(),
             "one stale Spotify answer is retried"
         );
 
         app.reconcile_remote_track_intent(9, Some("spotify:track:actual"));
         assert!(
-            app.intent_track.is_none(),
+            app.holds.intent.peek().is_none(),
             "the second fresh report settles playback"
         );
     }
@@ -20868,7 +20857,7 @@ mod tests {
             ],
         };
         app.handle_api(ApiResponse::Queue {
-            seq: app.queue_seq,
+            seq: app.queue_sync.seq.current(),
             result: Ok(stale.clone()),
         });
         let (current, next) = queue_uris(&app);
@@ -20879,14 +20868,14 @@ mod tests {
         );
         assert_eq!(next, vec!["spotify:track:c"]);
         assert!(
-            app.queue_recheck_at.is_some(),
+            app.queue_sync.recheck_at.is_some(),
             "the stale answer is asked again rather than believed"
         );
 
         // Accept Spotify's state after the retry limit.
         for _ in 0..QUEUE_STALE_RETRIES {
             app.handle_api(ApiResponse::Queue {
-                seq: app.queue_seq,
+                seq: app.queue_sync.seq.current(),
                 result: Ok(stale.clone()),
             });
         }
@@ -21165,7 +21154,7 @@ mod tests {
         );
         assert!(app.manual_queue.is_empty());
         assert!(
-            app.queue_recheck_at.is_some(),
+            app.queue_sync.recheck_at.is_some(),
             "a fetch follows to sweep rows queued from other devices"
         );
     }
@@ -21346,7 +21335,7 @@ mod tests {
                 unreachable!();
             };
             app.handle_api(ApiResponse::Queue {
-                seq: app.queue_seq,
+                seq: app.queue_sync.seq.current(),
                 result: Ok(fetched),
             });
             assert_eq!(queue_uris(&app).1, next);
@@ -21609,7 +21598,7 @@ mod tests {
         assert_eq!(app.pending_queue_adds.len(), 3);
         for _ in 0..u16::from(u8::MAX) + 2 {
             app.handle_api(ApiResponse::Queue {
-                seq: app.queue_seq,
+                seq: app.queue_sync.seq.current(),
                 result: Ok(old.clone()),
             });
             assert_eq!(
@@ -21623,7 +21612,7 @@ mod tests {
             );
         }
         app.handle_api(ApiResponse::Queue {
-            seq: app.queue_seq,
+            seq: app.queue_sync.seq.current(),
             result: Err(crate::api::ApiError::RateLimited),
         });
         assert_eq!(
@@ -21716,7 +21705,7 @@ mod tests {
         app.track_cache.clear();
         app.pending_queue_adds[0].at = Instant::now() - Duration::from_secs(90);
         app.handle_api(ApiResponse::Queue {
-            seq: app.queue_seq,
+            seq: app.queue_sync.seq.current(),
             result: Ok(old.clone()),
         });
         let row = &app.queue.get().unwrap().queue[0];
@@ -21728,7 +21717,7 @@ mod tests {
             result: Ok(()),
         });
         app.handle_api(ApiResponse::Queue {
-            seq: app.queue_seq,
+            seq: app.queue_sync.seq.current(),
             result: Ok(old),
         });
         let row = &app.queue.get().unwrap().queue[0];
@@ -21920,7 +21909,9 @@ mod tests {
         });
         app.local.playback = Playback::Playing;
         app.queue = loaded_queue("spotify:track:a", &["spotify:track:b"]);
-        app.queue_seq = 2;
+        app.queue_sync.seq = crate::held::Latest::new();
+        app.queue_sync.seq.next();
+        app.queue_sync.seq.next();
         let old_story = Queue {
             currently_playing: Some(queued_song("spotify:track:a")),
             queue: Vec::new(),
@@ -22010,10 +22001,10 @@ mod tests {
     fn changing_shuffle_schedules_a_queue_recheck() {
         let mut app = headless_app();
         app.queue = loaded_queue("spotify:track:a", &["spotify:track:b"]);
-        assert!(app.queue_recheck_at.is_none());
+        assert!(app.queue_sync.recheck_at.is_none());
         app.set_shuffle(true);
         assert!(
-            app.queue_recheck_at.is_some(),
+            app.queue_sync.recheck_at.is_some(),
             "toggling shuffle asks Spotify for the reordered queue"
         );
     }
@@ -22047,13 +22038,13 @@ mod tests {
         // Toggle shuffle on local player.
         app.set_shuffle(true);
         assert!(
-            app.queue_recheck_at.is_some(),
+            app.queue_sync.recheck_at.is_some(),
             "toggling shuffle schedules a queue recheck"
         );
 
         // Start the queue refresh with a new sequence number.
         app.refresh_queue(true);
-        let seq = app.queue_seq;
+        let seq = app.queue_sync.seq.current();
 
         // A response from before the shuffle command is dropped unread.
         let old_response = Queue {
@@ -22160,7 +22151,7 @@ mod tests {
 
         // Turn on shuffle on the remote target.
         app.set_shuffle(true);
-        assert!(app.queue_recheck_at.is_some());
+        assert!(app.queue_sync.recheck_at.is_some());
 
         // Spotify confirms the remote shuffle action.
         app.handle_api(ApiResponse::Remote {
@@ -22168,13 +22159,13 @@ mod tests {
             result: Ok(()),
         });
         assert!(
-            app.queue_recheck_at.is_some(),
+            app.queue_sync.recheck_at.is_some(),
             "confirmed remote shuffle rechecks the queue"
         );
 
         // Fetch the queue with a new sequence number.
         app.refresh_queue(true);
-        let seq = app.queue_seq;
+        let seq = app.queue_sync.seq.current();
 
         // An older response is ignored.
         let stale = Queue {
@@ -22257,7 +22248,7 @@ mod tests {
 
         // A periodic refresh is already in flight before the drag lands.
         app.refresh_queue(true);
-        let outstanding_seq = app.queue_seq;
+        let outstanding_seq = app.queue_sync.seq.current();
 
         let ctx = egui::Context::default();
         app.apply(Action::MoveInQueue { from: 0, to: 2 }, &ctx);
@@ -22296,9 +22287,9 @@ mod tests {
         // A fresh fetch, issued after the move, still reports the pre-drag
         // order because the local engine has not caught up to the resync
         // yet. It is rejected as stale rather than accepted.
-        app.queue_recheck_at = None;
+        app.queue_sync.recheck_at = None;
         app.refresh_queue(true);
-        let seq = app.queue_seq;
+        let seq = app.queue_sync.seq.current();
         app.handle_api(ApiResponse::Queue {
             seq,
             result: Ok(pre_drag_response),
@@ -22308,8 +22299,8 @@ mod tests {
             reordered,
             "a lagging fresh response must not undo the move either"
         );
-        assert_eq!(app.queue_stale_retries, 1);
-        assert!(app.queue_recheck_at.is_some());
+        assert_eq!(app.queue_sync.stale_retries, 1);
+        assert!(app.queue_sync.recheck_at.is_some());
 
         // Once the resync has landed, the confirmed order is accepted.
         let resynced_response = Queue {
@@ -22324,8 +22315,8 @@ mod tests {
             seq,
             result: Ok(resynced_response),
         });
-        assert_eq!(app.queue_stale_retries, 0);
-        assert!(app.queue_reorder_pending.is_none());
+        assert_eq!(app.queue_sync.stale_retries, 0);
+        assert!(app.queue_sync.reorder_pending.peek().is_none());
         assert_eq!(queue_uris(&app).1, reordered);
     }
 
@@ -22629,7 +22620,7 @@ mod tests {
         };
         let answer_stale = |app: &mut App| {
             app.refresh_queue(true);
-            let seq = app.queue_seq;
+            let seq = app.queue_sync.seq.current();
             app.handle_api(ApiResponse::Queue {
                 seq,
                 result: Ok(mid_resync.clone()),
@@ -22770,7 +22761,7 @@ mod tests {
 
         let answer = |app: &mut App, rows: &[&str]| {
             app.refresh_queue(true);
-            let seq = app.queue_seq;
+            let seq = app.queue_sync.seq.current();
             app.handle_api(ApiResponse::Queue {
                 seq,
                 result: Ok(Queue {
@@ -22789,10 +22780,10 @@ mod tests {
             ],
         );
         assert_eq!(queue_uris(&app).1, removed, "the song must stay removed");
-        assert_eq!(app.queue_stale_retries, 1);
+        assert_eq!(app.queue_sync.stale_retries, 1);
 
         answer(&mut app, &removed);
-        assert!(app.queue_removed.is_none());
+        assert!(app.queue_sync.removed.peek().is_none());
         assert_eq!(queue_uris(&app).1, removed);
         assert_eq!(app.queued_rows_len(), 2);
     }
@@ -22894,7 +22885,7 @@ mod tests {
 
         app.set_shuffle(true);
         app.refresh_queue(true);
-        let seq = app.queue_seq;
+        let seq = app.queue_sync.seq.current();
 
         // A stale response that reports an old playing track is rejected.
         let stale_track_response = Queue {
@@ -22914,8 +22905,8 @@ mod tests {
             vec!["spotify:track:ctx1", "spotify:track:ctx2"],
             "the queue remains uncorrupted by the stale response"
         );
-        assert_eq!(app.queue_stale_retries, 1);
-        assert!(app.queue_recheck_at.is_some());
+        assert_eq!(app.queue_sync.stale_retries, 1);
+        assert!(app.queue_sync.recheck_at.is_some());
     }
 
     /// A lagging queue answer after a shuffle toggle with the same current song
@@ -22944,7 +22935,7 @@ mod tests {
 
         app.set_shuffle(true);
         app.refresh_queue(true);
-        let seq = app.queue_seq;
+        let seq = app.queue_sync.seq.current();
 
         // A lagging response arrives with the same currently playing track and
         // the current sequence, but the context rows are still in the old order.
@@ -22965,8 +22956,8 @@ mod tests {
 
         // The stale pre-shuffle order is rejected, preserving the existing queue,
         // incrementing the retry counter, and scheduling a prompt recheck.
-        assert_eq!(app.queue_stale_retries, 1);
-        assert!(app.queue_recheck_at.is_some());
+        assert_eq!(app.queue_sync.stale_retries, 1);
+        assert!(app.queue_sync.recheck_at.is_some());
         assert_eq!(
             queue_uris(&app).1,
             vec![
@@ -22982,8 +22973,8 @@ mod tests {
             seq,
             result: Ok(lagging_response),
         });
-        assert_eq!(app.queue_stale_retries, 2);
-        assert!(app.queue_recheck_at.is_some());
+        assert_eq!(app.queue_sync.stale_retries, 2);
+        assert!(app.queue_sync.recheck_at.is_some());
 
         // Once the reordered response arrives, it is accepted and pending state clears.
         let new_order_response = Queue {
@@ -23001,8 +22992,8 @@ mod tests {
             result: Ok(new_order_response),
         });
 
-        assert_eq!(app.queue_stale_retries, 0);
-        assert!(app.queue_shuffle_pending.is_none());
+        assert_eq!(app.queue_sync.stale_retries, 0);
+        assert!(app.queue_sync.shuffle_pending.peek().is_none());
         assert_eq!(
             queue_uris(&app).1,
             vec![
@@ -23034,7 +23025,7 @@ mod tests {
 
         app.set_shuffle(true);
         app.refresh_queue(true);
-        let seq = app.queue_seq;
+        let seq = app.queue_sync.seq.current();
 
         let unchanged_response = Queue {
             currently_playing: Some(queued_song("spotify:track:playing")),
@@ -23050,8 +23041,8 @@ mod tests {
                 seq,
                 result: Ok(unchanged_response.clone()),
             });
-            assert_eq!(app.queue_stale_retries, expected_retries);
-            assert!(app.queue_recheck_at.is_some());
+            assert_eq!(app.queue_sync.stale_retries, expected_retries);
+            assert!(app.queue_sync.recheck_at.is_some());
         }
 
         // The next response exceeds the retry limit, so Siphon accepts it.
@@ -23059,8 +23050,8 @@ mod tests {
             seq,
             result: Ok(unchanged_response),
         });
-        assert_eq!(app.queue_stale_retries, 0);
-        assert!(app.queue_shuffle_pending.is_none());
+        assert_eq!(app.queue_sync.stale_retries, 0);
+        assert!(app.queue_sync.shuffle_pending.peek().is_none());
         assert_eq!(
             queue_uris(&app).1,
             vec!["spotify:track:ctx1", "spotify:track:ctx2"]
@@ -26294,13 +26285,12 @@ mod tests {
                 ..Default::default()
             },
         );
-        app.assumed_context = Some(AssumedContext {
+        app.holds.assumed_context.set(AssumedContext {
             uri: "spotify:station:track:xyz".into(),
             shuffle: None,
-            at: Instant::now(),
         });
         assert_eq!(app.queue_playlist_name(), "Wish You Were Here Radio");
-        app.assumed_context = None;
+        app.holds.assumed_context.clear();
         assert!(app.queue_playlist_name().starts_with("Queue "));
     }
 
@@ -26328,7 +26318,7 @@ mod tests {
         }]);
         for &locale in Locale::value_variants() {
             app.locale = locale;
-            app.assumed_context = None;
+            app.holds.assumed_context.clear();
             assert_eq!(
                 app.queue_playlist_name(),
                 gettext(locale, "Queue {date}").replace("{date}", &today)
@@ -26355,10 +26345,9 @@ mod tests {
                     Some(Page::Radio("spotify:track:xyz".into())),
                 ),
             ] {
-                app.assumed_context = Some(AssumedContext {
+                app.holds.assumed_context.set(AssumedContext {
                     uri: uri.into(),
                     shuffle: None,
-                    at: Instant::now(),
                 });
                 let from = app.playing_from().unwrap();
                 assert_eq!(from.name, expected);
@@ -26378,10 +26367,9 @@ mod tests {
         let mut app = headless_app();
         assert_eq!(app.playing_from(), None, "no context, no line");
         let assume = |app: &mut App, uri: &str| {
-            app.assumed_context = Some(AssumedContext {
+            app.holds.assumed_context.set(AssumedContext {
                 uri: uri.into(),
                 shuffle: None,
-                at: Instant::now(),
             });
         };
         let named = |app: &App| {
@@ -26574,7 +26562,7 @@ mod tests {
             Loadable::Loading
         ));
         assert!(app.queued_play.is_none());
-        assert!(app.optimistic_playing.is_none());
+        assert!(app.holds.playing.peek().is_none());
         assert!(!app.show_queue_panel);
         assert_eq!(
             Page::decode(&Page::Radio("spotify:playlist:pl9".into()).encode()),
@@ -27855,7 +27843,7 @@ mod tests {
         assert!(app.now_playing().is_some_and(|n| n.position_ms >= 10_000));
 
         app.seek(95_000);
-        assert_eq!(app.pending_local_position.map(|(pos, _)| pos), Some(95_000));
+        assert_eq!(app.holds.local_position.peek(), Some(&95_000));
 
         let now = app.now_playing().expect("now playing");
         assert!(now.position_ms >= 95_000 && now.position_ms < 96_000);
@@ -27863,14 +27851,14 @@ mod tests {
         let mut stale_state = app.local.clone();
         stale_state.position_ms = 11_000;
         app.handle_local(stale_state);
-        assert_eq!(app.pending_local_position.map(|(pos, _)| pos), Some(95_000));
+        assert_eq!(app.holds.local_position.peek(), Some(&95_000));
         assert!(app.now_playing().is_some_and(|n| n.position_ms >= 95_000));
 
         let mut confirmed_state = app.local.clone();
         confirmed_state.seek_sequence = 2;
         confirmed_state.position_ms = 95_200;
         app.handle_local(confirmed_state);
-        assert_eq!(app.pending_local_position, None);
+        assert_eq!(app.holds.local_position.peek(), None);
         assert_eq!(app.now_playing().map(|n| n.position_ms), Some(95_200));
     }
 
@@ -28899,10 +28887,9 @@ mod tests {
         // The oldest two are the open page and the playing context.
         app.history.push(Page::SoundCloud(uri(0)));
         app.history_index = app.history.len() - 1;
-        app.assumed_context = Some(AssumedContext {
+        app.holds.assumed_context.set(AssumedContext {
             uri: uri(1),
             shuffle: None,
-            at: Instant::now(),
         });
         app.evict_stale_pages();
         assert_eq!(app.soundcloud_pages.len(), 8);
@@ -31846,8 +31833,9 @@ mod tests {
         assert_eq!(load.context_uri.as_deref(), Some(context));
         assert_eq!(app.now_playing().unwrap().uri, rows[0]);
         assert_eq!(app.now_playing().unwrap().position_ms, 0);
-        app.intent_track.as_mut().unwrap().at =
-            Instant::now() - PLAYBACK_HOLD - Duration::from_secs(1);
+        app.holds
+            .intent
+            .backdate(PLAYBACK_HOLD + Duration::from_secs(1));
         assert_eq!(app.now_playing().unwrap().uri, rows[0]);
         assert_eq!(app.current_track_uri().as_deref(), Some(rows[0].as_str()));
 
@@ -31960,7 +31948,7 @@ mod tests {
             "the song's place in the list it plays from"
         );
         assert_eq!(
-            app.intent_track.as_ref().map(|intent| intent.uri.as_str()),
+            app.holds.intent.peek().map(|intent| intent.uri.as_str()),
             Some("spotify:track:middle"),
             "the chosen song is the one shown as starting"
         );
@@ -32016,7 +32004,7 @@ mod tests {
             assert_eq!(play.uris, ["spotify:track:middle"]);
             assert_eq!(play.offset_position, Some(0));
             assert_eq!(
-                app.intent_track.as_ref().map(|intent| intent.uri.as_str()),
+                app.holds.intent.peek().map(|intent| intent.uri.as_str()),
                 Some("spotify:track:middle")
             );
         }
@@ -32295,7 +32283,7 @@ mod tests {
         app.remote.as_mut().unwrap().received_at = Instant::now() - Duration::from_secs(30);
         app.remote_poll_seq = 7;
         app.set_volume(65, true);
-        let request = app.remote_volume_request;
+        let request = app.holds.remote_volume_request.current();
         assert_eq!(app.now_playing().unwrap().volume_percent, 65);
 
         // Neither the poll already in flight nor one sent while the write is
@@ -32303,7 +32291,7 @@ mod tests {
         for seq in [7, 8] {
             report_remote_volume(&mut app, seq, Some(40));
             assert_eq!(app.now_playing().unwrap().volume_percent, 65);
-            assert!(app.pending_remote_volume.is_some());
+            assert!(app.holds.remote_volume.is_some());
         }
         app.handle_api(ApiResponse::PlaybackState {
             seq: 8,
@@ -32320,18 +32308,18 @@ mod tests {
         });
         report_remote_volume(&mut app, 8, Some(40));
         assert_eq!(app.now_playing().unwrap().volume_percent, 65);
-        assert!(app.pending_remote_volume.is_some());
+        assert!(app.holds.remote_volume.is_some());
 
         report_remote_volume(&mut app, 9, Some(40));
         assert_eq!(app.now_playing().unwrap().volume_percent, 65);
-        assert!(app.pending_remote_volume.is_some());
+        assert!(app.holds.remote_volume.is_some());
         assert!(app.remote_recheck_at.is_some());
         // Receiving that same response again is not a second fresh poll.
         report_remote_volume(&mut app, 9, Some(40));
         assert_eq!(app.now_playing().unwrap().volume_percent, 65);
 
         report_remote_volume(&mut app, 10, Some(65));
-        assert!(app.pending_remote_volume.is_none());
+        assert!(app.holds.remote_volume.is_none());
         assert_eq!(app.now_playing().unwrap().volume_percent, 65);
         app.backend.shutdown();
     }
@@ -32343,19 +32331,19 @@ mod tests {
         app.handle_api(ApiResponse::Remote {
             action: RemoteAction::Volume {
                 percent: 65,
-                request: app.remote_volume_request,
+                request: app.holds.remote_volume_request.current(),
             },
             result: Ok(()),
         });
         report_remote_volume(&mut app, 1, None);
         assert_eq!(app.now_playing().unwrap().volume_percent, 65);
-        assert!(app.pending_remote_volume.is_some());
+        assert!(app.holds.remote_volume.is_some());
 
         report_remote_volume(&mut app, 2, Some(35));
         assert_eq!(app.now_playing().unwrap().volume_percent, 65);
-        assert!(app.pending_remote_volume.is_some());
+        assert!(app.holds.remote_volume.is_some());
         report_remote_volume(&mut app, 3, Some(35));
-        assert!(app.pending_remote_volume.is_none());
+        assert!(app.holds.remote_volume.is_none());
         assert_eq!(app.now_playing().unwrap().volume_percent, 35);
         app.backend.shutdown();
     }
@@ -32412,9 +32400,9 @@ mod tests {
         for old_result in [Ok(()), Err(crate::api::ApiError::RateLimited)] {
             let mut app = remote_volume_app();
             app.set_volume(50, true);
-            let old_request = app.remote_volume_request;
+            let old_request = app.holds.remote_volume_request.current();
             app.set_volume(65, true);
-            let request = app.remote_volume_request;
+            let request = app.holds.remote_volume_request.current();
             app.handle_api(ApiResponse::Remote {
                 action: RemoteAction::Volume {
                     percent: 65,
@@ -32425,7 +32413,8 @@ mod tests {
             report_remote_volume(&mut app, 1, Some(50));
             assert_eq!(app.now_playing().unwrap().volume_percent, 65);
             assert!(
-                app.pending_remote_volume
+                app.holds
+                    .remote_volume
                     .as_ref()
                     .unwrap()
                     .after_poll
@@ -32449,7 +32438,7 @@ mod tests {
                 },
                 result: Err(crate::api::ApiError::Network("offline".into())),
             });
-            assert!(app.pending_remote_volume.is_none());
+            assert!(app.holds.remote_volume.is_none());
             assert_eq!(app.now_playing().unwrap().volume_percent, 50);
             assert!(
                 app.toasts
@@ -32468,12 +32457,12 @@ mod tests {
             let mut app = remote_volume_app();
             app.local_device_id = Some("this-computer".into());
             app.set_volume(65, true);
-            let request = app.remote_volume_request;
+            let request = app.holds.remote_volume_request.current();
             match destination {
                 "sign-out" => app.reset_data(),
                 _ => app.transfer(destination.into()),
             }
-            assert!(app.pending_remote_volume.is_none());
+            assert!(app.holds.remote_volume.is_none());
             app.handle_api(ApiResponse::Remote {
                 action: RemoteAction::Volume {
                     percent: 65,
@@ -32482,7 +32471,7 @@ mod tests {
                 result: Ok(()),
             });
             assert!(
-                app.pending_remote_volume.is_none(),
+                app.holds.remote_volume.is_none(),
                 "a late reply cannot restore it"
             );
             app.backend.shutdown();
@@ -32493,7 +32482,7 @@ mod tests {
     fn remote_volume_does_not_follow_playback_to_another_device() {
         let mut app = remote_volume_app();
         app.set_volume(65, true);
-        let request = app.remote_volume_request;
+        let request = app.holds.remote_volume_request.current();
         app.remote
             .as_mut()
             .unwrap()
@@ -32512,7 +32501,7 @@ mod tests {
             result: Ok(()),
         });
         report_remote_volume(&mut app, 1, Some(25));
-        assert!(app.pending_remote_volume.is_none());
+        assert!(app.holds.remote_volume.is_none());
         assert_eq!(app.now_playing().unwrap().volume_percent, 25);
         app.backend.shutdown();
     }
@@ -32524,7 +32513,7 @@ mod tests {
         app.handle_api(ApiResponse::Remote {
             action: RemoteAction::Volume {
                 percent: 65,
-                request: app.remote_volume_request,
+                request: app.holds.remote_volume_request.current(),
             },
             result: Ok(()),
         });
@@ -32533,7 +32522,7 @@ mod tests {
             seq: 1,
             result: Ok(None),
         });
-        assert!(app.pending_remote_volume.is_none());
+        assert!(app.holds.remote_volume.is_none());
         app.backend.shutdown();
     }
 
@@ -32558,14 +32547,14 @@ mod tests {
         app.apply(Action::SetVolume(10), &ctx);
         app.apply(Action::VolumeBy(-5), &ctx);
         app.apply(Action::ToggleMute, &ctx);
-        assert!(app.pending_remote_volume.is_none());
+        assert!(app.holds.remote_volume.is_none());
         assert_eq!(app.now_playing().unwrap().volume_percent, 40);
 
         let device = app.remote.as_mut().unwrap().state.device.as_mut().unwrap();
         device.supports_volume = None;
         assert!(app.can_set_volume());
         app.apply(Action::SetVolume(10), &ctx);
-        assert_eq!(app.pending_remote_volume.as_ref().unwrap().percent, 10);
+        assert_eq!(app.holds.remote_volume.as_ref().unwrap().percent, 10);
         app.backend.shutdown();
     }
 
@@ -32929,8 +32918,9 @@ mod tests {
             "spotify:track:other",
             "previewing must not change the playlist order"
         );
-        app.intent_track.as_mut().unwrap().at =
-            Instant::now() - PLAYBACK_HOLD - Duration::from_secs(1);
+        app.holds
+            .intent
+            .backdate(PLAYBACK_HOLD + Duration::from_secs(1));
         assert_eq!(
             app.now_playing().unwrap().uri,
             first.uri,
@@ -33040,7 +33030,7 @@ mod tests {
         app.refresh_frame_now();
         assert_eq!(app.now_playing().unwrap().uri, rows[0]);
         assert!(!app.now_playing().unwrap().loading);
-        assert!(app.intent_track.is_none());
+        assert!(app.holds.intent.peek().is_none());
         assert_eq!(
             app.manual_queue,
             vec![rows[0].clone()],
@@ -34101,8 +34091,9 @@ mod tests {
         };
         // The context the app last started, shown at once.
         let playing = |app: &App| {
-            app.assumed_context
-                .as_ref()
+            app.holds
+                .assumed_context
+                .peek()
                 .map(|context| context.uri.clone())
         };
 
@@ -34842,10 +34833,9 @@ mod tests {
             },
         );
         let assume = |app: &mut App, uri: &str| {
-            app.assumed_context = Some(AssumedContext {
+            app.holds.assumed_context.set(AssumedContext {
                 uri: uri.into(),
                 shuffle: None,
-                at: Instant::now(),
             });
         };
 
@@ -34881,7 +34871,7 @@ mod tests {
             assume(&mut app, uri);
             assert_eq!(app.editable_context_playlist(), None, "{uri}");
         }
-        app.assumed_context = None;
+        app.holds.assumed_context.clear();
         assert_eq!(app.editable_context_playlist(), None, "no context");
     }
 
@@ -36815,7 +36805,7 @@ mod tests {
         };
         app.handle_local(stale);
         app.handle_api(ApiResponse::Queue {
-            seq: app.queue_seq,
+            seq: app.queue_sync.seq.current(),
             result: Ok(Queue::default()),
         });
         app.handle_api(ApiResponse::PlaybackState {

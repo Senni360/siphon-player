@@ -29,6 +29,7 @@ pub mod eq;
 pub mod extension_bridge;
 pub mod for_you;
 pub mod friends;
+pub(crate) mod held;
 pub mod history;
 pub mod http;
 pub mod hybrid_queue;

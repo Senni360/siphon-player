@@ -60,15 +60,20 @@ pub struct PlayingThere {
     at: Instant,
     pub device: Option<String>,
     /// A press here, shown at once until the phone says the same or time's up.
-    held: Option<(bool, Instant)>,
+    held: Held<bool>,
+}
+
+#[cfg(test)]
+impl PlayingThere {
+    /// The press held here, so a test can age it.
+    pub(super) fn held_mut(&mut self) -> &mut Held<bool> {
+        &mut self.held
+    }
 }
 
 impl PlayingThere {
     pub fn playing(&self) -> bool {
-        match self.held {
-            Some((playing, since)) if since.elapsed() < THERE_HOLD => playing,
-            _ => self.playing,
-        }
+        self.held.shown(self.playing)
     }
 
     /// Where the song has got to by now.
@@ -280,11 +285,14 @@ impl App {
         let at = Instant::now()
             .checked_sub(Duration::from_millis(age_ms.max(0) as u64))
             .unwrap_or_else(Instant::now);
-        let held = self.phone.there.as_ref().and_then(|there| {
-            there
-                .held
-                .filter(|(wanted, since)| *wanted != phone.playing && since.elapsed() < THERE_HOLD)
-        });
+        // A press the phone hasn't caught up with keeps the time it was made.
+        let held = self
+            .phone
+            .there
+            .as_ref()
+            .map(|there| there.held.clone())
+            .filter(|held| held.get().is_some_and(|wanted| *wanted != phone.playing))
+            .unwrap_or(Held::new(THERE_HOLD));
         // The same word again, from a look after the stream already said it.
         if let Some(there) = &self.phone.there
             && there.song == song
@@ -308,7 +316,8 @@ impl App {
         if kind == "toggle"
             && let Some(there) = self.phone.there.as_mut()
         {
-            there.held = Some((!there.playing(), Instant::now()));
+            let wanted = !there.playing();
+            there.held.set(wanted);
         }
         self.backend
             .send(Command::Remote(RemoteRequest::Control { kind, ms: None }));

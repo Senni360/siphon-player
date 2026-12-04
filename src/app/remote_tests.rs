@@ -247,6 +247,32 @@ fn pausing_the_phone_from_here_shows_at_once_and_a_late_word_does_not_undo_it() 
 }
 
 #[test]
+fn a_press_kept_through_a_late_word_ends_when_it_would_have() {
+    let mut app = artist_page_app("remote-there-hold-age");
+    app.remote_event(crate::backend::remote::RemoteEvent::Phone(Some((
+        on_the_phone(true, 0.0),
+        0,
+    ))));
+    app.phone_control("toggle");
+    // Most of the four-second hold has gone by when the phone's word comes.
+    let age = |app: &mut App, by: Duration| {
+        app.phone.there.as_mut().unwrap().held_mut().backdate(by);
+    };
+    age(&mut app, Duration::from_millis(3_500));
+    app.remote_event(crate::backend::remote::RemoteEvent::Phone(Some((
+        on_the_phone(true, 500.0),
+        0,
+    ))));
+    assert!(!app.phone.there.as_ref().unwrap().playing(), "still held");
+    // The word didn't start the hold again.
+    age(&mut app, Duration::from_millis(500));
+    assert!(
+        app.phone.there.as_ref().unwrap().playing(),
+        "the phone's word shows once the press runs out"
+    );
+}
+
+#[test]
 fn playing_the_phones_song_here_takes_it_over() {
     let mut app = artist_page_app("remote-there-take");
     app.remote_event(crate::backend::remote::RemoteEvent::Phone(Some((

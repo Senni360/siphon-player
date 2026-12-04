@@ -689,26 +689,23 @@ impl App {
         self.playback_owner = PlaybackOwner::Hybrid;
         self.selected_device = None;
         self.remote = None;
-        self.pending_transfer_to = None;
+        self.pending_transfer_to.clear();
         self.activating_receiver = None;
         self.local_transfer_sequence = None;
         self.queued_play = None;
-        self.intent_track = None;
-        self.optimistic_playing = None;
-        self.pending_local_position = None;
-        self.pending_remote_position = None;
-        self.pending_remote_volume = None;
+        self.holds.intent.clear();
+        self.holds.clear_engine_holds();
         self.queue_start_pending = None;
         self.pending_queue_adds.clear();
         self.pending_queue_batches.clear();
         // Starting another local collection preserves album additions whose
         // pages are still loading, just like already queued manual rows.
         self.resume_queue.clear();
-        self.queue_shuffle_pending = None;
-        self.queue_recheck_at = None;
+        self.queue_sync.shuffle_pending.clear();
+        self.queue_sync.recheck_at = None;
         self.remote_poll_seq = self.remote_poll_seq.wrapping_add(1);
         self.remote_poll_pending = false;
-        self.queue_seq = self.queue_seq.wrapping_add(1);
+        self.queue_sync.seq.invalidate();
         self.clear_play_pending();
     }
 
@@ -721,7 +718,7 @@ impl App {
         self.hybrid.loaded = false;
         self.remote = None;
         self.remote_poll_seq = self.remote_poll_seq.wrapping_add(1);
-        self.queue_seq = self.queue_seq.wrapping_add(1);
+        self.queue_sync.seq.invalidate();
         self.backend.send(Command::Hybrid(HybridCommand::Release));
         self.frame_now = None;
         if std::mem::take(&mut self.settings.soloist_resume) {
@@ -1983,7 +1980,7 @@ impl App {
             self.hybrid.queue = queue;
             self.playback_owner = PlaybackOwner::Hybrid;
             self.resume_queue.clear();
-            self.intent_track = None;
+            self.holds.intent.clear();
             self.hybrid.state = LocalState {
                 playback: Playback::Paused,
                 position_ms,
