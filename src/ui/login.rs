@@ -308,13 +308,10 @@ fn sign_in_column(app: &mut App, ui: &mut egui::Ui, connecting: bool, beside: Op
                 wrapped(ui, problem, theme::regular(13.0), palette.danger);
                 ui.add_space(4.0);
             }
-            client_id_field(app, ui);
+            // From the field itself: the setting it edits changes only after
+            // this frame, and a pasted ID should enable the button at once.
+            let ready = client_id_field(app, ui);
             ui.add_space(4.0);
-            let ready = app
-                .settings
-                .web_client_id
-                .as_deref()
-                .is_some_and(crate::auth::looks_like_client_id);
             if ui
                 .add_enabled_ui(ready, |ui| {
                     big_button(ui, app, &gettext(locale, "Sign in with Spotify"))
@@ -375,7 +372,8 @@ fn sign_in_column(app: &mut App, ui: &mut egui::Ui, connecting: bool, beside: Op
 }
 
 /// The listener's own app's Client ID, kept in settings as Settings keeps it.
-fn client_id_field(app: &mut App, ui: &mut egui::Ui) {
+/// Returns whether the field, as edited this frame, holds one.
+fn client_id_field(app: &mut App, ui: &mut egui::Ui) -> bool {
     let streamer = app.settings.streamer_mode;
     let palette = app.palette;
     let locale = app.locale;
@@ -433,7 +431,8 @@ fn client_id_field(app: &mut App, ui: &mut egui::Ui) {
         )));
     }
     let typed = client_id.trim();
-    if !typed.is_empty() && !crate::auth::looks_like_client_id(typed) {
+    let valid = crate::auth::looks_like_client_id(typed);
+    if !typed.is_empty() && !valid {
         wrapped(
             ui,
             gettext(
@@ -444,6 +443,7 @@ fn client_id_field(app: &mut App, ui: &mut egui::Ui) {
             palette.danger,
         );
     }
+    valid
 }
 
 /// One numbered step of setting up an app.
@@ -743,6 +743,69 @@ fn big_button(ui: &mut egui::Ui, app: &App, label: &str) -> bool {
 mod tests {
     use super::*;
     use crate::{app::AppOptions, backend::Waker, paths::AppDirs, settings::Settings};
+
+    #[test]
+    fn a_pasted_client_id_enables_sign_in_in_the_same_frame() {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        theme::install(&ctx);
+        let root = crate::test_dirs::temp_dir()
+            .join(format!("spotifast-client-id-login-{}", std::process::id()));
+        let mut app = App::new(
+            &Waker::default(),
+            AppDirs {
+                config: root.join("config"),
+                state: root.join("state"),
+                cache: root.join("cache"),
+            },
+            Settings::default(),
+            AppOptions {
+                media_controls: false,
+                restore_sign_in: false,
+                tray: false,
+                autostart: false,
+            },
+        );
+        app.auth = AuthStatus::SignedOut;
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 720.0));
+        let mut frame = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| show(&mut app, ui, false),
+            );
+            output.textures_delta.clear();
+            output.platform_output.accesskit_update.unwrap()
+        };
+        let sign_in_enabled = |tree: &egui::accesskit::TreeUpdate| {
+            !tree
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.label() == Some("Sign in with Spotify")
+                        && node.role() == egui::accesskit::Role::Button
+                })
+                .expect("missing accessible Sign in with Spotify")
+                .1
+                .is_disabled()
+        };
+        assert!(!sign_in_enabled(&frame(vec![])));
+        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new("login-client-id")));
+        let id = "0123456789abcdef0123456789abcdef";
+        let pasted = frame(vec![egui::Event::Paste(format!(" {id} "))]);
+        assert!(
+            sign_in_enabled(&pasted),
+            "the button follows the field before the setting is applied"
+        );
+        assert_eq!(app.settings.web_client_id, None);
+        assert!(app.actions.iter().any(|action| matches!(
+            action,
+            Action::Setting(SettingChange::WebClientId(Some(kept))) if kept == id
+        )));
+    }
 
     #[test]
     fn expanded_proxy_settings_remain_reachable_in_a_short_window() {
