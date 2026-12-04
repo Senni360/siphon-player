@@ -12672,7 +12672,7 @@ impl App {
     }
 
     /// Applies the pass's actions, then lets the edge look at what they
-    /// changed, so a queue or playlist edit is noticed in this pass and its
+    /// changed, so a playlist edit is noticed in this pass and its
     /// wait is scheduled, rather than found by a later one.
     fn apply_actions_and_offer_edge(&mut self, ctx: &egui::Context) {
         self.apply_actions(ctx);

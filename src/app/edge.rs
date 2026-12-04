@@ -1,4 +1,4 @@
-//! What this computer offers the always-on edge: the library and queue
+//! What this computer offers the always-on edge: the mixed playlists
 //! snapshot, playlist local files, YouTube fetches and the sign-in vault.
 //!
 //! Snapshots are debounced: a change is copied once it has been quiet for a
@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::backend::Command;
-use crate::edge::{self, MixedPlaylist, MixedTrack, PlaylistSummary, UploadJob};
+use crate::edge::{self, MixedPlaylist, MixedTrack, UploadJob};
 
 /// A change waits this long before its snapshot is written.
 const SETTLE: Duration = Duration::from_secs(3);
@@ -18,10 +18,6 @@ const SETTLE: Duration = Duration::from_secs(3);
 const LOOK: Duration = Duration::from_secs(1);
 /// How often the playlist rows are searched for local files to offer.
 const UPLOAD_LOOK: Duration = Duration::from_secs(10);
-/// The queue's position is stored to this many seconds. An exact position
-/// reaches the phone over the socket; a rounded one keeps a playing song from
-/// writing the document every few seconds.
-const POSITION_BUCKET_MS: u32 = 10_000;
 
 #[derive(Default)]
 pub struct Edge {
@@ -33,11 +29,10 @@ pub struct Edge {
     pub enabled: Option<bool>,
     /// A change waiting for quiet.
     dirty: Option<Instant>,
-    /// The snapshot signatures last looked at.
-    looked_signature: Option<(u64, u64)>,
-    /// The snapshot signatures last handed to the backend. Each document is
-    /// offered on its own, so a moving queue never rewrites the playlists.
-    sent: Option<(u64, u64)>,
+    /// The snapshot signature last looked at.
+    looked_signature: Option<u64>,
+    /// The snapshot signature last handed to the backend.
+    sent: Option<u64>,
     /// When the snapshot was last looked at.
     looked: Option<Instant>,
     /// A pass came while the last look was too recent: the next pass is
@@ -48,12 +43,12 @@ pub struct Edge {
     scanned: Option<Instant>,
     /// Upload keys already handed over, so the same file waits only once.
     queued: HashSet<String>,
-    /// A reset from the edge makes the next look write both documents.
+    /// A reset from the edge makes the next look write the snapshot again.
     pub resync: bool,
 }
 
 impl App {
-    /// Keeps the edge's copy of the library and queue near this computer's,
+    /// Keeps the edge's copy of the mixed playlists near this computer's,
     /// and offers new local files. Runs on a linked phone only.
     pub(super) fn edge_tick(&mut self) {
         if !self.settings.phone_linked || !self.phone.started {
@@ -118,8 +113,8 @@ impl App {
         }
         self.edge.pending_look = false;
         self.edge.looked = Some(Instant::now());
-        let (playlists, queue) = self.edge_documents();
-        let signature = (edge_signature(&playlists), edge_signature(&queue));
+        let playlists = self.edge_playlists();
+        let signature = edge_signature(&playlists);
         if self.edge.looked_signature != Some(signature) {
             self.edge.looked_signature = Some(signature);
             self.edge.dirty = Some(Instant::now());
@@ -135,14 +130,9 @@ impl App {
             .is_some_and(|dirty| dirty.elapsed() >= SETTLE)
         {
             self.edge.dirty = None;
-            let sent = self.edge.sent;
-            if sent.is_none_or(|(playlists, _)| playlists != signature.0) {
+            if self.edge.sent != Some(signature) {
                 self.backend
                     .send(Command::Edge(edge::Request::SyncPlaylists(playlists)));
-            }
-            if sent.is_none_or(|(_, queue)| queue != signature.1) {
-                self.backend
-                    .send(Command::Edge(edge::Request::SyncQueue(queue)));
             }
             self.edge.sent = Some(signature);
         }
@@ -168,8 +158,8 @@ impl App {
     }
 
     /// Forgets everything the backend held for a connection that is now off,
-    /// so turning it on again offers the vault, the uploads and both
-    /// documents from scratch.
+    /// so turning it on again offers the vault, the uploads and the playlists
+    /// from scratch.
     fn edge_off(&mut self) {
         let was_on = self.edge.enabled != Some(false);
         self.edge.enabled = Some(false);
@@ -188,26 +178,10 @@ impl App {
         }
     }
 
-    /// The two documents the edge keeps. Mixed playlists carry their songs
-    /// because only this computer knows them.
-    fn edge_documents(&self) -> (serde_json::Value, serde_json::Value) {
-        let spotify: Vec<PlaylistSummary> = self
-            .library
-            .playlists
-            .get()
-            .map(|lists| {
-                lists
-                    .iter()
-                    .map(|list| PlaylistSummary {
-                        id: list.id.clone(),
-                        uri: list.uri.clone(),
-                        name: list.name.clone(),
-                        image: crate::api::models::pick_image(&list.images, 300).map(str::to_owned),
-                        track_count: list.tracks.as_ref().map_or(0, |tracks| tracks.total),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+    /// The playlists document the edge keeps: the mixed playlists with their
+    /// songs, because only this computer knows them. The edge reads Spotify
+    /// playlists from Spotify, and nothing reads a queue from the store.
+    fn edge_playlists(&self) -> serde_json::Value {
         let mixed: Vec<MixedPlaylist> = self
             .mixed_playlists
             .playlists
@@ -273,16 +247,7 @@ impl App {
                 }
             })
             .collect();
-        let snapshot = self.remote_snapshot();
-        (
-            edge::sync::playlists_doc(&spotify, &mixed),
-            edge::sync::queue_doc(
-                snapshot.song.as_ref(),
-                stored_position(snapshot.position_ms),
-                snapshot.playing,
-                &snapshot.next,
-            ),
-        )
+        edge::sync::playlists_doc(&mixed)
     }
 
     /// Offers every playlist local file this computer can find, newest first,
@@ -388,29 +353,9 @@ fn edge_signature(document: &serde_json::Value) -> u64 {
     hasher.finish()
 }
 
-/// The position the queue document keeps: rounded down to ten seconds, so a
-/// playing song does not make the document a new one every few seconds.
-fn stored_position(position_ms: u32) -> u32 {
-    position_ms - position_ms % POSITION_BUCKET_MS
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// A playing song's position moves every frame; the document is only a new
-    /// one every ten seconds, which is what keeps writes rare.
-    #[test]
-    fn only_a_whole_ten_seconds_of_position_changes_the_document() {
-        assert_eq!(stored_position(0), 0);
-        assert_eq!(stored_position(9_999), 0);
-        assert_eq!(stored_position(10_000), 10_000);
-        assert_eq!(stored_position(19_999), 10_000);
-        assert_eq!(stored_position(20_001), 20_000);
-        // A few seconds of playback never moves it within one bucket.
-        assert_eq!(stored_position(63_400), stored_position(69_999));
-        assert_ne!(stored_position(69_999), stored_position(70_000));
-    }
 
     /// The store is filled again after a reset, without waiting for a change.
     #[test]
@@ -469,7 +414,7 @@ mod tests {
         app.edge_tick();
         assert!(
             app.edge.dirty.is_some(),
-            "the first look finds new documents"
+            "the first look finds a new snapshot"
         );
         let due = app.edge_next_pass().expect("the change waits to settle");
         assert!(due > LOOK && due <= SETTLE, "{due:?}");
@@ -497,7 +442,7 @@ mod tests {
         app.edge.dirty = Some(Instant::now() - SETTLE);
         app.edge.looked = Some(Instant::now() - LOOK);
         app.edge_tick();
-        assert!(app.edge.dirty.is_none(), "the first documents were written");
+        assert!(app.edge.dirty.is_none(), "the first snapshot was written");
         app.edge.looked = Some(Instant::now() - LOOK);
         app.actions.push(Action::SaveMixedPlaylist {
             id: None,

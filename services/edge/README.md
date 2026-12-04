@@ -128,8 +128,8 @@ All JSON responses carry `v: 1` on success. Errors are
 | --- | --- | --- |
 | `GET /health` | none | `{"v":1,"ok":true}` |
 | `GET /status` | admin | disk, cache, uploads, queue, connections, sync users |
-| `GET/PUT /v1/sync/playlists` | sync | playlist snapshot, mixed playlists included |
-| `GET/PUT /v1/sync/queue` | sync | queue and position record |
+| `GET/PUT /v1/sync/playlists` | sync | playlist snapshot; current desktops send only the mixed playlists |
+| `GET/PUT /v1/sync/queue` | sync | queue and position record; current desktops no longer write it |
 | `GET/PUT /v1/sync/matches` | sync | Spotify URI → source choice |
 | `PUT/DELETE /v1/vault/spotify` | sync, computer | store or remove a Spotify refresh token and its Client ID |
 | `PUT/DELETE /v1/vault/soundcloud` | sync, computer | store or remove a SoundCloud OAuth token |

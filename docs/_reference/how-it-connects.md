@@ -215,18 +215,17 @@ about the edge is shown when it is unreachable: the relay goes on exactly as
 before, and reconnects wait 1, 2, 4, 8, 16 and then 30 seconds.
 
 While a phone is linked, this computer also keeps the edge's small per-account store
-current: the playlist rows and the mixed playlists with their songs, the queue and
-where it is, and the saved Spotify-to-YouTube/SoundCloud matches. A SoundCloud song in
-a mixed playlist carries its own public page, which the edge plays it from; a private
-link is never sent. Each document is
-offered on its own, so a moving queue does not rewrite the playlists; a change waits
+current: the mixed playlists with their songs, and the saved
+Spotify-to-YouTube/SoundCloud matches. Spotify playlists are not copied, since the
+edge reads them from Spotify, and neither is the queue: the phone hears what plays
+over the socket. A SoundCloud song in a mixed playlist carries its own public page,
+which the edge plays it from; a private link is never sent. A change waits
 three seconds, then the snapshot is offered with the revision the edge last returned.
 A `409` means a phone wrote first, so the stored revision is read and the snapshot
 offered once more. A snapshot the edge does not accept because it is unreachable is
 kept and offered again with backoff, so a computer that starts without a network still
 fills the store; one the edge can never accept, such as a document over its 4 MiB
-per-account limit, is dropped until something changes. The queue's position is stored
-to ten seconds; the exact one travels over the socket. The edge's automatic matches
+per-account limit, is dropped until something changes. The edge's automatic matches
 come back here too, so a later play still finds them when the edge is unreachable; a
 hand-chosen match on the edge outranks an automatic one and is never overwritten.
 

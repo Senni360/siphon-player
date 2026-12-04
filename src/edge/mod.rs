@@ -1,7 +1,7 @@
 //! The always-on edge at `edge.encore.senni.dev`, spoken to directly.
 //!
 //! A linked phone may be away from this computer, so this module keeps a
-//! realtime socket in the phone's room, copies the library, queue and saved
+//! realtime socket in the phone's room, copies the mixed playlists and saved
 //! matches to the edge's small per-listener store, offers playlist local files
 //! for the phone to play, fetches YouTube audio when the phone asks, and can
 //! keep the sign-ins in the edge vault.
@@ -33,7 +33,7 @@ pub mod sync;
 mod upload;
 mod vault;
 
-pub use sync::{MixedPlaylist, MixedTrack, PlaylistSummary, public_soundcloud_link};
+pub use sync::{MixedPlaylist, MixedTrack, public_soundcloud_link};
 
 /// The upload key a playlist local file is offered under, named by the sync
 /// record before the file has finished uploading.
@@ -252,10 +252,8 @@ pub enum Request {
     State(Value),
     /// The answer to a phone command, over the same socket.
     Reply { id: String, value: Value },
-    /// The playlist snapshot changed (Spotify rows and mixed playlists).
+    /// The mixed playlists changed.
     SyncPlaylists(Value),
-    /// The queue or its position changed.
-    SyncQueue(Value),
     /// Push the saved matches and take the edge's back.
     Matches,
     /// Local files to offer, in playlist order. Skipped ones are not retried.
@@ -395,12 +393,15 @@ impl Runtime {
         tasks.push(tokio::spawn(async move {
             while let Some(request) = rx.recv().await {
                 match request {
-                    Request::Enabled(_) => {}
+                    // Never sent here: the backend acts on `Enabled` itself, and
+                    // `send` hands `State` and `Reply` straight to the socket.
+                    // They are named rather than matched by `_` so a new request
+                    // cannot be silently dropped.
+                    Request::Enabled(_) | Request::State(_) | Request::Reply { .. } => {}
                     Request::SyncPlaylists(data) => {
                         let _ = stock_tx.send(stock::songs_in(&data));
                         writer.playlists(data).await;
                     }
-                    Request::SyncQueue(data) => writer.queue(data).await,
                     Request::Matches => writer.matches().await,
                     Request::Upload(jobs) => {
                         for job in jobs {
@@ -475,7 +476,6 @@ impl Runtime {
                             held.push(handle);
                         });
                     }
-                    Request::State(_) | Request::Reply { .. } => {}
                 }
             }
         }));

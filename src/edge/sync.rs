@@ -1,4 +1,4 @@
-//! The edge's small per-listener sync store: playlists, the queue and the
+//! The edge's small per-listener sync store: the mixed playlists and the
 //! saved Spotify matches. Revision numbers come from the service; a `409`
 //! means a phone wrote first, so the stored revision is read again before the
 //! snapshot is offered once more.
@@ -11,16 +11,6 @@ use crate::downloads::matching;
 use crate::downloads::saved::{Saved, SavedMatch};
 
 use super::{Scope, Source};
-
-/// A playlist as the phone lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PlaylistSummary {
-    pub id: String,
-    pub uri: String,
-    pub name: String,
-    pub image: Option<String>,
-    pub track_count: u32,
-}
 
 /// One song of a mixed playlist, which lives only on this computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,20 +62,8 @@ pub struct MixedPlaylist {
 
 /// The playlists document. `library.mjs` reads mixed rows from `mixed` and
 /// their songs from `tracks`, so the shape here is the one it already accepts.
-pub fn playlists_doc(spotify: &[PlaylistSummary], mixed: &[MixedPlaylist]) -> Value {
-    let spotify: Vec<Value> = spotify
-        .iter()
-        .map(|list| {
-            json!({
-                "source": "spotify",
-                "id": list.id,
-                "uri": list.uri,
-                "name": list.name,
-                "image": list.image,
-                "track_count": list.track_count,
-            })
-        })
-        .collect();
+/// Spotify playlists are not sent: the edge reads those from Spotify itself.
+pub fn playlists_doc(mixed: &[MixedPlaylist]) -> Value {
     let mixed: Vec<Value> = mixed
         .iter()
         .map(|list| {
@@ -125,7 +103,7 @@ pub fn playlists_doc(spotify: &[PlaylistSummary], mixed: &[MixedPlaylist]) -> Va
             })
         })
         .collect();
-    json!({ "playlists": spotify, "mixed": mixed })
+    json!({ "mixed": mixed })
 }
 
 /// A mixed song's album: its cover and its name, whichever are known.
@@ -142,21 +120,6 @@ fn album_doc(track: &MixedTrack) -> Value {
     } else {
         Value::Object(album)
     }
-}
-
-/// The queue and where it is, with what plays first.
-pub fn queue_doc(
-    playing: Option<&crate::remote::Song>,
-    position_ms: u32,
-    is_playing: bool,
-    upcoming: &[crate::remote::Song],
-) -> Value {
-    json!({
-        "playing": playing,
-        "position_ms": position_ms,
-        "playing_state": is_playing,
-        "queue": upcoming,
-    })
 }
 
 /// A saved match as the edge stores it: only public YouTube or SoundCloud
@@ -380,13 +343,11 @@ impl Sync {
 /// matters: each document is a whole picture.
 struct Pending {
     playlists: Option<Value>,
-    queue: Option<Value>,
     matches: bool,
 }
 
 enum Next {
     Playlists(Value),
-    Queue(Value),
     Matches,
     Wait,
 }
@@ -406,7 +367,6 @@ impl Writer {
     pub(crate) fn spawn(source: std::sync::Arc<Source>, saved: Saved) -> Self {
         let pending = std::sync::Arc::new(tokio::sync::Mutex::new(Pending {
             playlists: None,
-            queue: None,
             matches: false,
         }));
         let wake = std::sync::Arc::new(tokio::sync::Notify::new());
@@ -426,12 +386,6 @@ impl Writer {
     /// The playlists snapshot, replacing one still waiting to be sent.
     pub async fn playlists(&self, doc: Value) {
         self.pending.lock().await.playlists = Some(doc);
-        self.wake.notify_one();
-    }
-
-    /// The queue snapshot, replacing one still waiting to be sent.
-    pub async fn queue(&self, doc: Value) {
-        self.pending.lock().await.queue = Some(doc);
         self.wake.notify_one();
     }
 
@@ -460,8 +414,6 @@ async fn run(
             let mut held = pending.lock().await;
             if let Some(doc) = held.playlists.take() {
                 Next::Playlists(doc)
-            } else if let Some(doc) = held.queue.take() {
-                Next::Queue(doc)
             } else if held.matches {
                 held.matches = false;
                 Next::Matches
@@ -477,10 +429,6 @@ async fn run(
             Next::Playlists(doc) => {
                 let done = sync.put("playlists", &doc).await;
                 (Next::Playlists(doc), done)
-            }
-            Next::Queue(doc) => {
-                let done = sync.put("queue", &doc).await;
-                (Next::Queue(doc), done)
             }
             Next::Matches => {
                 let done = sync.matches(&saved).await;
@@ -504,11 +452,6 @@ async fn run(
                 Next::Playlists(doc) => {
                     if held.playlists.is_none() {
                         held.playlists = Some(doc);
-                    }
-                }
-                Next::Queue(doc) => {
-                    if held.queue.is_none() {
-                        held.queue = Some(doc);
                     }
                 }
                 Next::Matches => held.matches = true,
@@ -556,45 +499,36 @@ mod tests {
 
     #[test]
     fn the_playlist_snapshot_is_the_shape_the_edge_reads() {
-        let doc = playlists_doc(
-            &[PlaylistSummary {
-                id: "abc".into(),
-                uri: "spotify:playlist:abc".into(),
-                name: "Saved".into(),
-                image: Some("https://i.example/a".into()),
-                track_count: 3,
-            }],
-            &[MixedPlaylist {
-                id: "m1".into(),
-                uri: "spotifast:playlist:m1".into(),
-                name: "Across".into(),
-                image: None,
-                tracks: vec![
-                    MixedTrack {
-                        id: "e1".into(),
-                        uri: "spotify:local:A:B:C:180".into(),
-                        name: "Local".into(),
-                        artists: vec!["A".into()],
-                        duration_ms: 180_000,
-                        image: None,
-                        upload: Some("local-abc".into()),
-                        link: None,
-                        album: None,
-                    },
-                    MixedTrack {
-                        id: "e2".into(),
-                        uri: "soundcloud:track:7".into(),
-                        name: "Cloud".into(),
-                        artists: vec!["B".into()],
-                        duration_ms: 1_000,
-                        image: Some("https://i.example/b".into()),
-                        upload: None,
-                        link: Some("https://soundcloud.com/b/cloud".into()),
-                        album: Some("Clouds".into()),
-                    },
-                ],
-            }],
-        );
+        let doc = playlists_doc(&[MixedPlaylist {
+            id: "m1".into(),
+            uri: "spotifast:playlist:m1".into(),
+            name: "Across".into(),
+            image: None,
+            tracks: vec![
+                MixedTrack {
+                    id: "e1".into(),
+                    uri: "spotify:local:A:B:C:180".into(),
+                    name: "Local".into(),
+                    artists: vec!["A".into()],
+                    duration_ms: 180_000,
+                    image: None,
+                    upload: Some("local-abc".into()),
+                    link: None,
+                    album: None,
+                },
+                MixedTrack {
+                    id: "e2".into(),
+                    uri: "soundcloud:track:7".into(),
+                    name: "Cloud".into(),
+                    artists: vec!["B".into()],
+                    duration_ms: 1_000,
+                    image: Some("https://i.example/b".into()),
+                    upload: None,
+                    link: Some("https://soundcloud.com/b/cloud".into()),
+                    album: Some("Clouds".into()),
+                },
+            ],
+        }]);
         assert_eq!(
             doc["mixed"][0]["tracks"][1]["track"]["link"],
             "https://soundcloud.com/b/cloud"
@@ -604,8 +538,8 @@ mod tests {
             doc["mixed"][0]["tracks"][1]["track"]["album"]["name"],
             "Clouds"
         );
-        assert_eq!(doc["playlists"][0]["uri"], "spotify:playlist:abc");
-        assert_eq!(doc["playlists"][0]["track_count"], 3);
+        // Only the mixed playlists are sent; the edge reads Spotify's itself.
+        assert!(doc.get("playlists").is_none());
         let mixed = &doc["mixed"][0];
         assert_eq!(mixed["source"], "mixed");
         assert_eq!(mixed["track_count"], 2);
@@ -620,22 +554,6 @@ mod tests {
             mixed["tracks"][1]["track"]["album"]["images"][0]["url"],
             "https://i.example/b"
         );
-    }
-
-    #[test]
-    fn the_queue_record_carries_what_plays_and_where() {
-        let song = crate::remote::Song {
-            uri: "spotify:track:a".into(),
-            name: "A".into(),
-            artists: vec!["X".into()],
-            duration_ms: 200_000,
-            ..Default::default()
-        };
-        let doc = queue_doc(Some(&song), 12_000, true, std::slice::from_ref(&song));
-        assert_eq!(doc["playing"]["uri"], "spotify:track:a");
-        assert_eq!(doc["position_ms"], 12_000);
-        assert_eq!(doc["playing_state"], true);
-        assert_eq!(doc["queue"][0]["name"], "A");
     }
 
     #[test]
@@ -816,9 +734,7 @@ mod tests {
             crate::test_dirs::temp_dir().join(format!("siphon-edge-writer-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let writer = Writer::spawn(source, Saved::new(dir.join("matches.json")));
-        writer
-            .playlists(serde_json::json!({ "playlists": [], "mixed": [] }))
-            .await;
+        writer.playlists(serde_json::json!({ "mixed": [] })).await;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while puts.load(Ordering::SeqCst) < 2 {
             assert!(
@@ -834,7 +750,7 @@ mod tests {
             .collect();
         assert_eq!(puts.len(), 2);
         // The second offer is the same picture, now accepted.
-        assert_eq!(puts[1].json()["data"]["playlists"], serde_json::json!([]));
+        assert_eq!(puts[1].json()["data"]["mixed"], serde_json::json!([]));
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -872,9 +788,7 @@ mod tests {
             .join(format!("siphon-edge-too-large-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let writer = Writer::spawn(source, Saved::new(dir.join("matches.json")));
-        writer
-            .playlists(serde_json::json!({ "playlists": [], "mixed": [] }))
-            .await;
+        writer.playlists(serde_json::json!({ "mixed": [] })).await;
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert_eq!(puts.load(Ordering::SeqCst), 1);
         drop(writer);
@@ -900,17 +814,17 @@ mod tests {
                     }),
                 );
             }
-            if request.path == "/v1/sync/queue" && request.method == "GET" {
+            if request.path == "/v1/sync/playlists" && request.method == "GET" {
                 return (
                     200,
                     serde_json::json!({
-                        "v": 1, "doc": "queue", "revision": 4,
+                        "v": 1, "doc": "playlists", "revision": 4,
                         "updatedAt": "2026-11-10T00:00:00.000Z",
-                        "data": { "playing": null, "position_ms": 0, "queue": [] },
+                        "data": { "mixed": [] },
                     }),
                 );
             }
-            if request.path == "/v1/sync/queue" && request.method == "PUT" {
+            if request.path == "/v1/sync/playlists" && request.method == "PUT" {
                 let attempt = counted.fetch_add(1, Ordering::SeqCst);
                 return if attempt == 0 {
                     (
@@ -929,11 +843,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let writer = Writer::spawn(source, Saved::new(dir.join("matches.json")));
         writer
-            .queue(serde_json::json!({
-                "playing": { "uri": "spotify:track:a", "name": "A" },
-                "position_ms": 10_000,
-                "playing_state": true,
-                "queue": [],
+            .playlists(serde_json::json!({
+                "mixed": [{ "id": "m1", "uri": "spotifast:playlist:m1", "name": "Across", "tracks": [] }],
             }))
             .await;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
@@ -947,12 +858,12 @@ mod tests {
         let puts: Vec<_> = server
             .hits()
             .into_iter()
-            .filter(|hit| hit.path == "/v1/sync/queue" && hit.method == "PUT")
+            .filter(|hit| hit.path == "/v1/sync/playlists" && hit.method == "PUT")
             .collect();
         assert_eq!(puts.len(), 2);
         assert!(puts[0].json().get("revision").is_none());
         assert_eq!(puts[1].json()["revision"], 4);
-        assert_eq!(puts[1].json()["data"]["position_ms"], 10_000);
+        assert_eq!(puts[1].json()["data"]["mixed"][0]["id"], "m1");
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
     }
