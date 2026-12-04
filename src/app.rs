@@ -45,7 +45,7 @@ use fastframe_now_playing::{
     Repeat as MediaRepeat, State as MediaState, Track as MediaTrack,
 };
 use state::{
-    AssumedContext, PendingRemoteVolume, PlaybackHolds, QueueShufflePending, QueueSync,
+    AssumedContext, PendingRemoteVolume, PlaybackHolds, ProxyState, QueueShufflePending, QueueSync,
     TrackConfirmation, TrackIntent,
 };
 
@@ -322,15 +322,8 @@ pub struct App {
     soundcloud_account_request: u64,
     pub dirs: AppDirs,
     pub settings: Settings,
-    /// Proxy policy actually handed to network workers. Manual form edits are
-    /// drafts until Apply (or Sign in), so unrelated downloads and engine
-    /// restarts must not observe them early.
-    applied_proxy: crate::settings::ProxyConfig,
-    applied_proxy_preferences: crate::settings::ProxyPreferences,
-    pending_proxy_preferences: HashMap<u64, crate::settings::ProxyPreferences>,
-    proxy_request: Latest,
-    last_proxy_applied: u64,
-    proxy_form_edited: bool,
+    /// The proxy policy handed to network workers, and the requests applying it.
+    proxy: ProxyState,
     settings_dirty: bool,
     last_settings_save: Instant,
     pub backend: Backend,
@@ -1128,12 +1121,7 @@ impl App {
             custom_themes: theme::Catalog::default(),
             dirs,
             settings,
-            applied_proxy,
-            applied_proxy_preferences,
-            pending_proxy_preferences: HashMap::new(),
-            proxy_request: Latest::new(),
-            last_proxy_applied: 0,
-            proxy_form_edited: false,
+            proxy: ProxyState::new(applied_proxy, applied_proxy_preferences),
             settings_dirty: false,
             last_settings_save: Instant::now(),
             backend,
@@ -5038,11 +5026,11 @@ impl App {
         config: crate::settings::ProxyConfig,
         password: Option<crate::credentials::ProxyPassword>,
     ) {
-        if self.last_proxy_applied == 0 {
-            self.applied_proxy = config;
+        if self.proxy.last_applied == 0 {
+            self.proxy.applied = config;
         }
-        if !self.proxy_form_edited
-            && !self.proxy_request.issued()
+        if !self.proxy.form_edited
+            && !self.proxy.request.issued()
             && let Some(password) = password
         {
             self.settings.restore_proxy_password(&password);
@@ -5104,8 +5092,9 @@ impl App {
                 return;
             }
         };
-        let request = self.proxy_request.next();
-        self.pending_proxy_preferences
+        let request = self.proxy.request.next();
+        self.proxy
+            .pending_preferences
             .insert(request, self.settings.proxy_preferences());
         self.backend.send(if sign_in {
             Command::SignIn {
@@ -5124,17 +5113,17 @@ impl App {
         config: crate::settings::ProxyConfig,
         result: Result<bool, String>,
     ) {
-        let Some(preferences) = self.pending_proxy_preferences.remove(&request) else {
+        let Some(preferences) = self.proxy.pending_preferences.remove(&request) else {
             return;
         };
-        if request < self.last_proxy_applied {
+        if request < self.proxy.last_applied {
             return;
         }
         match result {
             Ok(restarted) => {
-                self.last_proxy_applied = request;
-                self.applied_proxy = config;
-                self.applied_proxy_preferences = preferences;
+                self.proxy.last_applied = request;
+                self.proxy.applied = config;
+                self.proxy.applied_preferences = preferences;
                 self.save_settings();
                 if restarted && self.local_ready {
                     self.toast(gettext(self.locale, "Proxy applied. Restarting local playback."));
@@ -5168,7 +5157,7 @@ impl App {
             return;
         }
         let mut saved = self.settings.clone();
-        self.applied_proxy_preferences.apply_to(&mut saved);
+        self.proxy.applied_preferences.apply_to(&mut saved);
         if let Some(text) = saved.encode() {
             self.files.write(
                 &self.dirs.settings_file(),
@@ -13701,7 +13690,7 @@ impl App {
                 self.request_proxy(true);
             }
             Action::ApplyProxy => self.request_proxy(false),
-            Action::ProxyEdited => self.proxy_form_edited = true,
+            Action::ProxyEdited => self.proxy.form_edited = true,
             Action::CancelSignIn => {
                 self.backend.send(Command::CancelSignIn);
                 self.sign_in_url = None;
@@ -14050,7 +14039,7 @@ impl App {
                 let config = engine_config(
                     &self.dirs,
                     &self.settings,
-                    self.applied_proxy.clone(),
+                    self.proxy.applied.clone(),
                     std::sync::Arc::clone(&self.winamp.tap),
                     std::sync::Arc::clone(&self.beats),
                     std::sync::Arc::clone(&self.winamp.eq),

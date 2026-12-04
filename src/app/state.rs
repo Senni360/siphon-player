@@ -1,7 +1,7 @@
 //! What the interface shows ahead of playback and the queue, until the
 //! backend reports the same (see `AGENTS.md` on the optimistic interface).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use super::{ASSUMED_CONTEXT_HOLD, OPTIMISTIC_HOLD, PLAYBACK_HOLD};
@@ -144,5 +144,36 @@ impl QueueSync {
         self.shuffle_pending.clear();
         self.reorder_pending.clear();
         self.removed.clear();
+    }
+}
+
+/// The proxy policy handed to network workers. Manual form edits are drafts
+/// until Apply (or Sign in), so unrelated downloads and engine restarts must
+/// not observe them early.
+pub(super) struct ProxyState {
+    pub(super) applied: crate::settings::ProxyConfig,
+    pub(super) applied_preferences: crate::settings::ProxyPreferences,
+    /// Preferences sent with each apply request, until its answer lands.
+    pub(super) pending_preferences: HashMap<u64, crate::settings::ProxyPreferences>,
+    pub(super) request: Latest,
+    /// The newest request whose answer was applied; 0 before any.
+    pub(super) last_applied: u64,
+    /// The manual form was edited since the proxy was last applied.
+    pub(super) form_edited: bool,
+}
+
+impl ProxyState {
+    pub(super) fn new(
+        applied: crate::settings::ProxyConfig,
+        applied_preferences: crate::settings::ProxyPreferences,
+    ) -> Self {
+        Self {
+            applied,
+            applied_preferences,
+            pending_preferences: HashMap::new(),
+            request: Latest::new(),
+            last_applied: 0,
+            form_edited: false,
+        }
     }
 }

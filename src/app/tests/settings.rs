@@ -1088,7 +1088,7 @@ fn failed_proxy_migration_preserves_the_original_until_storage_is_confirmed() {
     let original = r#"{"proxy_mode":"http","proxy_host":"127.0.0.1","proxy_port":"8080","proxy_password":"dummy-legacy-secret"}"#;
     std::fs::write(app.dirs.settings_file(), original).unwrap();
     app.settings = Settings::load(&app.dirs.settings_file());
-    app.applied_proxy_preferences = app.settings.proxy_preferences();
+    app.proxy.applied_preferences = app.settings.proxy_preferences();
     app.settings.theme = crate::settings::ThemeChoice::Light;
     app.settings.proxy_host = "other.example".into();
     app.save_settings();
@@ -1148,7 +1148,7 @@ fn a_separate_legacy_password_cannot_be_rebound_by_saving_a_new_address() {
     app.settings.proxy_host = "other.example".into();
     app.request_proxy(false);
     app.handle_proxy_applied(
-        app.proxy_request.current(),
+        app.proxy.request.current(),
         app.settings.proxy_config().unwrap(),
         Ok(false),
     );
@@ -1178,7 +1178,7 @@ fn late_proxy_password_restore_respects_form_edits_and_applied_settings() {
         app.settings.proxy_port = "8080".into();
         let mut stored = app.settings.clone();
         stored.proxy_password = "dummy-saved-password".into();
-        app.proxy_form_edited = edited;
+        app.proxy.form_edited = edited;
         app.handle_proxy_restored(
             stored.proxy_config().unwrap(),
             stored.proxy_password_record().unwrap(),
@@ -1187,7 +1187,7 @@ fn late_proxy_password_restore_respects_form_edits_and_applied_settings() {
         app.settings.proxy_mode = crate::settings::ProxyMode::Off;
         app.request_proxy(false);
         app.handle_proxy_applied(
-            app.proxy_request.current(),
+            app.proxy.request.current(),
             crate::settings::ProxyConfig::Off,
             Ok(false),
         );
@@ -1196,7 +1196,7 @@ fn late_proxy_password_restore_respects_form_edits_and_applied_settings() {
             stored.proxy_config().unwrap(),
             stored.proxy_password_record().unwrap(),
         );
-        assert_eq!(app.applied_proxy, crate::settings::ProxyConfig::Off);
+        assert_eq!(app.proxy.applied, crate::settings::ProxyConfig::Off);
         assert!(app.settings.proxy_password.is_empty());
     }
 }
@@ -1336,9 +1336,10 @@ fn a_proxy_mode_chosen_before_apply_is_the_one_applied() {
         Action::ApplyProxy,
     ]);
     app.apply_actions(&ctx);
-    let request = app.proxy_request.current();
+    let request = app.proxy.request.current();
     let mut sent = Settings::default();
-    app.pending_proxy_preferences
+    app.proxy
+        .pending_preferences
         .get(&request)
         .expect("Apply asked for the proxy")
         .apply_to(&mut sent);
@@ -1381,15 +1382,15 @@ fn a_setting_change_hides_secrets_when_formatted() {
 fn a_rejected_proxy_change_does_not_announce_success() {
     let mut app = test_app("proxy-rejected");
     app.backend.set_offline(true);
-    let original = app.applied_proxy.clone();
+    let original = app.proxy.applied.clone();
     let failed = crate::settings::ProxyConfig::Invalid("Proxy port must be a number".into());
     app.request_proxy(false);
     app.handle_proxy_applied(
-        app.proxy_request.current(),
+        app.proxy.request.current(),
         failed,
         Err("Unable to build the configured client".into()),
     );
-    assert_eq!(app.applied_proxy, original);
+    assert_eq!(app.proxy.applied, original);
     assert!(
         app.toasts
             .iter()
@@ -1422,7 +1423,7 @@ fn saving_other_settings_keeps_proxy_drafts_out_of_the_next_launch() {
         "never write a plaintext password beside settings"
     );
     app.request_proxy(false);
-    let request = app.proxy_request.current();
+    let request = app.proxy.request.current();
     let accepted = app.settings.proxy_config().unwrap();
     // An acknowledgement for port 8080 arrives after another form edit.
     app.settings.proxy_port = "8090".into();
@@ -1444,14 +1445,14 @@ fn an_old_proxy_acknowledgement_cannot_replace_a_newer_applied_policy() {
     app.settings.proxy_host = "127.0.0.1".into();
     app.settings.proxy_port = "8080".into();
     app.request_proxy(false);
-    let first = app.proxy_request.current();
+    let first = app.proxy.request.current();
     let old = app.settings.proxy_config().unwrap();
     app.settings.proxy_port = "8090".into();
     app.request_proxy(false);
     let newest = app.settings.proxy_config().unwrap();
-    app.handle_proxy_applied(app.proxy_request.current(), newest.clone(), Ok(false));
+    app.handle_proxy_applied(app.proxy.request.current(), newest.clone(), Ok(false));
     app.handle_proxy_applied(first, old, Ok(false));
-    assert_eq!(app.applied_proxy, newest);
+    assert_eq!(app.proxy.applied, newest);
     app.flush_files();
     assert_eq!(Settings::load(&app.dirs.settings_file()).proxy_port, "8090");
     app.backend.shutdown();
@@ -1461,28 +1462,28 @@ fn an_old_proxy_acknowledgement_cannot_replace_a_newer_applied_policy() {
 fn manual_proxy_edits_remain_drafts_until_apply() {
     let mut app = test_app("proxy-draft");
     app.backend.set_offline(true);
-    let original = app.applied_proxy.clone();
+    let original = app.proxy.applied.clone();
     app.settings.proxy_mode = crate::settings::ProxyMode::Http;
     app.settings.proxy_host = "127.0.0.1".into();
     app.settings.proxy_port = "8080".into();
 
     app.actions.push(Action::RestartEngine);
     app.apply_actions(&egui::Context::default());
-    assert_eq!(app.applied_proxy, original);
+    assert_eq!(app.proxy.applied, original);
 
     app.actions.push(Action::ApplyProxy);
     app.apply_actions(&egui::Context::default());
     assert_eq!(
-        app.applied_proxy, original,
+        app.proxy.applied, original,
         "wait for the transport to build"
     );
     app.handle_proxy_applied(
-        app.proxy_request.current(),
+        app.proxy.request.current(),
         app.settings.proxy_config().unwrap(),
         Ok(true),
     );
     assert!(matches!(
-        app.applied_proxy,
+        app.proxy.applied,
         crate::settings::ProxyConfig::Http(_)
     ));
 }
