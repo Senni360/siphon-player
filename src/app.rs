@@ -15,7 +15,7 @@ mod youtube;
 pub use hybrid::{PendingHybridSnapshot, PlaybackOwner};
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -585,6 +585,9 @@ pub struct App {
     accent_pending: HashSet<String>,
 
     pub dialog: Option<Dialog>,
+    /// Duplicate questions that arrived while another dialog was open, in
+    /// order. Each one shows when the dialog before it closes.
+    duplicate_prompts: VecDeque<Dialog>,
     /// The Group page opens on the Shared files tab next time it draws.
     pub open_shared_files: bool,
     cover_request: u64,
@@ -1230,6 +1233,7 @@ impl App {
             art_palette_clock: 0,
             accent_pending: HashSet::new(),
             dialog: None,
+            duplicate_prompts: VecDeque::new(),
             open_shared_files: false,
             cover_request: 0,
             cover_uploads: HashMap::new(),
@@ -3699,6 +3703,11 @@ impl App {
     /// Clears account data while preserving request serials that reject late answers.
     fn reset_data(&mut self) {
         self.reset_youtube();
+        // A duplicate question names the signed-out account's playlists.
+        self.duplicate_prompts.clear();
+        if matches!(self.dialog, Some(Dialog::ConfirmPlaylistDuplicates { .. })) {
+            self.dialog = None;
+        }
         self.holds.remote_volume = None;
         self.local_transfer_sequence = None;
         self.queue_start_pending = None;
@@ -9157,7 +9166,7 @@ impl App {
                 }
                 Ok(duplicate_uris) => {
                     self.playlist_busy = false;
-                    self.dialog = Some(Dialog::ConfirmPlaylistDuplicates {
+                    self.confirm_duplicates(Dialog::ConfirmPlaylistDuplicates {
                         playlist_id,
                         playlist_name,
                         items,
@@ -12285,7 +12294,7 @@ impl App {
                 self.add_to_playlist_now(playlist_id, playlist_name, items, position);
             }
             Some(duplicate_uris) => {
-                self.dialog = Some(Dialog::ConfirmPlaylistDuplicates {
+                self.confirm_duplicates(Dialog::ConfirmPlaylistDuplicates {
                     playlist_id,
                     playlist_name,
                     items,
@@ -12305,6 +12314,16 @@ impl App {
         }
     }
 
+    /// Shows a duplicate question, or keeps it for when the open dialog
+    /// closes. Adds to several playlists can each ask one.
+    fn confirm_duplicates(&mut self, prompt: Dialog) {
+        if self.dialog.is_some() {
+            self.duplicate_prompts.push_back(prompt);
+        } else {
+            self.dialog = Some(prompt);
+        }
+    }
+
     fn add_to_playlist_now(
         &mut self,
         playlist_id: String,
@@ -12318,7 +12337,6 @@ impl App {
         if items.is_empty() {
             return;
         }
-        self.dialog = None;
         self.playlist_busy = true;
         for item in &items {
             if let PlayableItem::Track(track) = item {
@@ -12576,6 +12594,9 @@ impl App {
                 self.apply(action, ctx);
             }
             actions = std::mem::take(&mut self.actions);
+        }
+        if self.dialog.is_none() {
+            self.dialog = self.duplicate_prompts.pop_front();
         }
     }
 
@@ -13175,6 +13196,21 @@ impl App {
                 items,
                 position,
             } => {
+                // Only the question this answers closes. An add from the
+                // phone leaves whatever dialog is open in place.
+                if matches!(
+                    &self.dialog,
+                    Some(Dialog::ConfirmPlaylistDuplicates {
+                        playlist_id: asked,
+                        items: asked_items,
+                        position: asked_position,
+                        ..
+                    }) if *asked == playlist_id
+                        && *asked_items == items
+                        && *asked_position == position
+                ) {
+                    self.dialog = self.duplicate_prompts.pop_front();
+                }
                 self.add_to_playlist_now(playlist_id, playlist_name, items, position);
             }
             Action::RemoveFromPlaylist {
@@ -13364,6 +13400,12 @@ impl App {
                 {
                     cover.uploading = Some(*request);
                 }
+                // A duplicate question waits for the new dialog to close
+                // rather than going unanswered.
+                if let Some(prompt @ Dialog::ConfirmPlaylistDuplicates { .. }) = self.dialog.take()
+                {
+                    self.duplicate_prompts.push_front(prompt);
+                }
                 self.dialog = Some(dialog);
             }
             Action::CloseDialog => {
@@ -13377,7 +13419,7 @@ impl App {
                         request,
                     });
                 }
-                self.dialog = None;
+                self.dialog = self.duplicate_prompts.pop_front();
             }
             Action::CloseAudioKeyBanner => {
                 self.audio_key_banner = false;

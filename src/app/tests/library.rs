@@ -6102,3 +6102,142 @@ fn fresh_soundcloud_metadata_wins_over_legacy_cache_copies() {
     );
     app.backend.shutdown();
 }
+
+fn duplicates_found(app: &mut App, playlist_id: &str, uri: &str) {
+    app.handle_api(ApiResponse::PlaylistDuplicatesChecked {
+        position: None,
+        playlist_id: playlist_id.into(),
+        playlist_name: playlist_id.to_uppercase(),
+        items: vec![cached_playlist_row(uri).playable().unwrap().clone()],
+        result: Ok(vec![uri.into()]),
+    });
+}
+
+fn confirm_add(app: &mut App, playlist_id: &str, uri: &str) {
+    app.apply(
+        Action::ConfirmAddToPlaylist {
+            position: None,
+            playlist_id: playlist_id.into(),
+            playlist_name: playlist_id.to_uppercase(),
+            items: vec![cached_playlist_row(uri).playable().unwrap().clone()],
+        },
+        &egui::Context::default(),
+    );
+}
+
+fn asking_about(app: &App) -> Option<&str> {
+    match &app.dialog {
+        Some(Dialog::ConfirmPlaylistDuplicates { playlist_id, .. }) => Some(playlist_id.as_str()),
+        _ => None,
+    }
+}
+
+/// Adding a song to several playlists that already hold it, as the heart's
+/// checklist can, asks about each in turn: answering one shows the next.
+#[test]
+fn duplicate_questions_for_several_playlists_follow_one_another() {
+    let mut app = headless_app();
+    app.backend.set_offline(true);
+    let uri = "spotify:track:again";
+
+    duplicates_found(&mut app, "first", uri);
+    duplicates_found(&mut app, "second", uri);
+    duplicates_found(&mut app, "third", uri);
+
+    assert_eq!(asking_about(&app), Some("first"));
+    confirm_add(&mut app, "first", uri);
+    assert_eq!(
+        asking_about(&app),
+        Some("second"),
+        "Add anyway shows the next"
+    );
+    app.apply(Action::CloseDialog, &egui::Context::default());
+    assert_eq!(asking_about(&app), Some("third"), "so does Cancel");
+    confirm_add(&mut app, "third", uri);
+    assert!(app.dialog.is_none());
+    app.backend.shutdown();
+}
+
+/// A question that arrives while New playlist is open waits for it, and
+/// a dialog opened over a question puts the question back behind it.
+#[test]
+fn a_duplicate_question_waits_for_new_playlist() {
+    let mut app = headless_app();
+    app.backend.set_offline(true);
+    let ctx = egui::Context::default();
+    let uri = "spotify:track:again";
+    let create = Dialog::CreatePlaylist {
+        name: String::new(),
+        public: false,
+        add_uris: vec![uri.into()],
+    };
+    app.apply(Action::ShowDialog(create.clone()), &ctx);
+
+    duplicates_found(&mut app, "mix", uri);
+
+    assert!(matches!(app.dialog, Some(Dialog::CreatePlaylist { .. })));
+    app.apply(Action::CloseDialog, &ctx);
+    assert_eq!(asking_about(&app), Some("mix"));
+
+    app.apply(Action::ShowDialog(create), &ctx);
+    assert!(matches!(app.dialog, Some(Dialog::CreatePlaylist { .. })));
+    // Whatever closes the dialog, the question comes back once the pass
+    // has run.
+    app.actions.push(Action::PlaylistLinkChosen);
+    app.apply_actions(&ctx);
+    assert_eq!(asking_about(&app), Some("mix"));
+    app.backend.shutdown();
+}
+
+#[test]
+fn reset_data_drops_duplicate_questions() {
+    let mut app = headless_app();
+    app.backend.set_offline(true);
+    let uri = "spotify:track:again";
+    duplicates_found(&mut app, "first", uri);
+    duplicates_found(&mut app, "second", uri);
+
+    app.reset_data();
+
+    assert!(
+        app.dialog.is_none(),
+        "the shown question names the old account's playlist"
+    );
+    assert!(app.duplicate_prompts.is_empty());
+
+    app.dialog = Some(Dialog::Shortcuts);
+    duplicates_found(&mut app, "first", uri);
+    app.reset_data();
+    assert!(
+        matches!(app.dialog, Some(Dialog::Shortcuts)),
+        "another dialog stays"
+    );
+    app.apply(Action::CloseDialog, &egui::Context::default());
+    assert!(app.dialog.is_none(), "no question is left behind it");
+    app.backend.shutdown();
+}
+
+/// A phone adds with ConfirmAddToPlaylist too. That closes only the
+/// question it answers, never another one or an unrelated dialog.
+#[test]
+fn a_phone_add_does_not_dismiss_a_waiting_duplicate_question() {
+    let mut app = headless_app();
+    app.backend.set_offline(true);
+    duplicates_found(&mut app, "mix", "spotify:track:again");
+    duplicates_found(&mut app, "later", "spotify:track:again");
+
+    confirm_add(&mut app, "phone-target", "spotify:track:from-phone");
+    assert_eq!(asking_about(&app), Some("mix"));
+    confirm_add(&mut app, "mix", "spotify:track:from-phone");
+    assert_eq!(
+        asking_about(&app),
+        Some("mix"),
+        "the same playlist with another song is another question"
+    );
+
+    app.dialog = Some(Dialog::Shortcuts);
+    confirm_add(&mut app, "phone-target", "spotify:track:from-phone");
+    assert!(matches!(app.dialog, Some(Dialog::Shortcuts)));
+    assert_eq!(app.duplicate_prompts.len(), 1, "the question waits");
+    app.backend.shutdown();
+}
