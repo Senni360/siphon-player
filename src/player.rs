@@ -361,6 +361,19 @@ pub enum PlayerCommand {
     Transfer,
 }
 
+/// Whether `command` is the listener choosing another song than the one
+/// playing, so a stall's pickup that has not sounded yet will not.
+fn chooses_song(command: &PlayerCommand) -> bool {
+    matches!(
+        command,
+        PlayerCommand::Load(_)
+            | PlayerCommand::Transfer
+            | PlayerCommand::Next
+            | PlayerCommand::Previous
+            | PlayerCommand::JumpNextQueue { .. }
+    )
+}
+
 #[allow(clippy::large_enum_variant)]
 pub enum EngineEvent {
     Hybrid {
@@ -463,23 +476,24 @@ impl KeptPlayer {
     /// False when it has no song left to pause or play.
     pub fn toggle(&self) -> bool {
         let held = lock(&self.hold).held();
-        // Shown at once, and a second toggle before the player answers
-        // undoes the first instead of repeating it.
-        let (play, snapshot) = {
-            let mut state = lock(&self.state);
-            let Some(play) = toggle_shown(&mut state, held) else {
-                return false;
-            };
-            (play, state.clone())
+        let Some(snapshot) = toggle_kept(&self.state, held, |play| {
+            if play {
+                self.player.play();
+            } else {
+                self.player.pause();
+            }
+        }) else {
+            return false;
         };
-        if play {
-            self.player.play();
-        } else {
-            self.player.pause();
-        }
         // A held song's own events are hidden, so nothing else would say so.
         (self.notify)(EngineEvent::State(snapshot));
         true
+    }
+
+    /// The listener chose another song: whatever sounds next is theirs,
+    /// not a stall's recovery.
+    pub fn forget_stall_recovery(&self) {
+        lock(&self.hold).forget_recovery();
     }
 
     /// Whether the player still has a song, playing or paused.
@@ -542,6 +556,12 @@ impl StallHold {
     /// The stall will not be recovered: no sound that follows counts.
     fn give_up(&mut self) {
         self.release();
+        self.recovering = false;
+    }
+
+    /// The listener chose another song instead of waiting for the stall's
+    /// pickup: when it sounds, that is not the stall recovering.
+    fn forget_recovery(&mut self) {
         self.recovering = false;
     }
 
@@ -614,6 +634,42 @@ fn toggle_shown(state: &mut LocalState, held: bool) -> Option<bool> {
     }
 }
 
+/// Pauses or plays a kept song, shown at once, and tells its `decoder`
+/// what to do: `true` to play, `false` to pause. A second toggle before the
+/// player answers undoes the first instead of repeating it. A held stalled
+/// song's decoder is paused but never played: it was stopped on purpose
+/// and its session is going, so a play waits, shown as loading, for the
+/// pickup on the next session. `None` when there is nothing to toggle.
+fn toggle_kept(
+    state: &Mutex<LocalState>,
+    held: bool,
+    decoder: impl FnOnce(bool),
+) -> Option<LocalState> {
+    let (play, snapshot) = {
+        let mut state = lock(state);
+        let play = toggle_shown(&mut state, held)?;
+        (play, state.clone())
+    };
+    if !(play && held) {
+        decoder(play);
+    }
+    Some(snapshot)
+}
+
+/// Gives a held stalled song up: it is paused where it stopped and stays
+/// held, so what its hung session still says about it stays hidden until
+/// the next session picks it up, paused. No sound that follows is the
+/// stall's recovery.
+fn give_up_held(state: &mut LocalState, hold: &mut StallHold) {
+    hold.forget_recovery();
+    state.position_ms = state.position_now();
+    state.position_at = None;
+    state.loading = false;
+    if matches!(state.playback, Playback::Playing | Playback::Loading) {
+        state.playback = Playback::Paused;
+    }
+}
+
 /// Holds a stalled song where it stopped: the position stops counting, and
 /// the song shows as loading until the pickup.
 fn freeze(state: &mut LocalState) {
@@ -643,9 +699,14 @@ impl Progress {
         }
     }
 
-    /// The song is meant to be heard: playing, or being loaded.
+    /// The song is meant to be heard: playing, or being loaded. A paused
+    /// song is not, even while it loads.
     fn wants_sound(self) -> bool {
-        matches!(self.playback, Playback::Playing | Playback::Loading) || self.loading
+        match self.playback {
+            Playback::Playing | Playback::Loading => true,
+            Playback::Paused => false,
+            Playback::Stopped => self.loading,
+        }
     }
 }
 
@@ -1266,23 +1327,27 @@ impl Engine {
         self.session.shutdown();
     }
 
-    /// Too many stalls: the held song is let go, paused where it stopped,
-    /// for the listener to play again.
+    /// Too many stalls: the held song is paused where it stopped, for the
+    /// listener to play again, and its hung session is ended like any
+    /// stalled one. Spirc goes with the session, so librespot's own give-up
+    /// on the fetch cannot skip to the next song, and the reconnect picks
+    /// the song up paused on a fresh session, where play plays it.
     pub fn give_up_stall(&self) {
-        lock(&self.hold).give_up();
         let snapshot = {
+            let mut hold = lock(&self.hold);
             let mut state = lock(&self.state);
-            state.position_ms = state.position_now();
-            state.position_at = None;
-            state.loading = false;
-            if matches!(state.playback, Playback::Playing | Playback::Loading) {
-                state.playback = Playback::Paused;
-            }
+            give_up_held(&mut state, &mut hold);
             state.clone()
         };
         self.note_output_choice(Wanted::playing(false));
-        self.player.pause();
         (self.notify)(EngineEvent::State(snapshot));
+        self.end_stalled_session();
+    }
+
+    /// Whether this engine's session is over or going: anything loaded on
+    /// it now fails for the session, not for the song.
+    pub fn session_down(&self) -> bool {
+        self.over.load(Ordering::SeqCst) || self.session.is_invalid()
     }
 
     /// Whether the player still plays only what a dropped session left it:
@@ -1442,6 +1507,9 @@ impl Engine {
             // Something else chosen replaces the song a dropped session left.
             self.stop_carrying();
         }
+        if chooses_song(&command) {
+            lock(&self.hold).forget_recovery();
+        }
         let interrupts_audio = command_interrupts_audio(
             &self.state.lock().unwrap_or_else(|p| p.into_inner()),
             &command,
@@ -1564,6 +1632,16 @@ impl Engine {
     ) -> Result<()> {
         let track = spec.hybrid_track()?;
         self.stop_for_handoff().await?;
+        if self.session_down() {
+            // Loaded now, the child would fail at once for the session and
+            // be retried against it again. The engine that replaces this
+            // one says Interrupted when it is ready, which loads the row's
+            // latest intent there.
+            log::info!(
+                "Spotify playback: the session is down; the hybrid child waits for the next one"
+            );
+            return Ok(());
+        }
         // A child is never the Connect song: the stall watch stands down
         // until the app loads through Connect again.
         self.hybrid_active.store(true, Ordering::SeqCst);
@@ -2251,7 +2329,9 @@ async fn run_hybrid_events(
             // about the song: the same occurrence is tried again, on the
             // session that replaces this one, instead of being skipped as a
             // song Spotify plays only in its own player.
-            PlayerEvent::Unavailable { .. } if session_down() => {
+            PlayerEvent::Unavailable { .. } | PlayerEvent::AudioKeyUnavailable { .. }
+                if session_down() =>
+            {
                 log::info!("Spotify playback: a child failed while the session was down; retrying");
                 Some(HybridEvent::Interrupted)
             }
@@ -3080,6 +3160,13 @@ mod tests {
             });
             assert!(!watch_armed(still, false, false, false));
         }
+        // A paused song never stalls, even while it loads.
+        let paused_load = Progress::of(&LocalState {
+            playback: Playback::Paused,
+            loading: true,
+            ..song_at(30_000)
+        });
+        assert!(!watch_armed(paused_load, false, false, false));
     }
 
     /// A slow network still makes progress, and an output being opened or
@@ -3200,6 +3287,119 @@ mod tests {
         assert_eq!(loading.playback, Playback::Paused);
     }
 
+    /// Play pressed on a held stalled song shows at once and waits for the
+    /// pickup: the decoder that was stopped on purpose, on a session that
+    /// is going, is never played. A pause still reaches it.
+    #[test]
+    fn play_on_a_held_song_never_plays_its_stalled_decoder() {
+        let (state, hold) = held(5);
+        let state = Mutex::new(state);
+        let mut told = Vec::new();
+        let paused =
+            toggle_kept(&state, hold.held(), |play| told.push(play)).expect("a held song toggles");
+        assert_eq!(paused.playback, Playback::Paused);
+        assert_eq!(told, [false], "a pause reaches the stalled decoder");
+
+        let played =
+            toggle_kept(&state, hold.held(), |play| told.push(play)).expect("a held song toggles");
+        assert_eq!(played.playback, Playback::Playing);
+        assert!(played.loading, "it shows as loading until the pickup");
+        assert_eq!(played.position_at, None);
+        assert_eq!(told, [false], "play never reaches the stalled decoder");
+
+        // A song that is not held plays on its player as before.
+        let free = Mutex::new(LocalState {
+            playback: Playback::Paused,
+            ..song_at(10_000)
+        });
+        let mut told = Vec::new();
+        assert!(toggle_kept(&free, false, |play| told.push(play)).is_some());
+        assert_eq!(told, [true]);
+    }
+
+    /// A song the listener chooses after a stall is not the stall's
+    /// recovery: its first sound counts for nothing.
+    #[test]
+    fn a_new_song_chosen_after_a_stall_is_no_recovery() {
+        for command in [
+            PlayerCommand::Load(LoadSpec::default()),
+            PlayerCommand::Transfer,
+            PlayerCommand::Next,
+            PlayerCommand::Previous,
+            PlayerCommand::JumpNextQueue {
+                skipped: vec![],
+                chosen: vec![],
+                fallback_steps: 1,
+            },
+        ] {
+            assert!(chooses_song(&command));
+        }
+        for command in [
+            PlayerCommand::Toggle,
+            PlayerCommand::Seek(1),
+            PlayerCommand::Volume(3),
+        ] {
+            assert!(!chooses_song(&command));
+        }
+
+        let (mut state, mut hold) = held(5);
+        hold.forget_recovery();
+        hold.follow_request(6);
+        assert!(!hold.held(), "the listener's song ends the hold");
+        let (snapshot, recovered) = apply_watched(&mut state, &mut hold, playing(6, 0));
+        assert!(snapshot.is_some());
+        assert!(!recovered, "the listener's song sounding is no recovery");
+    }
+
+    /// Given up after too many stalls, the song is paused where it stopped
+    /// and stays held: its hung session's last words (librespot giving up
+    /// on the fetch) stay hidden while that session ends, so nothing skips,
+    /// and the next session picks the song up paused. Play then waits for
+    /// that pickup, and its first sound is no recovery.
+    #[test]
+    fn giving_a_stall_up_pauses_it_for_the_next_session() {
+        let (mut state, mut hold) = held(9);
+        let frozen = state.position_ms;
+        give_up_held(&mut state, &mut hold);
+        assert_eq!(state.playback, Playback::Paused);
+        assert!(!state.loading);
+        assert_eq!(state.position_at, None);
+        assert_eq!(state.position_ms, frozen);
+        assert!(hold.held(), "the hung session's words stay hidden");
+        for event in [unavailable(9), stopped(9), paused(9, 1_000)] {
+            assert_eq!(apply_watched(&mut state, &mut hold, event), (None, false));
+        }
+        session_ended(&mut state, false, hold.held());
+        assert_eq!(state.playback, Playback::Paused);
+
+        // The next session picks it up paused, where it stopped.
+        let now = state.interrupted().expect("the paused song is kept");
+        assert_eq!((now.position_ms, now.playing), (frozen, false));
+        let spec = LoadSpec {
+            uris: vec![uri().to_uri()],
+            position_ms: 1_000,
+            play: true,
+            ..LoadSpec::default()
+        };
+        let PlaybackResume::Track(pickup) = resume_from(PlaybackResume::Track(spec), Some(&now))
+        else {
+            panic!("a track pickup stays one");
+        };
+        assert_eq!((pickup.position_ms, pickup.play), (frozen, false));
+
+        // Play before the pickup waits for it; the stalled decoder is left.
+        let shown = Mutex::new(state);
+        let mut told = Vec::new();
+        let played = toggle_kept(&shown, hold.held(), |play| told.push(play)).unwrap();
+        assert_eq!(played.playback, Playback::Playing);
+        assert!(played.loading);
+        assert!(told.is_empty());
+
+        hold.follow_request(10);
+        let mut state = shown.into_inner().unwrap();
+        assert!(!apply_watched(&mut state, &mut hold, playing(10, frozen)).1);
+    }
+
     /// What the stalled session says after the stall is hidden; the reload
     /// is a new play request, and everything it says shows, its own failure
     /// included. Its first sound is the stall's recovery, counted once.
@@ -3316,6 +3516,46 @@ mod tests {
                 assert!(matches!(events.as_slice(),
                     [EngineEvent::Hybrid { tag: actual, event: HybridEvent::Failed(error) }]
                         if *actual == tag && error == SPOTIFY_TRACK_UNAVAILABLE
+                ));
+            }
+        }
+    }
+
+    /// A refused audio key while the session is down failed for the
+    /// session too: the same occurrence is tried again on the next one.
+    #[tokio::test]
+    async fn a_hybrid_key_refused_while_offline_retries_instead_of_skipping() {
+        for down in [true, false] {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            let recorded = Arc::new(Mutex::new(Vec::new()));
+            let events = Arc::clone(&recorded);
+            let notify: Notify = Arc::new(move |event| events.lock().unwrap().push(event));
+            let tag = PlaybackTag {
+                generation: 4,
+                occurrence: crate::hybrid_queue::EntryId(9),
+            };
+            sender
+                .send(PlayerEvent::PlayRequestIdChanged {
+                    play_request_id: 42,
+                })
+                .unwrap();
+            sender
+                .send(PlayerEvent::AudioKeyUnavailable {
+                    play_request_id: 42,
+                    track_id: uri(),
+                })
+                .unwrap();
+            drop(sender);
+            run_hybrid_events(receiver, uri().to_uri(), tag, notify, move || down).await;
+            let events = recorded.lock().unwrap();
+            if down {
+                assert!(matches!(events.as_slice(),
+                    [EngineEvent::Hybrid { tag: actual, event: HybridEvent::Interrupted }] if *actual == tag
+                ));
+            } else {
+                assert!(matches!(events.as_slice(),
+                    [EngineEvent::Hybrid { tag: actual, event: HybridEvent::Failed(error) }]
+                        if *actual == tag && error == AUDIO_KEY_REFUSED
                 ));
             }
         }

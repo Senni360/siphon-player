@@ -71,6 +71,11 @@ const STALL_SESSION_CHECK: Duration = Duration::from_secs(5);
 /// Stalls recovered within the window before the next one is given up,
 /// so a line that keeps stalling cannot reconnect forever.
 const STALL_RECOVERY_LIMIT: usize = 3;
+/// Reconnects for stalls within the window, heard again or not, before the
+/// next stall is given up, so a pickup that never sounds (a broken CDN, a
+/// silent loop) cannot reconnect forever. A connected session does not
+/// reset it.
+const STALL_ATTEMPT_LIMIT: usize = 5;
 const STALL_RECOVERY_WINDOW: Duration = Duration::from_secs(600);
 /// Each followed artist's newest albums and singles the New releases
 /// fallback asks for.
@@ -109,22 +114,43 @@ enum StallReaction {
 }
 
 /// A recovery counts only once the song sounds again, so a pickup that
-/// stalls too does not use the budget up before anything was heard, and
-/// three heard recoveries in ten minutes stop the loop.
+/// stalls too does not use that budget up before anything was heard, and
+/// three heard recoveries in ten minutes stop the loop. Every reconnect is
+/// an attempt as well, and five in ten minutes stop it too, so stalls whose
+/// pickups never sound cannot reconnect forever. A reconnect is recorded
+/// in `attempts`.
 fn stall_reaction(
     pickup_pending: bool,
     recoveries: &mut Vec<Instant>,
+    attempts: &mut Vec<Instant>,
     now: Instant,
 ) -> StallReaction {
     if pickup_pending {
         return StallReaction::WaitForPickup;
     }
     recoveries.retain(|at| now.duration_since(*at) < STALL_RECOVERY_WINDOW);
-    if recoveries.len() >= STALL_RECOVERY_LIMIT {
+    attempts.retain(|at| now.duration_since(*at) < STALL_RECOVERY_WINDOW);
+    if recoveries.len() >= STALL_RECOVERY_LIMIT || attempts.len() >= STALL_ATTEMPT_LIMIT {
         StallReaction::GiveUp
     } else {
+        attempts.push(now);
         StallReaction::Reconnect
     }
+}
+
+/// Whether a reconnect's pickup is on its way to reload a song that
+/// stalled: the new engine still `carrying` what the dropped session left,
+/// with something to load it there, the resume being verified or the
+/// hybrid queue's own reload once the engine is ready.
+fn pickup_in_flight(carrying: bool, resuming: bool, hybrid_owned: bool) -> bool {
+    carrying && (resuming || hybrid_owned)
+}
+
+/// Whether the pickup after a reconnect took: something plays or is paused
+/// through the new session. A song held after stalling, or still carried
+/// from the dropped one, has not been picked up.
+fn pickup_took(stalled: bool, carrying: bool, has_song: impl FnOnce() -> bool) -> bool {
+    !stalled && !carrying && has_song()
 }
 
 /// Record a replacement requested while a connection attempt is still in
@@ -2384,6 +2410,9 @@ struct Worker {
     reconnects: Vec<Instant>,
     /// When stalled songs sounded again, for the recovery limit.
     stall_recoveries: Vec<Instant>,
+    /// When stalls were reconnected for, for the attempt limit. Unlike
+    /// `reconnects`, a connected session does not clear it.
+    stall_attempts: Vec<Instant>,
     /// The engine whose stalled session is ending, until it has.
     stalled_engine: Option<std::sync::Weak<Engine>>,
     /// What the engine was playing when it went down, to load again once
@@ -2515,6 +2544,7 @@ impl Worker {
             pending_authorization: false,
             reconnects: Vec::new(),
             stall_recoveries: Vec::new(),
+            stall_attempts: Vec::new(),
             stalled_engine: None,
             resume: None,
             resume_verify: None,
@@ -3393,6 +3423,12 @@ impl Worker {
                     if matches!(&command, PlayerCommand::Load(_)) {
                         self.resume = None;
                         self.resume_verify = None;
+                        // A song chosen while the session reconnects is
+                        // loaded by the pickup, but it is not the stall's
+                        // recovery. Through an engine, the engine forgets.
+                        if let Some(kept) = &self.kept_player {
+                            kept.forget_stall_recovery();
+                        }
                     }
                     match &self.engine {
                         // Until the new session picks the song up, it has
@@ -4776,9 +4812,11 @@ impl Worker {
 
     /// The Connect song stalled and is held where it stopped. Its session is
     /// ended, and the reconnect picks the song up on a new one where it
-    /// stopped; a song that stalled before a reconnect's pickup waits for
-    /// that pickup instead. Three recoveries heard in ten minutes are the
-    /// limit: the next stall lets the song go, paused.
+    /// stopped; a song that stalled with a reconnect's pickup on its way
+    /// waits for that pickup instead. Three recoveries heard, or five
+    /// reconnects, in ten minutes are the limit: the next stall pauses the
+    /// song where it stopped, and its session is ended all the same, so
+    /// the reconnect picks it up paused on a fresh one.
     fn on_playback_stalled(&mut self) {
         // Reconnecting already: the pickup reloads the held song.
         let Some(engine) = self.engine.clone() else {
@@ -4788,37 +4826,59 @@ impl Worker {
             // Let go meanwhile: something else was loaded.
             return;
         }
-        let pickup_pending = engine.carrying() || self.resume_verify.is_some();
-        match stall_reaction(pickup_pending, &mut self.stall_recoveries, Instant::now()) {
+        let pickup_pending = pickup_in_flight(
+            engine.carrying(),
+            self.resume_verify.is_some(),
+            self.hybrid.owned,
+        );
+        match stall_reaction(
+            pickup_pending,
+            &mut self.stall_recoveries,
+            &mut self.stall_attempts,
+            Instant::now(),
+        ) {
             StallReaction::WaitForPickup => {
                 log::info!("local playback stalled before its pickup; waiting for the pickup");
             }
             StallReaction::GiveUp => {
                 log::warn!(
-                    "local playback stalled again after {STALL_RECOVERY_LIMIT} recoveries in ten minutes; pausing it"
+                    "local playback keeps stalling ({} recoveries, {} reconnects in ten minutes); pausing it",
+                    self.stall_recoveries.len(),
+                    self.stall_attempts.len()
                 );
                 engine.give_up_stall();
+                self.watch_stalled_session(&engine);
                 self.emit(Event::Error(
                     "Spotify playback keeps stalling. Check the connection, then press play to try again."
                         .into(),
                 ));
             }
             StallReaction::Reconnect => {
-                log::info!("local playback stalled; picking it up on a new session");
+                log::info!(
+                    "local playback stalled; picking it up on a new session ({} of {STALL_ATTEMPT_LIMIT} in ten minutes)",
+                    self.stall_attempts.len()
+                );
                 engine.end_stalled_session();
-                self.stalled_engine = Some(Arc::downgrade(&engine));
-                let commands = self.commands.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(STALL_SESSION_CHECK).await;
-                    let _ = commands.send(Command::StalledSessionCheck);
-                });
+                self.watch_stalled_session(&engine);
             }
         }
     }
 
+    /// Looks again in [`STALL_SESSION_CHECK`] whether the stalled session
+    /// of `engine` has ended.
+    fn watch_stalled_session(&mut self, engine: &Arc<Engine>) {
+        self.stalled_engine = Some(Arc::downgrade(engine));
+        let commands = self.commands.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(STALL_SESSION_CHECK).await;
+            let _ = commands.send(Command::StalledSessionCheck);
+        });
+    }
+
     /// The stalled session has had its time to end. One that has not, its
     /// socket hung, is given up and its engine replaced, keeping the player
-    /// with the song held for the pickup.
+    /// with the song held for the pickup. It is given up only when a
+    /// replacement can start now; until then it is looked at again.
     fn check_stalled_session(&mut self) {
         let Some(stalled) = self
             .stalled_engine
@@ -4833,6 +4893,17 @@ impl Worker {
             .is_some_and(|engine| Arc::ptr_eq(engine, &stalled))
         {
             // Ended, and the reconnect already took it.
+            return;
+        }
+        if !self.signed_in {
+            // Signing out takes the engine down.
+            return;
+        }
+        if self.engine_busy {
+            // A connection is in flight: nothing could replace the engine
+            // now, so it is not given up yet.
+            log::info!("the stalled session has not ended; a connection is in flight, so waiting");
+            self.watch_stalled_session(&stalled);
             return;
         }
         log::warn!(
@@ -5485,16 +5556,30 @@ impl Worker {
         let Some((spec, attempts)) = self.resume_verify.take() else {
             return;
         };
-        let Some(engine) = &self.engine else {
+        let Some(engine) = self.engine.clone() else {
             return;
         };
-        if engine.interrupted().is_some() && !engine.carrying() {
+        let stalled = engine.stalled();
+        if pickup_took(stalled, engine.carrying(), || {
+            engine.interrupted().is_some()
+        }) {
             // Playback resumed or another track started. A song the player
-            // carried through the reconnect still needs picking up.
+            // carried through the reconnect still needs picking up, and so
+            // does one that stalled before its pickup sounded.
+            return;
+        }
+        if stalled && engine.session_down() {
+            // The stall is ending this session: the reconnect picks the
+            // song up on the next one.
             return;
         }
         if attempts >= 3 {
             log::warn!("gave up picking playback up again after {attempts} tries");
+            if stalled {
+                // Nothing reloads the held song now: the stall is handled
+                // as one with no pickup on its way.
+                self.on_playback_stalled();
+            }
             return;
         }
         log::info!(
@@ -11211,55 +11296,148 @@ mod tests {
 
     /// #999: each stall reconnects while fewer than three recoveries were
     /// heard in ten minutes. A recovery counts once the song sounds again,
-    /// so stalls whose pickups never sounded do not use the budget up.
+    /// so a stall whose pickup never sounded uses none of that budget; it
+    /// is one of the five attempts instead.
     #[test]
     fn stalled_playback_reconnects_three_times_in_ten_minutes() {
         let start = Instant::now();
         let mut recoveries = Vec::new();
-        for i in 0..10u64 {
+        let mut attempts = Vec::new();
+        for i in 0..STALL_ATTEMPT_LIMIT - STALL_RECOVERY_LIMIT {
             assert_eq!(
-                stall_reaction(false, &mut recoveries, start + Duration::from_secs(i * 10)),
+                stall_reaction(
+                    false,
+                    &mut recoveries,
+                    &mut attempts,
+                    start + Duration::from_secs(i as u64 * 10)
+                ),
                 StallReaction::Reconnect,
-                "a stall nothing was heard after counts for nothing"
+                "a stall nothing was heard after uses no recovery"
             );
         }
+        assert!(recoveries.is_empty());
         for i in 0..STALL_RECOVERY_LIMIT {
             let at = start + Duration::from_secs(120 + 60 * i as u64);
             assert_eq!(
-                stall_reaction(false, &mut recoveries, at),
+                stall_reaction(false, &mut recoveries, &mut attempts, at),
                 StallReaction::Reconnect,
                 "stall {i} is picked up"
             );
             // Its pickup sounds.
             recoveries.push(at + Duration::from_secs(5));
         }
+        assert_eq!(attempts.len(), STALL_ATTEMPT_LIMIT);
         assert_eq!(
-            stall_reaction(false, &mut recoveries, start + Duration::from_secs(400)),
-            StallReaction::GiveUp
+            stall_reaction(
+                false,
+                &mut recoveries,
+                &mut Vec::new(),
+                start + Duration::from_secs(400)
+            ),
+            StallReaction::GiveUp,
+            "three heard recoveries are the limit on their own"
         );
         // Ten minutes after the first recovery, one more may follow.
         let later = recoveries[0] + STALL_RECOVERY_WINDOW + Duration::from_secs(1);
         assert_eq!(
-            stall_reaction(false, &mut recoveries, later),
+            stall_reaction(false, &mut recoveries, &mut Vec::new(), later),
             StallReaction::Reconnect
         );
         assert_eq!(recoveries.len(), STALL_RECOVERY_LIMIT - 1);
     }
 
+    /// A pickup that never sounds, a CDN that stays broken or a silent
+    /// loop, is never a recovery, so the recovery limit alone would let it
+    /// reconnect every ten seconds forever. Five reconnects in ten minutes
+    /// stop it. The attempts are kept apart from the session drops, which
+    /// a connected engine clears.
+    #[test]
+    fn unheard_stalls_stop_reconnecting_at_the_attempt_limit() {
+        let start = Instant::now();
+        let mut recoveries = Vec::new();
+        let mut attempts = Vec::new();
+        for i in 0..STALL_ATTEMPT_LIMIT {
+            assert_eq!(
+                stall_reaction(
+                    false,
+                    &mut recoveries,
+                    &mut attempts,
+                    start + Duration::from_secs(i as u64 * 10)
+                ),
+                StallReaction::Reconnect,
+                "attempt {i} reconnects"
+            );
+        }
+        let stalled_again = start + Duration::from_secs(STALL_ATTEMPT_LIMIT as u64 * 10);
+        assert_eq!(
+            stall_reaction(false, &mut recoveries, &mut attempts, stalled_again),
+            StallReaction::GiveUp
+        );
+        assert!(recoveries.is_empty(), "nothing was ever heard");
+        assert_eq!(
+            attempts.len(),
+            STALL_ATTEMPT_LIMIT,
+            "giving up is no attempt"
+        );
+
+        // Ten minutes after the first attempt, one more may follow.
+        let later = attempts[0] + STALL_RECOVERY_WINDOW + Duration::from_secs(1);
+        assert_eq!(
+            stall_reaction(false, &mut recoveries, &mut attempts, later),
+            StallReaction::Reconnect
+        );
+        assert_eq!(attempts.len(), STALL_ATTEMPT_LIMIT);
+    }
+
+    /// A stall that fires while a reconnect's resume is being verified, on
+    /// an engine that already sent its pickup, has no pickup on the way: it
+    /// reconnects instead of waiting forever, and the verification takes a
+    /// held song for not picked up, so it never stops at a song left
+    /// loading.
+    #[test]
+    fn a_stall_during_resume_verification_is_not_left_waiting() {
+        // The resume was sent: the engine carries nothing any longer.
+        assert!(!pickup_in_flight(false, true, false));
+        let now = Instant::now();
+        assert_eq!(
+            stall_reaction(
+                pickup_in_flight(false, true, false),
+                &mut Vec::new(),
+                &mut Vec::new(),
+                now
+            ),
+            StallReaction::Reconnect
+        );
+        // Still carried, the resume about to be sent reloads it.
+        assert!(pickup_in_flight(true, true, false));
+        // So does the hybrid queue's reload when the engine is ready.
+        assert!(pickup_in_flight(true, false, true));
+        // Carried with nothing to load it, nothing would pick it up.
+        assert!(!pickup_in_flight(true, false, false));
+
+        // The stalled song has a song to show, yet it was not picked up.
+        assert!(!pickup_took(true, false, || true));
+        assert!(!pickup_took(false, true, || true));
+        assert!(!pickup_took(false, false, || false));
+        assert!(pickup_took(false, false, || true));
+    }
+
     /// A song that stalls before a reconnect's pickup (carried by the new
-    /// engine, or with the pickup still being verified) is reloaded by that
+    /// engine, with the resume about to reload it) is reloaded by that
     /// pickup: the stall waits for it and uses none of the budget.
     #[test]
     fn a_stall_during_a_reconnect_waits_for_its_pickup() {
         let now = Instant::now();
         let mut exhausted = vec![now; STALL_RECOVERY_LIMIT];
+        let mut attempts = vec![now; STALL_ATTEMPT_LIMIT];
         assert_eq!(
-            stall_reaction(true, &mut exhausted, now),
+            stall_reaction(true, &mut exhausted, &mut attempts, now),
             StallReaction::WaitForPickup
         );
         assert_eq!(exhausted.len(), STALL_RECOVERY_LIMIT);
+        assert_eq!(attempts.len(), STALL_ATTEMPT_LIMIT);
         assert_eq!(
-            stall_reaction(true, &mut Vec::new(), now),
+            stall_reaction(true, &mut Vec::new(), &mut Vec::new(), now),
             StallReaction::WaitForPickup
         );
 
@@ -11274,6 +11452,7 @@ mod tests {
         assert!(worker.engine.is_none());
         assert!(worker.stalled_engine.is_none());
         assert!(worker.stall_recoveries.is_empty());
+        assert!(worker.stall_attempts.is_empty());
         assert!(
             !events
                 .try_iter()
