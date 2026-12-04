@@ -1,9 +1,9 @@
 // A local stand-in for the group service, for the phone browser tests.
 //
-// It serves `assets/web` with the same headers as `src/web.ts` and answers the
-// JSON the app asks for. Nothing here reaches the network: the "computer" that
-// normally answers `/api/live/remote/*` imitates a paused Encore, so the app
-// boots straight into a signed-in, connected state.
+// It serves `assets/web` through `src/web.ts` itself, as production does, and
+// answers the JSON the app asks for. Nothing here reaches the network: the
+// "computer" that normally answers `/api/live/remote/*` imitates a paused
+// Encore, so the app boots straight into a signed-in, connected state.
 //
 // The tests drive it in-process (the Playwright fixtures own one per test):
 //   server.failNext('search', { status: 500, error: 'Search is down.' });
@@ -12,14 +12,8 @@
 //   server.dropEventStream(1); server.endEventStreams();
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
-import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { webAnswer } from '../../src/web.js';
 import { TestSocket } from './websocket.js';
-
-const here = dirname(fileURLToPath(import.meta.url));
-const WEB = join(here, '..', '..', 'assets', 'web');
 
 // ---------------------------------------------------------------- the app's songs
 export interface Song {
@@ -184,64 +178,23 @@ const EDGE_MIXED_ROWS = SONGS.slice(0, 60).map((song, index) => ({
   ...(index === 0 ? { upload: 'edgeupload01' } : {}),
 }));
 
-// ---------------------------------------------------------------- the page's headers
-// Copied from src/web.ts (HEADERS). Keep the two in step: the page is only meant
-// to load itself, Spotify's own sign-in and API, the edge, and images from
-// wherever art is. The local mock edge is this server, on 127.0.0.1.
-const HEADERS: Record<string, string> = {
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' https: data:; media-src https: http://127.0.0.1:*; font-src 'self'; connect-src 'self' https://accounts.spotify.com https://api.spotify.com https://lrclib.net https://edge.encore.senni.dev wss://edge.encore.senni.dev http://127.0.0.1:* ws://127.0.0.1:*; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
-  'X-Content-Type-Options': 'nosniff',
-  'Referrer-Policy': 'no-referrer',
+// ---------------------------------------------------------------- the page's policy
+// The page, its modules, manifest and worker come from src/web.ts unchanged.
+// Only its Content-Security-Policy widens here: the local mock edge is this
+// server, on 127.0.0.1, where production's edge is https://edge.encore.senni.dev.
+const LOCAL_EDGE: Record<string, string> = {
+  'media-src': 'http://127.0.0.1:*',
+  'connect-src': 'http://127.0.0.1:* ws://127.0.0.1:*',
 };
 
-const CONTENT: Record<string, string> = {
-  '/app.js': 'text/javascript; charset=utf-8',
-  '/app.css': 'text/css; charset=utf-8',
-  '/manifest.webmanifest': 'application/manifest+json',
-  '/icon.svg': 'image/svg+xml',
-  '/icon-180.png': 'image/png',
-  '/icon-192.png': 'image/png',
-  '/icon-512.png': 'image/png',
-};
-
-// The same shell caching as src/web.ts: versioned asset URLs may be kept for
-// good, while the page and manifest revalidate on every open. The app and its
-// modules share one build version, stamped into each relative import.
-const hashOf = (body: Buffer | string): string => createHash('sha256').update(body).digest('hex').slice(0, 12);
-const bytesOf = (name: string): Buffer => readFileSync(join(WEB, name));
-const JS_FILES = readdirSync(join(WEB, 'js'), { recursive: true, encoding: 'utf8' })
-  .filter(name => name.endsWith('.js'))
-  .map(name => name.replaceAll('\\', '/'))
-  .sort()
-  .map(name => `js/${name}`);
-const MODULES = new Set(JS_FILES);
-let build: string | null = null;
-const buildVersion = (): string => (build ??= hashOf([bytesOf('app.js'), ...JS_FILES.map(name => bytesOf(name))].map(body => body.toString('utf8')).join('\n')));
-const versionOf = (path: string): string => (path === '/app.js' || MODULES.has(path.slice(1)) ? buildVersion() : hashOf(bytesOf(path.slice(1))));
-const asset = (path: string): string => {
-  if (path === '/manifest.webmanifest') return `${path}?v=${hashOf(bytesOf('manifest.webmanifest'))}`;
-  return `${path}?v=${versionOf(path)}`;
-};
-const MODULE_IMPORT = /(\bfrom\s*|\bimport\s*)(['"])(\.{1,2}\/[^'"]+?\.js)\2/g;
-const scriptBody = (name: string): Buffer => Buffer.from(bytesOf(name).toString('utf8').replace(MODULE_IMPORT,
-  (_match: string, lead: string, quote: string, specifier: string) => `${lead}${quote}${specifier}?v=${buildVersion()}${quote}`));
-const bodyFor = (name: string): Buffer => (name === 'app.js' || MODULES.has(name) ? scriptBody(name) : bytesOf(name));
-function versionedIndex(): Buffer {
-  const source = readFileSync(join(WEB, 'index.html'), 'utf8');
-  return Buffer.from(source
-    .replaceAll('href="/app.css"', `href="${asset('/app.css')}"`)
-    .replaceAll('src="/app.js"', `src="${asset('/app.js')}"`)
-    .replaceAll('href="/manifest.webmanifest"', `href="${asset('/manifest.webmanifest')}"`)
-    .replaceAll('href="/icon.svg"', `href="${asset('/icon.svg')}"`)
-    .replaceAll('href="/icon-180.png"', `href="${asset('/icon-180.png')}"`));
-}
-const shellUrls = (): string[] => ['/', asset('/app.css'), asset('/app.js'), ...JS_FILES.map(name => asset(`/${name}`)),
-  asset('/manifest.webmanifest'), asset('/icon.svg'), asset('/icon-180.png'), asset('/icon-192.png'), asset('/icon-512.png')];
-function serviceWorker(): Buffer {
-  const urls = shellUrls();
-  return Buffer.from(readFileSync(join(WEB, 'sw.js'), 'utf8')
-    .replace('__VERSION__', hashOf(urls.join('\n') + versionedIndex().toString()))
-    .replace('__SHELL__', JSON.stringify(urls)));
+function withLocalEdge(policy: string): string {
+  const directives = policy.split(';').map(directive => directive.trim()).filter(Boolean);
+  for (const [name, sources] of Object.entries(LOCAL_EDGE)) {
+    const index = directives.findIndex(directive => directive.split(' ')[0] === name);
+    if (index < 0) throw new Error(`The page's policy has no ${name} for the local edge.`);
+    directives[index] += ` ${sources}`;
+  }
+  return directives.join('; ');
 }
 
 export interface Failure {
@@ -572,7 +525,7 @@ export class PhoneServer {
       await this.handleApi(request, response, url);
       return;
     }
-    this.serveStatic(request, response, url);
+    this.serveStatic(request, response);
   }
 
   // ------------------------------------------------------------ the mock edge's socket
@@ -790,34 +743,15 @@ export class PhoneServer {
     return this.edgeError(response, 404, 'not_found');
   }
 
-  private serveStatic(request: IncomingMessage, response: ServerResponse, url: URL): void {
-    const pathname = url.pathname;
-    const name = pathname.slice(1);
-    const worker = pathname === '/sw.js';
-    const script = name === 'app.js' || MODULES.has(name);
-    const type = worker || script ? 'text/javascript; charset=utf-8'
-      : CONTENT[pathname] ?? (/^\/icon-\d+\.png$/.test(pathname) ? 'image/png' : 'text/html; charset=utf-8');
-    const body = worker ? serviceWorker()
-      : script ? bodyFor(name)
-      : CONTENT[pathname] || /^\/icon-\d+\.png$/.test(pathname) ? bytesOf(name) : versionedIndex();
-    const immutable = !worker && pathname !== '/manifest.webmanifest'
-      && !type.startsWith('text/html')
-      && url.searchParams.get('v') === (script ? buildVersion() : hashOf(body));
-    const etag = `"${hashOf(body)}"`;
-    const headers = {
-      ...HEADERS,
-      'Content-Type': type,
-      'Cache-Control': immutable ? 'public, max-age=31536000, immutable' : 'no-cache',
-      ETag: etag,
-    };
-    if (request.headers['if-none-match'] === etag) {
-      response.writeHead(304, headers);
-      response.end();
-      return;
-    }
-    response.writeHead(200, { ...headers, 'Content-Length': body.length });
-    if (request.method === 'HEAD') { response.end(); return; }
-    response.end(body);
+  private serveStatic(request: IncomingMessage, response: ServerResponse): void {
+    const method = request.method ?? 'GET';
+    const answer = webAnswer(method, request.url ?? '/', request.headers['if-none-match']);
+    if (!answer) throw new Error(`src/web.ts left ${request.url} to the API.`);
+    const headers = { ...answer.headers };
+    const policy = headers['Content-Security-Policy'];
+    if (policy) headers['Content-Security-Policy'] = withLocalEdge(policy);
+    response.writeHead(answer.status, headers);
+    response.end(method === 'HEAD' ? undefined : answer.body);
   }
 
   private authorized(request: IncomingMessage): boolean {

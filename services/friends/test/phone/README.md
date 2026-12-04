@@ -18,8 +18,10 @@ this. On a fresh checkout, install the browsers once with
 - `playwright.config.ts` — three phone projects: iPhone 13 and iPhone SE on
   WebKit, Pixel 7 on Chromium. Service workers stay blocked for most tests;
   `shell.spec.ts` allows them for its own file.
-- `server.ts` — one local mock service per test. It serves `assets/web` with the
-  same headers, versioned asset URLs and generated `sw.js` as `src/web.ts` and answers `/api/*`: account, posts, members,
+- `server.ts` — one local mock service per test. It serves `assets/web` through
+  production's own `webAnswer` from `src/web.ts`, widening only its
+  Content-Security-Policy to let the page reach the mock edge on `127.0.0.1`,
+  and answers `/api/*`: account, posts, members,
   playlists, live presence, and the `/api/live/remote/*` pair (state, send,
   reply, phone, events as server-sent events) that a computer would normally
   answer. The seed has a 200-song mixed playlist plus home sections, liked
