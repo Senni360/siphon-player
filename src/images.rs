@@ -3,9 +3,9 @@
 //! itself (see [`crate::local_tags`]).
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use egui::load::{
     Bytes, BytesLoadResult, BytesLoader, BytesPoll, ImageLoadResult, ImageLoader, ImagePoll,
@@ -175,6 +175,17 @@ impl ArtLoader {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains(url)
+    }
+
+    /// How many local files have been found to hold no cover. Files are
+    /// only ever added, so a change in the count means some cover that
+    /// was offered is now known to be missing.
+    pub fn coverless_count(&self) -> usize {
+        self.inner
+            .coverless
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     /// Whether artwork has finished loading from disk or the network.
@@ -371,6 +382,53 @@ impl ArtLoader {
         }
         Ok(removed)
     }
+
+    /// Deletes the artwork written longest ago until the disk cache holds
+    /// at most `max_bytes`, and answers how many bytes that freed. A cache
+    /// already within the limit is left alone. A file that will not go is
+    /// skipped and still counts, so the next oldest goes in its place, and
+    /// folders are left as they are. It waits for the disk, so it never
+    /// runs on the UI thread.
+    pub fn prune_disk_cache(&self, max_bytes: u64) -> std::io::Result<u64> {
+        prune_dir(&self.inner.cache_dir, max_bytes)
+    }
+}
+
+/// [`ArtLoader::prune_disk_cache`] for the files directly in `dir`: oldest
+/// written first, and by name among files written at the same moment.
+fn prune_dir(dir: &Path, max_bytes: u64) -> std::io::Result<u64> {
+    let mut files = Vec::new();
+    let mut total: u64 = 0;
+    for entry in std::fs::read_dir(dir)? {
+        // A file that vanishes or cannot be read mid-scan is not ours to count.
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        total = total.saturating_add(metadata.len());
+        files.push((modified, entry.file_name(), metadata.len()));
+    }
+    if total <= max_bytes {
+        return Ok(0);
+    }
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut freed: u64 = 0;
+    for (_, name, len) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(dir.join(&name)).is_ok() {
+            total = total.saturating_sub(len);
+            freed = freed.saturating_add(len);
+        }
+    }
+    Ok(freed)
 }
 
 /// Takes out of `textures` the copies of a cover last painted more than
@@ -1843,8 +1901,10 @@ mod tests {
         let bare = dir.join("bare.mp3");
         std::fs::write(&bare, mp3_with(&[])).unwrap();
         let bare_url = crate::local_tags::art_url(&bare);
+        assert_eq!(loader.coverless_count(), 0);
         assert!(runtime.block_on(loader.fetch(&bare_url)).is_err());
         assert!(loader.is_coverless(&bare_url));
+        assert_eq!(loader.coverless_count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2762,6 +2822,89 @@ mod tests {
         }
         loader.forget_all();
         assert!(loader.inner.entries.lock().expect("lock").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Writes `bytes` bytes of artwork named `name` into `dir`, last
+    /// written at `modified`.
+    fn cached_artwork(dir: &Path, name: &str, bytes: usize, modified: SystemTime) {
+        let path = dir.join(name);
+        std::fs::write(&path, vec![7u8; bytes]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A cache within its limit, or exactly at it, keeps every file.
+    #[test]
+    fn pruning_a_cache_within_its_limit_deletes_nothing() {
+        let dir = crate::test_dirs::temp_dir()
+            .join(format!("spotifast-prune-within-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runtime = artwork_test_runtime();
+        let loader = artwork_test_loader(&runtime, dir.clone());
+        let now = SystemTime::now();
+        cached_artwork(&dir, "a", 100, now - Duration::from_secs(300));
+        cached_artwork(&dir, "b", 100, now - Duration::from_secs(200));
+        cached_artwork(&dir, "c", 100, now);
+
+        assert_eq!(loader.prune_disk_cache(1_000).unwrap(), 0);
+        assert_eq!(loader.prune_disk_cache(300).unwrap(), 0);
+        assert_eq!(names_in(&dir), ["a", "b", "c"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Over its limit, the cache lets go of the artwork written longest
+    /// ago, by name among files written together, until it fits, and
+    /// keeps the newer artwork and any folder.
+    #[test]
+    fn pruning_a_full_cache_deletes_the_oldest_artwork_first() {
+        let dir = crate::test_dirs::temp_dir()
+            .join(format!("spotifast-prune-over-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let runtime = artwork_test_runtime();
+        let loader = artwork_test_loader(&runtime, dir.clone());
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(400);
+        // Written at the same moment: the name decides.
+        cached_artwork(&dir, "tied-b", 200, old);
+        cached_artwork(&dir, "tied-a", 200, old);
+        cached_artwork(&dir, "middle", 300, now - Duration::from_secs(200));
+        cached_artwork(&dir, "new", 200, now - Duration::from_secs(100));
+        cached_artwork(&dir, "newest", 100, now);
+        // A folder neither counts nor goes.
+        let folder = dir.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        cached_artwork(&folder, "inside", 5_000, old - Duration::from_secs(1_000));
+
+        // 1000 bytes of files: dropping "tied-a" alone brings it to 800.
+        assert_eq!(loader.prune_disk_cache(800).unwrap(), 200);
+        assert_eq!(
+            names_in(&dir),
+            ["folder", "middle", "new", "newest", "tied-b"]
+        );
+        assert_eq!(names_in(&folder), ["inside"]);
+
+        // "tied-b" and then "middle" go, leaving 300, and the newer two stay.
+        assert_eq!(loader.prune_disk_cache(300).unwrap(), 500);
+        assert_eq!(names_in(&dir), ["folder", "new", "newest"]);
+
+        // Nothing fits: every file goes, the folder stays.
+        assert_eq!(loader.prune_disk_cache(0).unwrap(), 300);
+        assert_eq!(names_in(&dir), ["folder"]);
+        assert_eq!(names_in(&folder), ["inside"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
