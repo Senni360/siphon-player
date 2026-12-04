@@ -1,6 +1,7 @@
 //! Optional, user-installed Spotify Soloist. Siphon owns only the child it
 //! started, and keeps its files and credentials separate from librespot.
 pub mod install;
+mod owned;
 mod protocol;
 use crate::{
     credentials::{Grant, Lease},
@@ -175,6 +176,7 @@ async fn run(args: Run, mut stopped: watch::Receiver<bool>) -> Result<()> {
     );
     notify(Update::Status(Status::Starting));
     let prepare = async {
+        let fresh_key = key.is_some();
         let key = match key {
             Some(value) => {
                 let key = Key {
@@ -220,38 +222,33 @@ async fn run(args: Run, mut stopped: watch::Receiver<bool>) -> Result<()> {
             Sha256::digest(format!("{instance}:{}", data.to_string_lossy()).as_bytes())
         );
         let name = format!("Siphon Soloist ({})", &suffix[..8]);
-        let build = if let Some(build) = install::saved(&root, "pending.json").await {
-            build
-        } else if let Some(build) = install::saved(&root, "current.json").await {
-            build
-        } else {
-            install::download(&root, &http, &|received, total| {
-                notify(Update::Status(Status::Downloading { received, total }))
-            })
-            .await?
-        };
-        Ok::<_, anyhow::Error>(Some((key, root, data, name, build)))
+        let mut trial = install::Trial::load(&root).await;
+        if fresh_key {
+            trial.forgive();
+            remember_trial(&root, &trial).await;
+        }
+        let progress =
+            |received, total| notify(Update::Status(Status::Downloading { received, total }));
+        let build = choose(&root, &http, &progress, &trial).await?;
+        Ok::<_, anyhow::Error>(Some((key, root, data, name, build, trial)))
     };
     let prepared = tokio::select! {
         _ = stopped.changed() => return Ok(()),
         result = prepare => result?,
     };
-    let Some((key, root, data, name, mut build)) = prepared else {
+    let Some((key, root, data, name, mut build, mut trial)) = prepared else {
         return Ok(());
     };
-    let mut keep = vec![build.digest.clone()];
-    if let Some(previous) = install::saved(&root, "current.json").await {
-        keep.push(previous.digest);
-    }
-    let _ = install::collect(&root, &keep).await;
+    let _ = install::collect(&root, &build.digest).await;
     let mut expired_retries = 0;
     let mut restarts = 0;
     loop {
         if *stopped.borrow() {
             return Ok(());
         }
-        let previous = install::saved(&root, "current.json").await;
+        let current = install::saved(&root, "current.json").await;
         let started = Instant::now();
+        let mut health = Health::default();
         let outcome = process(
             Player {
                 root: &root,
@@ -262,30 +259,49 @@ async fn run(args: Run, mut stopped: watch::Receiver<bool>) -> Result<()> {
                 http: &http,
                 notify: &notify,
                 client: &client,
+                trial: &mut trial,
             },
             stopped.clone(),
+            &mut health,
         )
         .await;
         let outcome = match outcome {
             Ok(outcome) => outcome,
-            Err(_)
-                if previous
-                    .as_ref()
-                    .is_some_and(|old| old.digest != build.digest) =>
-            {
-                build = previous.expect("checked previous build");
-                // Restore the pointer before retrying. If the old player also
-                // fails, it must report the error instead of bouncing forever
-                // between two installed builds.
-                install::remember(&root, "current.json", &build).await?;
-                let _ = tokio::fs::remove_file(root.join("pending.json")).await;
-                notify(Update::UpdateFailed);
-                continue;
-            }
-            // It stopped after running for a while, so bring it back rather than
-            // leave the person without a player. One that keeps stopping at
-            // once has a reason to report, such as a bad key.
             Err(error) => {
+                if early(health.code, health.played, started.elapsed()) {
+                    let bad = trial.crashed(&build.digest);
+                    remember_trial(&root, &trial).await;
+                    if bad {
+                        log::warn!(
+                            "Soloist {} keeps crashing here; trying another build",
+                            build.version
+                        );
+                        let progress = |received, total| {
+                            notify(Update::Status(Status::Downloading { received, total }))
+                        };
+                        build = tokio::select! {
+                            _ = stopped.changed() => return Ok(()),
+                            result = choose(&root, &http, &progress, &trial) => result.context(KEEPS_CRASHING)?,
+                        };
+                        restarts = 0;
+                        continue;
+                    }
+                }
+                if let Some(current) =
+                    current.filter(|old| old.digest != build.digest && !trial.is_bad(&old.digest))
+                {
+                    build = current;
+                    // Restore the pointer before retrying. If the old player
+                    // also fails, it must report the error instead of bouncing
+                    // forever between two installed builds.
+                    install::remember(&root, "current.json", &build).await?;
+                    let _ = tokio::fs::remove_file(root.join("pending.json")).await;
+                    notify(Update::UpdateFailed);
+                    continue;
+                }
+                // It stopped after running for a while, so bring it back rather
+                // than leave the person without a player. One that keeps
+                // stopping at once has a reason to report, such as a bad key.
                 if started.elapsed() >= HEALTHY_RUN {
                     restarts = 0;
                 }
@@ -313,12 +329,71 @@ async fn run(args: Run, mut stopped: watch::Receiver<bool>) -> Result<()> {
                     _ = stopped.changed() => return Ok(()),
                     result = install::download(&root, &http, &progress) => result?,
                 };
+                ensure!(!trial.is_bad(&build.digest), KEEPS_CRASHING);
             }
             Outcome::Expired => bail!(
                 "Spotify's current Soloist build has expired. Try again when Spotify publishes its replacement."
             ),
         }
     }
+}
+
+const KEEPS_CRASHING: &str = "Soloist keeps crashing on this computer. Use the built-in player until Spotify publishes a new build.";
+
+/// The build to start: the newest installed one that has not crashed its way
+/// onto the bad list, else what Spotify publishes now unless that has too.
+async fn choose(
+    root: &std::path::Path,
+    http: &Http,
+    progress: &(dyn Fn(u64, u64) + Send + Sync),
+    trial: &install::Trial,
+) -> Result<install::Build> {
+    if let Some(build) = install::installed(root, trial).await {
+        return Ok(build);
+    }
+    let build = install::download(root, http, progress).await?;
+    ensure!(!trial.is_bad(&build.digest), KEEPS_CRASHING);
+    Ok(build)
+}
+
+/// The trial only steers which build starts, so failing to save it never
+/// stops the player.
+async fn remember_trial(root: &std::path::Path, trial: &install::Trial) {
+    if let Err(error) = trial.save(root).await {
+        log::warn!("Could not save how Soloist builds have fared: {error}");
+    }
+}
+
+/// Whether a run that ended in an error counts against its build: it stopped
+/// on its own or was given up on, before it played anything or ran its trial.
+/// Exit code 0 is a clean stop and 10 an expired build, neither a crash.
+fn early(code: Option<i32>, played: bool, ran: Duration) -> bool {
+    !matches!(code, Some(0 | 10)) && !played && ran < install::TRIAL
+}
+
+/// How Windows reports a process ended by an access violation.
+const ACCESS_VIOLATION: i32 = 0xC000_0005_u32 as i32;
+
+fn stopped_message(code: Option<i32>, ready: bool) -> &'static str {
+    match (code == Some(ACCESS_VIOLATION), ready) {
+        (true, false) => {
+            "Soloist crashed as it started. This build may not run on this computer; Encore will try another."
+        }
+        (true, true) => "Soloist crashed. Retry in Settings to start it again.",
+        (false, false) => {
+            "Soloist stopped before it was ready. Check your key and this computer's audio service, then retry."
+        }
+        (false, true) => "Soloist stopped. Retry in Settings to start it again.",
+    }
+}
+
+/// What one run showed about its build.
+#[derive(Default)]
+struct Health {
+    /// It played a song.
+    played: bool,
+    /// Its own exit code, when it stopped by itself.
+    code: Option<i32>,
 }
 
 enum Outcome {
@@ -335,6 +410,7 @@ struct Player<'a> {
     http: &'a Http,
     notify: &'a Notify,
     client: &'a Client,
+    trial: &'a mut install::Trial,
 }
 struct CancelDownload(tokio::task::AbortHandle);
 impl Drop for CancelDownload {
@@ -342,7 +418,11 @@ impl Drop for CancelDownload {
         self.0.abort();
     }
 }
-async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Result<Outcome> {
+async fn process(
+    player: Player<'_>,
+    mut stopped: watch::Receiver<bool>,
+    health: &mut Health,
+) -> Result<Outcome> {
     let Player {
         root,
         data,
@@ -352,6 +432,7 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
         http,
         notify,
         client,
+        trial,
     } = player;
     for file in ["ws.addr", "ws.port"] {
         let _ = tokio::fs::remove_file(data.join(file)).await;
@@ -383,33 +464,44 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
     command.creation_flags(0x08000000);
     // Soloist currently requires the key in argv. Never log this command or
     // the child's output. See the documented upstream limitation.
-    let mut child = command.spawn().context(
+    let (mut child, bond) = owned::spawn(command).await.context(
         "Soloist could not start. Check that this operating system supports Spotify's build.",
     )?;
+    let trial_ends = tokio::time::Instant::now() + install::TRIAL;
     keep_output(&data.join("soloist-output.log"), &key.value, &mut child).await;
     let mut cancellation = stopped.clone();
     let work = async {
         let port = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 if let Some(exit) = child.try_wait()? {
-                    if exit.code() == Some(10) { return Ok(None); }
-                    bail!("Soloist stopped before it was ready. Check your key and this computer's audio service, then retry.");
+                    health.code = exit.code();
+                    if exit.code() == Some(10) {
+                        return Ok(None);
+                    }
+                    bail!(stopped_message(exit.code(), false));
                 }
                 if let Ok(text) = tokio::fs::read_to_string(data.join("ws.port")).await
-                    && let Ok(port) = text.trim().parse::<u16>() && port != 0 {
+                    && let Ok(port) = text.trim().parse::<u16>()
+                    && port != 0
+                {
                     let address = tokio::fs::read_to_string(data.join("ws.addr")).await?;
-                    ensure!(address.trim() == "127.0.0.1", "Soloist did not bind its API to this computer");
+                    ensure!(
+                        address.trim() == "127.0.0.1",
+                        "Soloist did not bind its API to this computer"
+                    );
                     break Ok(Some(port));
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
-        }).await.context("Soloist took too long to start. Retry after checking the audio service.")??;
+        })
+        .await
+        .context("Soloist took too long to start. Retry after checking the audio service.")??;
         let Some(port) = port else {
             return Ok(Outcome::Expired);
         };
         let mut socket =
             tokio::time::timeout(Duration::from_secs(5), protocol::connect(port)).await??;
-        install::remember(root, "current.json", build).await?;
+        install::promote(root, build, trial).await?;
         let _ = tokio::fs::remove_file(root.join("pending.json")).await;
         client.listening(Some(port));
         notify(Update::Status(Status::Pairing {
@@ -431,13 +523,19 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
         let mut pending_change = false;
         let mut pending_queue = false;
         let mut last_reconnect = None;
+        let mut proven = false;
         loop {
             let mut reconnected = false;
             tokio::select! {
                 _ = stopped.changed() => return Ok(Outcome::Stopped),
                 exit = child.wait() => {
-                    if exit?.code() == Some(10) { return Ok(Outcome::Expired); }
-                    bail!("Soloist stopped. Retry in Settings to start it again.");
+                    health.code = exit?.code();
+                    if health.code == Some(10) { return Ok(Outcome::Expired); }
+                    bail!(stopped_message(health.code, true));
+                }
+                _ = tokio::time::sleep_until(trial_ends), if !proven => {
+                    proven = true;
+                    prove(root, trial, &build.digest).await;
                 }
                 _ = changes.tick(), if pending_change => {
                     changed = Instant::now();
@@ -463,7 +561,7 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                         match result {
                             Ok(mut next) => {
                                 next.checked = checked;
-                                if next.digest != build.digest && next.built > build.built {
+                                if next.digest != build.digest && next.built > build.built && !trial.is_bad(&next.digest) {
                                     install::remember(root, "pending.json", &next).await?;
                                     notify(Update::UpdateReady(next.version.clone()));
                                     pending = Some(next);
@@ -497,6 +595,10 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
                     if matches!(kind, "playback_state" | "playback_changed") {
                         if message["status"] == "idle" { player_idle = true; }
                         else if matches!(message["status"].as_str(), Some("playing" | "buffering" | "paused")) { player_idle = false; }
+                        if message["status"] == "playing" && !health.played {
+                            health.played = true;
+                            if !proven { proven = true; prove(root, trial, &build.digest).await; }
+                        }
                     }
                     idle = !active || player_idle;
                     if matches!(kind, "track_changed" | "playback_changed" | "device_changed" | "context_changed" | "options_changed" | "queue_changed" | "position_sync" | "volume_changed") {
@@ -533,7 +635,16 @@ async fn process(player: Player<'_>, mut stopped: watch::Receiver<bool>) -> Resu
     // Always reap our own child before another launch or sign-out cleanup.
     let _ = child.kill().await;
     let _ = child.wait().await;
+    bond.release();
     result
+}
+
+/// Records that a build works here, so a later crash gets a proven build's
+/// extra chance and the build it replaced stays as the fallback.
+async fn prove(root: &std::path::Path, trial: &mut install::Trial, digest: &str) {
+    if trial.proved(digest) {
+        remember_trial(root, trial).await;
+    }
 }
 
 /// A connection dropped again this soon waits this long before the next try.
@@ -615,12 +726,7 @@ fn reclaim(builds: &std::path::Path, data: &std::path::Path) {
     log::info!("Stopped a Soloist left running by an earlier run");
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
-        system.refresh_processes_specifics(
-            ProcessesToUpdate::Some(&[pid]),
-            true,
-            ProcessRefreshKind::nothing(),
-        );
-        if system.process(pid).is_none() || Instant::now() >= deadline {
+        if owned::exited(&mut system, pid) || Instant::now() >= deadline {
             return;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -653,6 +759,24 @@ mod tests {
             }
             .valid()
         );
+    }
+    #[test]
+    fn a_crash_before_ready_counts_as_early() {
+        let moment = Duration::from_secs(1);
+        // Windows reports an access violation as this negative code.
+        assert_eq!(ACCESS_VIOLATION, -1_073_741_819);
+        assert!(early(Some(ACCESS_VIOLATION), false, moment));
+        assert!(early(Some(1), false, moment));
+        // Killed after timing out or losing its API.
+        assert!(early(None, false, moment));
+        // A clean stop or an expired build is not the build's fault.
+        assert!(!early(Some(0), false, moment));
+        assert!(!early(Some(10), false, moment));
+        // Neither is a stop after it played or outlasted its trial.
+        assert!(!early(Some(ACCESS_VIOLATION), true, moment));
+        assert!(!early(Some(ACCESS_VIOLATION), false, install::TRIAL));
+        assert!(stopped_message(Some(ACCESS_VIOLATION), false).starts_with("Soloist crashed"));
+        assert!(stopped_message(Some(1), false).contains("before it was ready"));
     }
     /// Explicit live smoke test, never run by normal tests or CI. The caller
     /// provides a personal key via a secret manager. No playback is started.

@@ -13,6 +13,18 @@ const CDN: &str = "soloist-builds.spotifycdn.com";
 const ARCHIVE_LIMIT: usize = 80 * 1024 * 1024;
 const EXPANDED_LIMIT: u64 = 160 * 1024 * 1024;
 pub const DAY: u64 = 86_400;
+/// A build that runs this long, or plays a song, has proved it works here.
+pub(super) const TRIAL: Duration = Duration::from_secs(5 * 60);
+/// Early crashes in a row before a build on trial is given up on.
+pub(super) const CRASH_LIMIT: u32 = 2;
+/// A build that has worked here once gets one more chance.
+pub(super) const PROVEN_CRASH_LIMIT: u32 = 3;
+/// Bad builds remembered, oldest forgotten first.
+const BAD_LIMIT: usize = 8;
+const TRIAL_FILE: &str = "trial.json";
+/// The build `current.json` named before it last changed. It stays after the
+/// new build proves itself, so one that breaks later still has a fallback.
+const PREVIOUS: &str = "previous.json";
 
 pub fn artifact(os: &str, arch: &str) -> Option<&'static str> {
     match (os, arch) {
@@ -109,15 +121,132 @@ pub async fn saved(root: &Path, name: &str) -> Option<Build> {
 }
 
 pub async fn remember(root: &Path, name: &str, build: &Build) -> Result<()> {
-    let path = root.join(name);
-    let bytes = serde_json::to_vec(build)?;
+    write_json(root.join(name), build).await
+}
+async fn write_json(path: PathBuf, value: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
     tokio::task::spawn_blocking(move || fastframe_file::write_private(&path, bytes)).await??;
     Ok(())
 }
 
-/// Keep the current build, its pending replacement and any rollback build
-/// selected by the caller. Abandoned staging folders are collected next day.
-pub async fn collect(root: &Path, keep: &[String]) -> Result<()> {
+/// Makes `build` the current one. The build it replaces becomes the previous
+/// one, unless it has crashed its way onto the bad list.
+pub(super) async fn promote(root: &Path, build: &Build, trial: &Trial) -> Result<()> {
+    if let Some(old) = saved(root, "current.json").await
+        && old.digest != build.digest
+        && !trial.is_bad(&old.digest)
+    {
+        remember(root, PREVIOUS, &old).await?;
+    }
+    remember(root, "current.json", build).await
+}
+
+/// The newest installed build that has not crashed its way onto the bad list:
+/// a waiting update, then the current build, then the one before it.
+pub(super) async fn installed(root: &Path, trial: &Trial) -> Option<Build> {
+    for name in ["pending.json", "current.json", PREVIOUS] {
+        if let Some(build) = saved(root, name).await
+            && !trial.is_bad(&build.digest)
+        {
+            return Some(build);
+        }
+    }
+    None
+}
+
+/// How the installed builds have fared on this computer. A build is on trial
+/// until it plays a song or runs for `TRIAL`; one that keeps crashing before
+/// then goes on the bad list and is never started again.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Trial {
+    /// The last build that proved itself.
+    #[serde(default)]
+    pub proven: Option<String>,
+    /// The build whose early crashes `crashes` counts.
+    #[serde(default)]
+    pub crashed: Option<String>,
+    #[serde(default)]
+    pub crashes: u32,
+    #[serde(default)]
+    pub bad: Vec<String>,
+}
+impl Trial {
+    /// A missing or unreadable file is a fresh trial, never an error: it only
+    /// decides which build to try first.
+    pub(super) async fn load(root: &Path) -> Self {
+        tokio::fs::read(root.join(TRIAL_FILE))
+            .await
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+    pub(super) async fn save(&self, root: &Path) -> Result<()> {
+        write_json(root.join(TRIAL_FILE), self).await
+    }
+    pub(super) fn on_trial(&self, digest: &str) -> bool {
+        self.proven.as_deref() != Some(digest)
+    }
+    /// Early crashes in a row that make `digest` a bad build.
+    pub(super) fn limit(&self, digest: &str) -> u32 {
+        if self.on_trial(digest) {
+            CRASH_LIMIT
+        } else {
+            PROVEN_CRASH_LIMIT
+        }
+    }
+    /// Counts an early crash of `digest`. Returns whether that made it bad.
+    pub(super) fn crashed(&mut self, digest: &str) -> bool {
+        if self.crashed.as_deref() != Some(digest) {
+            self.crashed = Some(digest.to_owned());
+            self.crashes = 0;
+        }
+        self.crashes = self.crashes.saturating_add(1);
+        if self.crashes < self.limit(digest) {
+            return false;
+        }
+        if !self.is_bad(digest) {
+            self.bad.push(digest.to_owned());
+            while self.bad.len() > BAD_LIMIT {
+                self.bad.remove(0);
+            }
+        }
+        true
+    }
+    /// Records that `digest` works here. Returns whether anything changed.
+    pub(super) fn proved(&mut self, digest: &str) -> bool {
+        let before = self.clone();
+        self.proven = Some(digest.to_owned());
+        if self.crashed.as_deref() == Some(digest) {
+            self.crashed = None;
+            self.crashes = 0;
+        }
+        *self != before
+    }
+    pub(super) fn is_bad(&self, digest: &str) -> bool {
+        self.bad.iter().any(|bad| bad == digest)
+    }
+    /// A newly entered key gives every build another chance: a wrong key
+    /// also stops Soloist before it is ready, through no fault of the build.
+    pub(super) fn forgive(&mut self) {
+        self.crashed = None;
+        self.crashes = 0;
+        self.bad.clear();
+    }
+}
+
+/// Keeps the build about to run and every build a pointer names. Abandoned
+/// staging folders are collected next day.
+pub async fn collect(root: &Path, running: &str) -> Result<()> {
+    let mut keep = vec![running.to_owned()];
+    for name in ["current.json", "pending.json", PREVIOUS] {
+        // Read without checking the build: an unusable one is no reason to
+        // delete what a pointer names.
+        if let Ok(bytes) = tokio::fs::read(root.join(name)).await
+            && let Ok(build) = serde_json::from_slice::<Build>(&bytes)
+        {
+            keep.push(build.digest);
+        }
+    }
     let mut entries = tokio::fs::read_dir(root).await?;
     while let Some(entry) = entries.next_entry().await? {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -504,6 +633,108 @@ mod tests {
         assert!(saved(&root, "current.json").await.is_some());
         std::fs::write(build.path(&root), b"modified").unwrap();
         assert!(saved(&root, "current.json").await.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    fn digest(n: u8) -> String {
+        format!("{n:064x}")
+    }
+    #[test]
+    fn crashes_count_in_a_row_and_a_proven_build_gets_one_more() {
+        let mut trial = Trial::default();
+        let (a, b, c) = (digest(1), digest(2), digest(3));
+        assert!(trial.on_trial(&a));
+        assert!(!trial.crashed(&a));
+        assert!(trial.crashed(&a));
+        assert!(trial.is_bad(&a));
+        // Another build's crash breaks the run.
+        assert!(!trial.crashed(&b));
+        assert!(!trial.crashed(&c));
+        assert!(!trial.crashed(&b));
+        assert!(!trial.is_bad(&b));
+        // Proving clears the count, and a proven build gets one more chance.
+        assert!(trial.proved(&b));
+        assert!(!trial.proved(&b));
+        assert_eq!(trial.limit(&b), PROVEN_CRASH_LIMIT);
+        assert!(!trial.crashed(&b));
+        assert!(!trial.crashed(&b));
+        assert!(trial.crashed(&b));
+        assert!(trial.is_bad(&b));
+        // The bad list keeps only the latest.
+        for n in 10..20 {
+            assert!(!trial.crashed(&digest(n)));
+            assert!(trial.crashed(&digest(n)));
+        }
+        assert_eq!(trial.bad.len(), BAD_LIMIT);
+        assert!(!trial.is_bad(&a));
+        assert!(trial.is_bad(&digest(19)));
+        trial.forgive();
+        assert!(trial.bad.is_empty());
+        assert_eq!(trial.proven.as_deref(), Some(b.as_str()));
+    }
+    fn install_fake(root: &Path, bytes: &[u8]) -> Build {
+        let build = Build {
+            version: String::from_utf8_lossy(bytes).into_owned(),
+            built: now() - DAY,
+            checked: now(),
+            digest: format!("{:x}", Sha256::digest(bytes)),
+        };
+        private_dir(build.path(root).parent().unwrap()).unwrap();
+        std::fs::write(build.path(root), bytes).unwrap();
+        build
+    }
+    #[tokio::test]
+    async fn a_proven_build_that_starts_crashing_falls_back_to_the_one_before() {
+        let root = scratch();
+        private_dir(&root).unwrap();
+        let mut trial = Trial::default();
+        let old = install_fake(&root, b"old");
+        let new = install_fake(&root, b"new");
+        promote(&root, &old, &trial).await.unwrap();
+        assert!(saved(&root, PREVIOUS).await.is_none());
+        promote(&root, &new, &trial).await.unwrap();
+        assert!(trial.proved(&new.digest));
+        assert_eq!(saved(&root, PREVIOUS).await.unwrap().digest, old.digest);
+        assert_eq!(installed(&root, &trial).await.unwrap().digest, new.digest);
+        // The previous build is kept for that day.
+        collect(&root, &new.digest).await.unwrap();
+        assert!(old.path(&root).exists() && new.path(&root).exists());
+        // Weeks later the proven build starts crashing.
+        assert!(!trial.crashed(&new.digest));
+        assert!(!trial.crashed(&new.digest));
+        assert!(trial.crashed(&new.digest));
+        assert_eq!(installed(&root, &trial).await.unwrap().digest, old.digest);
+        // Going back does not make the bad build the fallback.
+        promote(&root, &old, &trial).await.unwrap();
+        assert_eq!(saved(&root, PREVIOUS).await.unwrap().digest, old.digest);
+        // A build no pointer names any more is removed.
+        let stray = root.join(digest(9));
+        std::fs::create_dir(&stray).unwrap();
+        collect(&root, &old.digest).await.unwrap();
+        assert!(!stray.exists() && !new.path(&root).exists());
+        assert!(old.path(&root).exists());
+        // When the one before has crashed too, nothing installed is left.
+        assert!(!trial.crashed(&old.digest));
+        assert!(trial.crashed(&old.digest));
+        assert!(installed(&root, &trial).await.is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test]
+    async fn a_missing_or_corrupt_trial_file_is_a_fresh_trial() {
+        let root = scratch();
+        private_dir(&root).unwrap();
+        assert_eq!(Trial::load(&root).await, Trial::default());
+        let corrupt: [&[u8]; 4] = [b"not json", b"", b"[1,2]", br#"{"crashes":-1}"#];
+        for corrupt in corrupt {
+            std::fs::write(root.join(TRIAL_FILE), corrupt).unwrap();
+            assert_eq!(Trial::load(&root).await, Trial::default());
+        }
+        // A file from an older or newer Encore keeps what it shares.
+        std::fs::write(root.join(TRIAL_FILE), br#"{"proven":"abc","later":true}"#).unwrap();
+        assert_eq!(Trial::load(&root).await.proven.as_deref(), Some("abc"));
+        let mut trial = Trial::default();
+        trial.crashed(&digest(1));
+        trial.save(&root).await.unwrap();
+        assert_eq!(Trial::load(&root).await, trial);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
