@@ -129,19 +129,24 @@ pub enum SignInProblem {
     Expired,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A player command for another device, with what it needs to say.
+#[derive(Clone, Debug, PartialEq)]
 pub enum RemoteAction {
-    Play,
+    /// Start what the request names, or resume without one.
+    Play(Option<PlayRequest>),
     Pause,
     Next,
     Previous,
-    Seek,
+    /// Seek to this position, in milliseconds.
+    Seek(u32),
     /// Echo the adjustment's serial so late replies cannot settle a newer one.
     Volume {
+        percent: u8,
         request: u64,
     },
-    Shuffle,
-    Repeat,
+    Shuffle(bool),
+    /// Spotify's repeat state: "off", "context" or "track".
+    Repeat(String),
 }
 
 /// Which of the two readers of the recently-played endpoint an answer
@@ -362,11 +367,6 @@ pub enum ApiRequest {
     Remote {
         action: RemoteAction,
         device_id: Option<String>,
-        play: Option<PlayRequest>,
-        position_ms: u32,
-        percent: u8,
-        flag: bool,
-        repeat: String,
     },
     Transfer {
         device_id: String,
@@ -1845,7 +1845,7 @@ impl Backend {
         if matches!(
             request,
             ApiRequest::Remote {
-                action: RemoteAction::Play,
+                action: RemoteAction::Play(_),
                 ..
             } | ApiRequest::ShufflePlay { .. }
         ) {
@@ -1855,7 +1855,7 @@ impl Backend {
         if matches!(
             request,
             ApiRequest::Remote {
-                action: RemoteAction::Shuffle,
+                action: RemoteAction::Shuffle(_),
                 ..
             }
         ) {
@@ -7051,25 +7051,17 @@ async fn handle_once(
             result: routed!(episode(&id)),
             id,
         },
-        ApiRequest::Remote {
-            action,
-            device_id,
-            play,
-            position_ms,
-            percent,
-            flag,
-            repeat,
-        } => {
+        ApiRequest::Remote { action, device_id } => {
             let device = device_id.as_deref();
-            let result = match action {
-                RemoteAction::Play => routed!(play(device, play.as_ref())),
+            let result = match &action {
+                RemoteAction::Play(play) => routed!(play(device, play.as_ref())),
                 RemoteAction::Pause => routed!(pause(device)),
                 RemoteAction::Next => routed!(next(device)),
                 RemoteAction::Previous => routed!(previous(device)),
-                RemoteAction::Seek => routed!(seek(position_ms, device)),
-                RemoteAction::Volume { .. } => routed!(set_volume(percent, device)),
-                RemoteAction::Shuffle => routed!(set_shuffle(flag, device)),
-                RemoteAction::Repeat => routed!(set_repeat(&repeat, device)),
+                RemoteAction::Seek(position_ms) => routed!(seek(*position_ms, device)),
+                RemoteAction::Volume { percent, .. } => routed!(set_volume(*percent, device)),
+                RemoteAction::Shuffle(enabled) => routed!(set_shuffle(*enabled, device)),
+                RemoteAction::Repeat(repeat) => routed!(set_repeat(repeat, device)),
             };
             ApiResponse::Remote { action, result }
         }
@@ -7080,7 +7072,7 @@ async fn handle_once(
                 Err(error) => Err(error),
             };
             ApiResponse::Remote {
-                action: RemoteAction::Play,
+                action: RemoteAction::Play(Some(play)),
                 result,
             }
         }
@@ -7129,42 +7121,32 @@ async fn over_connect(
 ) -> Option<ApiResponse> {
     let session = engine.session();
     Some(match request {
-        ApiRequest::Remote {
-            action,
-            device_id,
-            play,
-            position_ms,
-            percent,
-            flag,
-            repeat,
-        } => {
+        ApiRequest::Remote { action, device_id } => {
             let to = connect.restricted_target(device_id.as_deref())?;
-            let result = match crate::sonos::command_body(
-                *action,
-                play.as_ref(),
-                *position_ms,
-                *flag,
-                repeat,
-            ) {
-                Some(body) => crate::sonos::command(session, &to, &body).await,
-                None => crate::sonos::set_volume(session, &to, *percent).await,
+            let result = if let RemoteAction::Volume { percent, .. } = action {
+                // Volume has its own endpoint.
+                crate::sonos::set_volume(session, &to, *percent).await
+            } else {
+                let body = crate::sonos::command_body(action)?;
+                crate::sonos::command(session, &to, &body).await
             };
             ApiResponse::Remote {
-                action: *action,
+                action: action.clone(),
                 result,
             }
         }
         ApiRequest::ShufflePlay { device_id, play } => {
             let to = connect.restricted_target(device_id.as_deref())?;
-            let shuffle = crate::sonos::command_body(RemoteAction::Shuffle, None, 0, true, "")?;
-            let start = crate::sonos::command_body(RemoteAction::Play, Some(play), 0, false, "")?;
+            let shuffle = crate::sonos::command_body(&RemoteAction::Shuffle(true))?;
+            let play = RemoteAction::Play(Some(play.clone()));
+            let start = crate::sonos::command_body(&play)?;
             let result = shuffle_then_play(shuffle, start, |body| {
                 let to = &to;
                 async move { crate::sonos::command(session, to, &body).await }
             })
             .await;
             ApiResponse::Remote {
-                action: RemoteAction::Play,
+                action: play,
                 result,
             }
         }
@@ -9012,17 +8994,12 @@ mod authorization_tests {
     #[test]
     fn a_device_spotify_refuses_as_restricted_is_tried_over_connect() {
         let play = ApiRequest::Remote {
-            action: RemoteAction::Play,
+            action: RemoteAction::Play(None),
             device_id: Some("soloist".into()),
-            play: None,
-            position_ms: 0,
-            percent: 0,
-            flag: false,
-            repeat: String::new(),
         };
         assert_eq!(refusable_device(&play).as_deref(), Some("soloist"));
         let refused = |message: &str| ApiResponse::Remote {
-            action: RemoteAction::Play,
+            action: RemoteAction::Play(None),
             result: Err(ApiError::Status {
                 status: 403,
                 message: message.into(),
@@ -10876,9 +10853,8 @@ mod tests {
     #[tokio::test]
     async fn connect_shuffle_play_waits_for_shuffle_before_starting_playback() {
         let request = PlayRequest::context("spotify:playlist:abc");
-        let shuffle = crate::sonos::command_body(RemoteAction::Shuffle, None, 0, true, "").unwrap();
-        let play =
-            crate::sonos::command_body(RemoteAction::Play, Some(&request), 0, false, "").unwrap();
+        let shuffle = crate::sonos::command_body(&RemoteAction::Shuffle(true)).unwrap();
+        let play = crate::sonos::command_body(&RemoteAction::Play(Some(request))).unwrap();
         let sent = std::sync::Mutex::new(Vec::new());
         let shuffled = tokio::sync::Notify::new();
         let sending = shuffle_then_play(shuffle.clone(), play.clone(), |body| {
@@ -10911,9 +10887,8 @@ mod tests {
     #[tokio::test]
     async fn connect_shuffle_play_preserves_errors_and_skips_play_when_shuffle_fails() {
         let request = PlayRequest::context("spotify:playlist:abc");
-        let shuffle = crate::sonos::command_body(RemoteAction::Shuffle, None, 0, true, "").unwrap();
-        let play =
-            crate::sonos::command_body(RemoteAction::Play, Some(&request), 0, false, "").unwrap();
+        let shuffle = crate::sonos::command_body(&RemoteAction::Shuffle(true)).unwrap();
+        let play = crate::sonos::command_body(&RemoteAction::Play(Some(request))).unwrap();
         for failed_endpoint in ["set_shuffling_context", "play"] {
             let mut sent = Vec::new();
             let result = shuffle_then_play(shuffle.clone(), play.clone(), |body| {

@@ -149,27 +149,21 @@ pub fn device_row(receiver: &crate::zeroconf::Receiver, active: bool) -> Option<
 }
 
 /// The Connect state service's player command for a remote action.
-pub fn command_body(
-    action: RemoteAction,
-    play: Option<&PlayRequest>,
-    position_ms: u32,
-    flag: bool,
-    repeat: &str,
-) -> Option<Value> {
+pub fn command_body(action: &RemoteAction) -> Option<Value> {
     let command = match action {
-        RemoteAction::Play => match play {
-            None => json!({ "endpoint": "resume" }),
-            Some(request) => play_command(request),
-        },
+        RemoteAction::Play(None) => json!({ "endpoint": "resume" }),
+        RemoteAction::Play(Some(request)) => play_command(request),
         RemoteAction::Pause => json!({ "endpoint": "pause" }),
         RemoteAction::Next => json!({ "endpoint": "skip_next" }),
         RemoteAction::Previous => json!({ "endpoint": "skip_prev" }),
-        RemoteAction::Seek => json!({ "endpoint": "seek_to", "value": position_ms }),
-        RemoteAction::Shuffle => json!({ "endpoint": "set_shuffling_context", "value": flag }),
-        RemoteAction::Repeat => json!({
+        RemoteAction::Seek(position_ms) => json!({ "endpoint": "seek_to", "value": position_ms }),
+        RemoteAction::Shuffle(enabled) => {
+            json!({ "endpoint": "set_shuffling_context", "value": enabled })
+        }
+        RemoteAction::Repeat(repeat) => json!({
             "endpoint": "set_options",
-            "repeating_context": repeat != "off",
-            "repeating_track": repeat == "track",
+            "repeating_context": repeat.as_str() != "off",
+            "repeating_track": repeat.as_str() == "track",
         }),
         // Volume has its own endpoint, see `set_volume`.
         RemoteAction::Volume { .. } => return None,
@@ -360,7 +354,7 @@ mod tests {
     #[test]
     fn a_playlist_starts_at_the_named_song() {
         let request = PlayRequest::context("spotify:playlist:abc").starting_at_index(2);
-        let body = command_body(RemoteAction::Play, Some(&request), 0, false, "").unwrap();
+        let body = command_body(&RemoteAction::Play(Some(request))).unwrap();
         let command = &body["command"];
         assert_eq!(command["endpoint"], "play");
         assert_eq!(command["context"]["uri"], "spotify:playlist:abc");
@@ -371,7 +365,7 @@ mod tests {
     #[test]
     fn a_lone_track_plays_as_a_one_page_context() {
         let request = PlayRequest::context("spotify:track:t1");
-        let body = command_body(RemoteAction::Play, Some(&request), 0, false, "").unwrap();
+        let body = command_body(&RemoteAction::Play(Some(request))).unwrap();
         let tracks = &body["command"]["context"]["pages"][0]["tracks"];
         assert_eq!(tracks[0]["uri"], "spotify:track:t1");
         assert!(
@@ -384,9 +378,15 @@ mod tests {
 
     #[test]
     fn play_without_a_request_resumes() {
-        let body = command_body(RemoteAction::Play, None, 0, false, "").unwrap();
+        let body = command_body(&RemoteAction::Play(None)).unwrap();
         assert_eq!(body["command"]["endpoint"], "resume");
-        assert!(command_body(RemoteAction::Volume { request: 1 }, None, 0, false, "").is_none());
+        assert!(
+            command_body(&RemoteAction::Volume {
+                percent: 40,
+                request: 1
+            })
+            .is_none()
+        );
     }
 
     #[test]
@@ -442,7 +442,7 @@ mod tests {
         ]);
         request.offset_position = Some(2);
         request.position_ms = 12_345;
-        let body = command_body(RemoteAction::Play, Some(&request), 0, false, "").unwrap();
+        let body = command_body(&RemoteAction::Play(Some(request))).unwrap();
         let command = &body["command"];
         assert_eq!(
             command["context"]["pages"][0]["tracks"],

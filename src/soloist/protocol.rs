@@ -176,9 +176,9 @@ impl Client {
                 .map_err(failure);
                 Some(ApiResponse::Queue { seq: *seq, result })
             }
-            ApiRequest::Remote {
-                action, device_id, ..
-            } if device_id.is_some() && device_id == &device.id => {
+            ApiRequest::Remote { action, device_id }
+                if device_id.is_some() && device_id == &device.id =>
+            {
                 let commands = commands(request)?;
                 let result = async {
                     let _guard = self.serial.lock().await;
@@ -190,7 +190,7 @@ impl Client {
                 .await
                 .map_err(failure);
                 Some(ApiResponse::Remote {
-                    action: *action,
+                    action: action.clone(),
                     result,
                 })
             }
@@ -239,34 +239,28 @@ fn failure(error: anyhow::Error) -> ApiError {
 }
 
 fn commands(request: &ApiRequest) -> Option<Vec<Value>> {
-    let ApiRequest::Remote {
-        action,
-        play,
-        position_ms,
-        percent,
-        flag,
-        repeat,
-        ..
-    } = request
-    else {
+    let ApiRequest::Remote { action, .. } = request else {
         return None;
     };
     let command = match action {
-        RemoteAction::Play if play.is_none() => json!({"command":"play"}),
-        RemoteAction::Play => return None, // Preserve context, ordering and selected occurrence.
+        RemoteAction::Play(None) => json!({"command":"play"}),
+        // Preserve context, ordering and selected occurrence.
+        RemoteAction::Play(Some(_)) => return None,
         RemoteAction::Pause => json!({"command":"pause"}),
         RemoteAction::Next => json!({"command":"skip_next"}),
         RemoteAction::Previous => json!({"command":"skip_prev"}),
-        RemoteAction::Seek => json!({"command":"seek", "position_ms":position_ms}),
-        RemoteAction::Volume { .. } => json!({"command":"set_volume", "volume":percent.min(&100)}),
-        RemoteAction::Shuffle => json!({"command":"set_shuffle", "enabled":flag}),
-        RemoteAction::Repeat if repeat == "track" => {
+        RemoteAction::Seek(position_ms) => json!({"command":"seek", "position_ms":position_ms}),
+        RemoteAction::Volume { percent, .. } => {
+            json!({"command":"set_volume", "volume":(*percent).min(100)})
+        }
+        RemoteAction::Shuffle(enabled) => json!({"command":"set_shuffle", "enabled":enabled}),
+        RemoteAction::Repeat(repeat) if repeat == "track" => {
             return Some(vec![
                 json!({"command":"set_repeat_context", "enabled":false}),
                 json!({"command":"set_repeat_track", "enabled":true}),
             ]);
         }
-        RemoteAction::Repeat => {
+        RemoteAction::Repeat(repeat) => {
             return Some(vec![
                 json!({"command":"set_repeat_track", "enabled":repeat == "track"}),
                 json!({"command":"set_repeat_context", "enabled":repeat == "context"}),
@@ -453,11 +447,6 @@ mod tests {
         ApiRequest::Remote {
             action,
             device_id: Some("soloist".into()),
-            play: None,
-            position_ms: 0,
-            percent: 50,
-            flag: false,
-            repeat: "off".into(),
         }
     }
     #[tokio::test]
@@ -550,14 +539,11 @@ mod tests {
             id: Some("soloist".into()),
             ..Default::default()
         }));
-        let mut request = remote(RemoteAction::Play);
-        if let ApiRequest::Remote { play, .. } = &mut request {
-            *play = Some(crate::api::PlayRequest {
-                context_uri: Some("spotify:playlist:original".into()),
-                offset_position: Some(17),
-                ..Default::default()
-            });
-        }
+        let request = remote(RemoteAction::Play(Some(crate::api::PlayRequest {
+            context_uri: Some("spotify:playlist:original".into()),
+            offset_position: Some(17),
+            ..Default::default()
+        })));
         assert!(client.dispatch(&request).await.is_none());
         let mut other = remote(RemoteAction::Pause);
         if let ApiRequest::Remote { device_id, .. } = &mut other {
@@ -567,10 +553,7 @@ mod tests {
     }
     #[test]
     fn repeat_track_does_not_also_enable_context_repeat() {
-        let mut request = remote(RemoteAction::Repeat);
-        if let ApiRequest::Remote { repeat, .. } = &mut request {
-            *repeat = "track".into();
-        }
+        let request = remote(RemoteAction::Repeat("track".into()));
         assert_eq!(
             commands(&request).unwrap(),
             vec![

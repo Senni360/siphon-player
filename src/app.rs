@@ -9936,7 +9936,7 @@ impl App {
                 ),
             },
             ApiResponse::Remote { action, result } => {
-                if let RemoteAction::Volume { request } = action {
+                if let RemoteAction::Volume { request, .. } = action {
                     let Some(pending) = &mut self.pending_remote_volume else {
                         return;
                     };
@@ -9948,14 +9948,14 @@ impl App {
                         pending.after_poll = Some(self.remote_poll_seq);
                     }
                 }
-                if matches!(action, RemoteAction::Play | RemoteAction::Pause) {
+                if matches!(action, RemoteAction::Play(_) | RemoteAction::Pause) {
                     self.clear_play_pending();
                 }
                 match result {
                     Ok(()) => {
                         self.remote_recheck_at = Some(Instant::now() + REMOTE_RECHECK);
                         self.remote_command_at = Some(Instant::now());
-                        if action == RemoteAction::Shuffle {
+                        if matches!(action, RemoteAction::Shuffle(_)) {
                             self.queue_recheck_at = Some(Instant::now() + QUEUE_RECHECK);
                             if let Some(pending) = &mut self.queue_shuffle_pending {
                                 pending.at = Instant::now();
@@ -9972,7 +9972,7 @@ impl App {
                         }
                         if matches!(
                             action,
-                            RemoteAction::Play | RemoteAction::Next | RemoteAction::Previous
+                            RemoteAction::Play(_) | RemoteAction::Next | RemoteAction::Previous
                         ) && self.intent_track.as_ref().is_some_and(|intent| {
                             matches!(intent.confirmation, TrackConfirmation::Remote { .. })
                         }) {
@@ -9991,7 +9991,7 @@ impl App {
                         };
                         self.toast_error(format!(
                             "{}: {error}.{hint}",
-                            remote_action_label(self.locale, action)
+                            remote_action_label(self.locale, &action)
                         ));
                     }
                 }
@@ -10516,15 +10516,7 @@ impl App {
             ));
             return;
         }
-        self.backend.api(ApiRequest::Remote {
-            action,
-            device_id,
-            play: None,
-            position_ms: 0,
-            percent: 0,
-            flag: false,
-            repeat: String::new(),
-        });
+        self.backend.api(ApiRequest::Remote { action, device_id });
     }
 
     /// Remembers `uri` as the most recently played context, for the
@@ -10900,13 +10892,8 @@ impl App {
                     });
                 } else {
                     self.backend.api(ApiRequest::Remote {
-                        action: RemoteAction::Play,
+                        action: RemoteAction::Play(Some(request)),
                         device_id: Some(device_id),
-                        play: Some(request),
-                        position_ms: 0,
-                        percent: 0,
-                        flag: false,
-                        repeat: String::new(),
                     });
                 }
                 self.optimistic_playing = Some((true, Instant::now()));
@@ -11326,7 +11313,7 @@ impl App {
                 if playing == Some(true) {
                     self.remote(RemoteAction::Pause, device_id);
                 } else {
-                    self.remote(RemoteAction::Play, device_id);
+                    self.remote(RemoteAction::Play(None), device_id);
                 }
             }
         }
@@ -11355,13 +11342,8 @@ impl App {
             Target::Remote(device_id) => {
                 self.pending_remote_position = Some((position_ms, Instant::now()));
                 self.backend.api(ApiRequest::Remote {
-                    action: RemoteAction::Seek,
+                    action: RemoteAction::Seek(position_ms),
                     device_id,
-                    play: None,
-                    position_ms,
-                    percent: 0,
-                    flag: false,
-                    repeat: String::new(),
                 });
             }
         }
@@ -11422,14 +11404,10 @@ impl App {
                 });
                 self.backend.api(ApiRequest::Remote {
                     action: RemoteAction::Volume {
+                        percent,
                         request: self.remote_volume_request,
                     },
                     device_id,
-                    play: None,
-                    position_ms: 0,
-                    percent,
-                    flag: false,
-                    repeat: String::new(),
                 });
             }
         }
@@ -11513,13 +11491,8 @@ impl App {
                     remote.state.shuffle_state = shuffle;
                 }
                 self.backend.api(ApiRequest::Remote {
-                    action: RemoteAction::Shuffle,
+                    action: RemoteAction::Shuffle(shuffle),
                     device_id,
-                    play: None,
-                    position_ms: 0,
-                    percent: 0,
-                    flag: shuffle,
-                    repeat: String::new(),
                 });
             }
         }
@@ -11593,13 +11566,8 @@ impl App {
                     remote.state.repeat_state = mode.api_name().to_string();
                 }
                 self.backend.api(ApiRequest::Remote {
-                    action: RemoteAction::Repeat,
+                    action: RemoteAction::Repeat(mode.api_name().to_string()),
                     device_id,
-                    play: None,
-                    position_ms: 0,
-                    percent: 0,
-                    flag: false,
-                    repeat: mode.api_name().to_string(),
                 });
             }
         }
@@ -15912,16 +15880,16 @@ fn page_related_needs_load(pages: &HashMap<String, ArtistPage>, id: &str) -> boo
     pages.get(id).is_some_and(|page| page.related.needs_load())
 }
 
-fn remote_action_label(locale: Locale, action: RemoteAction) -> Cow<'static, str> {
+fn remote_action_label(locale: Locale, action: &RemoteAction) -> Cow<'static, str> {
     match action {
-        RemoteAction::Play => gettext(locale, "Couldn't start playback"),
+        RemoteAction::Play(_) => gettext(locale, "Couldn't start playback"),
         RemoteAction::Pause => gettext(locale, "Couldn't pause"),
         RemoteAction::Next => gettext(locale, "Couldn't skip"),
         RemoteAction::Previous => gettext(locale, "Couldn't go back"),
-        RemoteAction::Seek => gettext(locale, "Couldn't seek"),
+        RemoteAction::Seek(_) => gettext(locale, "Couldn't seek"),
         RemoteAction::Volume { .. } => gettext(locale, "Couldn't change the volume"),
-        RemoteAction::Shuffle => gettext(locale, "Couldn't change shuffle"),
-        RemoteAction::Repeat => gettext(locale, "Couldn't change repeat"),
+        RemoteAction::Shuffle(_) => gettext(locale, "Couldn't change shuffle"),
+        RemoteAction::Repeat(_) => gettext(locale, "Couldn't change repeat"),
     }
 }
 
@@ -22196,7 +22164,7 @@ mod tests {
 
         // Spotify confirms the remote shuffle action.
         app.handle_api(ApiResponse::Remote {
-            action: RemoteAction::Shuffle,
+            action: RemoteAction::Shuffle(true),
             result: Ok(()),
         });
         assert!(
@@ -32038,10 +32006,8 @@ mod tests {
             assert_eq!(requests.len(), 1);
             let (device, play) = match &requests[0] {
                 ApiRequest::Remote {
-                    action: RemoteAction::Play,
+                    action: RemoteAction::Play(Some(play)),
                     device_id,
-                    play: Some(play),
-                    ..
                 } if !shuffle => (device_id, play),
                 ApiRequest::ShufflePlay { device_id, play } if shuffle => (device_id, play),
                 other => panic!("unexpected playback request: {other:?}"),
@@ -32290,10 +32256,8 @@ mod tests {
         assert!(matches!(
             app.backend.take_remote_shuffle_requests().as_slice(),
             [ApiRequest::Remote {
-                action: RemoteAction::Shuffle,
+                action: RemoteAction::Shuffle(true),
                 device_id: None,
-                flag: true,
-                ..
             }]
         ));
         app.backend.shutdown();
@@ -32348,7 +32312,10 @@ mod tests {
         assert_eq!(app.now_playing().unwrap().volume_percent, 65);
 
         app.handle_api(ApiResponse::Remote {
-            action: RemoteAction::Volume { request },
+            action: RemoteAction::Volume {
+                percent: 65,
+                request,
+            },
             result: Ok(()),
         });
         report_remote_volume(&mut app, 8, Some(40));
@@ -32375,6 +32342,7 @@ mod tests {
         app.set_volume(65, true);
         app.handle_api(ApiResponse::Remote {
             action: RemoteAction::Volume {
+                percent: 65,
                 request: app.remote_volume_request,
             },
             result: Ok(()),
@@ -32449,6 +32417,7 @@ mod tests {
             let request = app.remote_volume_request;
             app.handle_api(ApiResponse::Remote {
                 action: RemoteAction::Volume {
+                    percent: 65,
                     request: old_request,
                 },
                 result: old_result,
@@ -32468,13 +32437,16 @@ mod tests {
             );
 
             app.handle_api(ApiResponse::Remote {
-                action: RemoteAction::Seek,
+                action: RemoteAction::Seek(0),
                 result: Err(crate::api::ApiError::RateLimited),
             });
             assert_eq!(app.now_playing().unwrap().volume_percent, 65);
 
             app.handle_api(ApiResponse::Remote {
-                action: RemoteAction::Volume { request },
+                action: RemoteAction::Volume {
+                    percent: 65,
+                    request,
+                },
                 result: Err(crate::api::ApiError::Network("offline".into())),
             });
             assert!(app.pending_remote_volume.is_none());
@@ -32503,7 +32475,10 @@ mod tests {
             }
             assert!(app.pending_remote_volume.is_none());
             app.handle_api(ApiResponse::Remote {
-                action: RemoteAction::Volume { request },
+                action: RemoteAction::Volume {
+                    percent: 65,
+                    request,
+                },
                 result: Ok(()),
             });
             assert!(
@@ -32530,7 +32505,10 @@ mod tests {
         assert_eq!(app.now_playing().unwrap().volume_percent, 40);
 
         app.handle_api(ApiResponse::Remote {
-            action: RemoteAction::Volume { request },
+            action: RemoteAction::Volume {
+                percent: 65,
+                request,
+            },
             result: Ok(()),
         });
         report_remote_volume(&mut app, 1, Some(25));
@@ -32545,6 +32523,7 @@ mod tests {
         app.set_volume(65, true);
         app.handle_api(ApiResponse::Remote {
             action: RemoteAction::Volume {
+                percent: 65,
                 request: app.remote_volume_request,
             },
             result: Ok(()),
@@ -32642,10 +32621,8 @@ mod tests {
         assert!(matches!(
             requests.as_slice(),
             [ApiRequest::Remote {
-                action: RemoteAction::Play,
+                action: RemoteAction::Play(Some(play)),
                 device_id: Some(device),
-                play: Some(play),
-                ..
             }] if device == "remote1" && play.context_uri.as_deref() == Some(other_collection)
         ));
         app.backend.shutdown();
