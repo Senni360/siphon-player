@@ -4,8 +4,7 @@ The approved visual system for the native app. Direction **D (Hybrid)** was
 chosen by the owner on 2026-10-30 from four interactive mockups (A Ledger,
 B Stage, C Workbench, D Hybrid). Mockups are review evidence and are not in
 this repository. `PRODUCT.md` holds the product decisions; this file holds
-how the app looks and moves. `docs/_reference/siphon-frontend-handoff.md`
-holds the frontend's status and what it needs from the backend.
+how the app looks and moves.
 
 ## Shape
 
@@ -164,8 +163,7 @@ No blur, no rotated text, no shaders per frame.
 ## What was built (30 October, evening)
 
 The sections above are the target. This was the native app's state on 30
-October; the dated sections below record what changed since. The handoff in
-`docs/_reference/siphon-frontend-handoff.md` has the commits of that work.
+October; the dated sections below record what changed since.
 
 | Piece | State |
 | --- | --- |
