@@ -873,7 +873,8 @@ export function playFrom(list, index) {
   const start = Math.max(0, index - 100);
   const uris = list.slice(start, start + 500).map(song => song.uri);
   // Shown straight away; the computer's next word confirms it.
-  player.state = { ...(player.state ?? { repeat: 'off', volume: 50, next: [] }), song: list[index], position_ms: 0, playing: true };
+  // The last song's colour isn't this one's: it is read from the cover until the computer sends its own.
+  player.state = { ...(player.state ?? { repeat: 'off', volume: 50, next: [] }), song: list[index], position_ms: 0, playing: true, tint: null };
   player.at = Date.now();
   refreshPlayer();
   act('play', { uris, index: index - start }).catch(() => toast("Couldn't reach Encore."));

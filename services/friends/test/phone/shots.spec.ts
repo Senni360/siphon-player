@@ -35,7 +35,7 @@ test('every screen', async ({ phone, page, server, observed }, info) => {
   };
   await page.route(url => !url.href.startsWith(server.url), async route => {
     if (route.request().resourceType() !== 'image') return route.fallback();
-    await route.fulfill({ status: 200, contentType: 'image/svg+xml', body: cover(route.request().url()) });
+    await route.fulfill({ status: 200, headers: { 'access-control-allow-origin': '*' }, contentType: 'image/svg+xml', body: cover(route.request().url()) });
   });
 
   await phone.open();

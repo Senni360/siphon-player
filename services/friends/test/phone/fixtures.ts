@@ -138,7 +138,8 @@ async function serveExternal(route: Route, server: PhoneServer, guard: Navigatio
     return;
   }
   if (request.resourceType() === 'image') {
-    await route.fulfill({ status: 200, contentType: 'image/png', body: PIXEL });
+    // Artwork CDNs let a page read a cover's pixels; the phone reads its colour.
+    await route.fulfill({ status: 200, headers: { 'access-control-allow-origin': '*' }, contentType: 'image/png', body: PIXEL });
     return;
   }
   await route.fulfill({ status: 204, body: '' });

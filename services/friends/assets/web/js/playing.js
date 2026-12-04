@@ -5,7 +5,7 @@
 // the song, down anywhere but a slider closes the sheet, and only the bar under
 // the song owns a sideways drag of its own.
 
-import { art, bones, clock, h, icon, onHold, plural, safeImage, sourceOf, toast } from './dom.js';
+import { art, bones, clock, h, icon, onHold, plural, sourceOf, toast } from './dom.js';
 import { findLyrics } from './lyrics.js';
 import { go, over, overClosed } from './navigation.js';
 import {
@@ -16,6 +16,7 @@ import { ask } from './remote.js';
 import { shareSong, songActions } from './rows.js';
 import { choice, insideScrolled, openPanel, pullDown } from './sheet.js';
 import { hooks, player } from './state.js';
+import { followTint } from './tint.js';
 
 const still = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
 const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
@@ -160,6 +161,7 @@ export function buildMini() {
   const open = h('button', { class: 'open', 'aria-label': 'Open what is playing', onclick: openSheet }, image, h('span', { class: 'words' }, name, by));
   const node = h('div', { class: 'mini', hidden: true }, tint, open, play, next, line);
   // The glow the whole page sits on: the playing cover's colour, rising from the foot.
+  // Its colour, the mini player's tint and the sheet's ground come from js/tint.js.
   const glow = h('div', { class: 'app-glow', 'aria-hidden': 'true' });
   swipeToSkip(open, step => {
     node.classList.remove('turned-next', 'turned-previous');
@@ -176,7 +178,7 @@ export function buildMini() {
       const song = state?.song;
       node.hidden = !visible;
       document.querySelector('main')?.classList.toggle('no-player', !visible);
-      glow.classList.toggle('lit', !!visible && !!safeImage(song?.image));
+      followTint(state, !!visible);
       if (!song) return;
       if (uri !== song.uri) {
         uri = song.uri;
@@ -184,9 +186,6 @@ export function buildMini() {
         const fresh = art(song.image);
         image.replaceWith(fresh);
         image = fresh;
-        const cover = safeImage(song.image);
-        tint.style.backgroundImage = cover ? `url("${cover}")` : '';
-        glow.style.backgroundImage = cover ? `url("${cover}")` : '';
         name.textContent = song.name;
         name.className = `name ${sourceOf(song.uri)}`;
         told = null;
@@ -545,11 +544,10 @@ export function openSheet() {
     h('div', { class: 'heading' }, thumb, h('div', { class: 'heading-words' }, name, artist), heart),
     status,
     h('div', { class: 'seek' }, seek.node, h('div', { class: 'times figure' }, elapsed, total)),
-    h('div', { class: 'transport' }, shuffle,
-      h('button', { class: 'step', 'aria-label': 'Previous', onclick: () => skip(-1) }, icon('previous')),
+    h('div', { class: 'transport' },
+      h('div', { class: 'wing' }, shuffle, h('button', { class: 'step', 'aria-label': 'Previous', onclick: () => skip(-1) }, icon('previous'))),
       main,
-      h('button', { class: 'step', 'aria-label': 'Next', onclick: () => skip(1) }, icon('next')),
-      repeat),
+      h('div', { class: 'wing' }, h('button', { class: 'step', 'aria-label': 'Next', onclick: () => skip(1) }, icon('next')), repeat)),
     h('div', { class: 'tools' }, lyricsButton, shareButton, queueButton));
 
   // Down closes it, from anywhere that is not a slider, a handle, or a list part-way down.
@@ -584,8 +582,6 @@ export function openSheet() {
       if (!first) fresh.classList.add(way);
       cover.append(fresh);
       thumb.replaceChildren(art(song.image));
-      const picture = safeImage(song.image);
-      sheet.querySelector('.glow').style.backgroundImage = picture ? `url("${picture}")` : '';
       name.textContent = song.name;
       name.className = `big ${sourceOf(song.uri)}`;
       artist.textContent = song.artists.join(', ');

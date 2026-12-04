@@ -45,6 +45,8 @@ export interface PlayerState {
   next: Song[];
   /** What this computer can do for a phone beyond playing: older ones say nothing. */
   can?: string[];
+  /** The playing cover's accent, [r, g, b]: older computers send none. */
+  tint?: [number, number, number] | null;
   at: number;
 }
 
