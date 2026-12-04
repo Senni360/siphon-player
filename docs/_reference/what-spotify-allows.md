@@ -25,9 +25,8 @@ Siphon uses the Web API for:
   visibility, adding and removing songs, reordering songs, and following and
   unfollowing. The playlist view reports how many people saved a playlist.
   Custom playlist cover uploads are available since 0.9.0.
-- **Catalogue:** albums, artists, tracks, shows, episodes, search, and
-  recommendations. Artist pages include top tracks, releases, and related
-  artists.
+- **Catalogue:** albums, artists, tracks, shows, episodes, and search.
+  Artist pages include top tracks, releases, and related artists.
 - **Playback control:** listing devices, transferring playback, play, pause,
   next, previous, seek, shuffle, repeat, volume, and reading or adding to the
   queue.
@@ -49,9 +48,8 @@ Spotify also limits apps created since November 2024. These apps cannot access
 Spotify-owned playlists, related artists, recommendations, or audio features.
 This is why the personal app cannot handle every request. Complete playlist
 library views come from the librespot session's rootlist while local playback
-is signed in, and from a shared grant made before 0.14.2 while one is still
-signed in. Playlists other people own, and every playlist when there is no
-personal app, are read over the librespot session while local playback is
+is signed in. Playlists other people own, and every playlist while the
+personal app is not ready, are read over the librespot session while local playback is
 signed in. See [How It Connects](/how-it-connects/).
 
 ## librespot session
@@ -95,7 +93,7 @@ clients. Siphon uses its session for:
 - **Related artists** through the private `queryArtistRelated` request used by
   Spotify's own clients, with the session's Login5 bearer and client token.
   It uses the configured HTTP transport and falls back to the Web API, which
-  answers only a shared grant from before 0.14.2, if that read is unavailable. A different account's session is never used.
+  Spotify refuses apps made since November 2024, if that read is unavailable. A different account's session is never used.
 - **Upcoming album pages.** Prerelease metadata supplies the real album mapping,
   cover and release time. Pathfinder supplies ordered preview rows and explicit
   playability; unpublished rows stay visible without entering playback. The

@@ -417,18 +417,16 @@ Keep these existing regression groups intact and add parallel source tests:
 
 `SearchFilter` (`src/model.rs:778`) is the **entity kind** filter, with All,
 Songs, Artists, Albums, Playlists, Podcasts, Episodes. Keep it. `SearchState`
-(`815`) owns query/committed, serial, results/results_serial, split playlist
-result, pending bits, error, filter and typing-run/debounce state.
+(`815`) owns query/committed, serial, results/results_serial, the pending bit,
+error, filter and typing-run/debounce state.
 
 `run_search` (`src/app.rs:6430`) bumps the serial, resets results with the
 committed query, and submits `ApiRequest::Search`, including empty query to
 cancel Spotify work. `run_typed_search:6460` and `submit_typed_search:6469`
 preserve history typing-run semantics. Backend `search` (`src/backend.rs:4745`)
-cancels preceding tasks, splits playlists to shared grant when available,
-emits SearchStarted, and dispatches catalogue/full search. Execution is at
-`5625`, `5633`, `5670`. Responses `SearchStarted`, `SearchPlaylists`, `Search`
-are handled at `src/app.rs:8073`, `8114`, `8132`, with serial **and query**
-guards. Preserve this split and its independent rate-limit behavior.
+cancels preceding tasks, emits SearchStarted, and dispatches a single search
+through the personal app. Responses `SearchStarted` and `Search` are handled in
+`src/app.rs` with serial **and query** guards.
 
 `src/ui/search.rs:15` shows entity chips at `22`, pending/error at `34`, then
 has Spotify-results early returns at `41` to `70`. `all:128` builds Spotify

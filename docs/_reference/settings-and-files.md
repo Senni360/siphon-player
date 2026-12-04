@@ -61,7 +61,7 @@ Siphon follows each platform's conventions. On Linux:
 | Winamp skins | `~/.config/siphonplayer/skins/` | Yes, you add them again |
 | Spotify grants (available since 0.8.0) | System credential store | Use Sign out in Settings |
 | Credential revocation markers (available since 0.8.0) | `~/.local/state/siphonplayer/credential-storage/` | Keep after a failed sign-out deletion |
-| Legacy shared Web API grant | `~/.local/state/siphonplayer/shared_web_api_token.json` | Removed after migration or sign-out |
+| Legacy shared Web API grant | `~/.local/state/siphonplayer/shared_web_api_token.json` | Removed at the next start or sign-out |
 | Legacy personal Web API grant | `~/.local/state/siphonplayer/personal_web_api_token.json` | Removed after migration or sign-out |
 | Legacy playback credential | `~/.local/state/siphonplayer/credentials/` | Removed after migration or sign-out |
 | Proxy password | System credential store | Clear the password and apply the manual proxy settings |
@@ -107,8 +107,9 @@ Login Items and enable Siphon in Settings. Flatpak users must similarly
 disable the old app's background startup registration before enabling the
 new one: a renamed sandbox cannot revoke another sandbox's portal grant.
 
-Clearing caches never signs you out. Sign-out from Settings covers the shared
-and personal Web API grants and the independent playback credential. It also
+Clearing caches never signs you out. Sign-out from Settings covers the Web
+API grant, any shared grant left from before 0.14.2, and the independent
+playback credential. It also
 removes the cached library of every account: playlist pages, the playlist
 list, Home shelves and Liked Songs metadata. The audio, artwork and lyrics
 caches stay, since they belong to no account.
@@ -180,8 +181,8 @@ entry deletion from restoring the session on restart; keep these markers when
 a deletion failed. Changing the personal Client ID clears that app's old
 grant. Signing out keeps the Client ID, so the next sign-in needs no setup.
 Since 0.14.2 Settings no longer removes the personal app: it is what the
-session signs in with. A shared grant saved by an earlier version is kept
-under its own entry with the Client ID it was issued to.
+session signs in with. A shared grant saved before 0.14.2 is deleted at the
+next start and never signed in with.
 
 Version 0.7.1 and earlier use the legacy unencrypted files listed above. Their
 Web API writer requests owner-only permissions for newly created Unix files;
@@ -281,9 +282,8 @@ temporarily unavailable. Live session data is still required for edit grants.
 The library's playlist list is stored under `library/` in the cache
 directory, one JSON file per account. It is shown as soon as the account is
 verified, while the list is read from Spotify again. Spotify gives the
-complete list only to the playback session and to a shared grant from before
-0.14.2, so on a busy day this keeps the sidebar usable while they wait out
-Spotify's limits. The new list
+complete list only to the playback session, so on a busy day this keeps the
+sidebar usable while the Web API waits out Spotify's limits. The new list
 replaces the shown one once all its pages have arrived. A failed read keeps
 the shown list; a rate limited, network or server failure is also read again
 a minute later, while other refusals wait for the next reload. Offline, the
@@ -543,9 +543,7 @@ main fields are:
 | `web_client_id` | none | Client ID of your own Spotify app, which Siphon signs in with |
 | `phone_linked` | `false` | A phone or browser has been linked, so this computer listens for it |
 | `reduce_motion` | `false` | Keep animations to a minimum, whatever the system says |
-| `personal_app_nudge_at` | none | Legacy daily-reminder timestamp, retained for older releases |
-| `personal_app_intro_seen` | `false` | Whether the Premium personal-app introduction was dismissed or followed (available since 0.8.0) |
-| `slow_app_banner` | none | When the "Spotify is being slow" banner last appeared (`shown_at`) and how many times it was closed (`dismissals`; at 3 it stops). Kept by the app, not a preference |
+| `personal_app_nudge_at`, `personal_app_intro_seen`, `slow_app_banner` | none | Left by versions that offered the shared Spotify app. Ignored when read, and not written again |
 | `proxy_mode` | `system` | `off`, `system`, `http`, or `socks`. Older files without this field stay on `system` |
 | `proxy_host` | none | Host of a manual HTTP or SOCKS5 proxy. Ignored when the mode is `off` or `system` |
 | `proxy_port` | none | Port of a manual HTTP or SOCKS5 proxy |
@@ -589,19 +587,17 @@ settings.
 `--demo-page` opens a page, such as `home`, `playlist:pl1`, or `artist:art0`,
 and `--demo-show` adds surfaces on top of it: a comma separated list of
 `group-live`, `group-live-ask`, `group-stats`, `queue`, `playing-next`, `devices`, `home-loading`, `audio-outputs`, `shortcuts`, `premium`, `create`, `duplicate`, `light`, `system-light`, `system-dark`,
-`focus`, `winamp`, `playlist`, `eq`, `eq-shade`, `compact`, `update`, `personal-app`, `slow-banner`, `audio-key-banner`,
+`focus`, `winamp`, `playlist`, `eq`, `eq-shade`, `compact`, `update`, `audio-key-banner`,
 `collection-loading`, `shuffle-selected`, `shuffle-started`, `library-list`,
 `library-list-narrow`, `library-list-wide`, `library-grid`, `library-grid-narrow`,
 `library-grid-wide`, `eq-user-presets`, `start-in-tray`, `rtl`, `player-bar-spectrum`, `player-bar-waveform`,
 `lyrics-fullscreen-view`, `lyrics-fullscreen-instrumental`, `signed-out`, `connecting`,
-`waiting-for-browser`, `sign-in-returning`, `sign-in-malformed`, `sign-in-shared-retired`,
-`sign-in-unknown-client`, `sign-in-not-allowed`, `shared-grant`, and `own-app`. The Library variants show the list or cover grid with
+`waiting-for-browser`, `sign-in-returning`, `sign-in-malformed`,
+`sign-in-unknown-client`, `sign-in-not-allowed`, and `own-app`. The Library variants show the list or cover grid with
 a normal, narrow, or wide sidebar and collapsed artwork for matching captures.
 `shuffle-selected` and `shuffle-started` capture the selected-mode and
 playback-started outcomes of a collection Shuffle click. `update` shows a sample
-update badge for checking its layout. `personal-app` shows the personal Spotify
-app introduction for a listener on a shared grant, and `slow-banner` the
-banner suggesting one when Spotify slows the shared app down. `audio-key-banner` shows the banner for a song
+update badge for checking its layout. `audio-key-banner` shows the banner for a song
 whose audio key Spotify refused. `audio-outputs` opens the device picker with sample audio
 outputs to choose from, as Siphon's own output lists them.
 `signed-out` and `connecting` show the sign-in card, with the steps for
@@ -609,10 +605,9 @@ setting up a Spotify app, before and while the session connects;
 `waiting-for-browser` shows it while the browser is open.
 `sign-in-returning` shows it for a listener with a Client ID saved,
 `sign-in-malformed` with one that cannot be a Client ID, and
-`sign-in-shared-retired`, `sign-in-unknown-client` and `sign-in-not-allowed`
-after each way Spotify can turn a sign-in down. `shared-grant` shows
-Settings for a listener still on a shared grant from before 0.14.2, and
-`own-app` for one using their own app.
+`sign-in-unknown-client` and `sign-in-not-allowed`
+after each way Spotify can turn a sign-in down, and `own-app` shows Settings
+for a listener using their own app.
 `system-light` and `system-dark` choose Follow system on a desktop that is
 light or dark (on Linux), to show the light and dark mode themes; with an
 explicit `--demo-data` directory, its `config/settings.json` and
@@ -673,9 +668,9 @@ visible. **Your top mixes** comes from the same personalized read, so
 contents. This changes what is displayed; the hidden shelf still refreshes in
 the background.
 
-The older `recommendations` field is still read, but it hides no shelf: Home
-has no Recommended for you section any more. Setting it to `false` only keeps
-Spotify's suggestions out of what builds For you.
+The older `recommendations` field is still read, but it does nothing: Home has
+no Recommended for you section any more, and Spotify's recommendations are no
+longer asked for.
 
 ## Custom themes
 
@@ -799,23 +794,6 @@ app. Demo mode, portable archives and Cargo builds do not install the template
 or hook. A package uninstall removes the shared integration assets; your user
 configuration remains, like the rest of your preferences.
 
-For a manual installation, the repository includes an
-[Omarchy template](https://github.com/Senni360/siphon-player/blob/main/contrib/omarchy/siphon.json.tpl)
-and a [theme-change hook](https://github.com/Senni360/siphon-player/blob/main/contrib/omarchy/siphon-theme).
-Omarchy resolves its light/dark mode and colors through its
-[template system](https://omarchy.org/manual/making-your-own-theme/).
-The hook copies the result atomically into `themes/omarchy.json`, then asks a
-running Siphon to reload it. It does not change your desktop theme or your
-Siphon selection itself.
-
-For portable or Cargo installations, install the two files from a checkout:
-
-```sh
-mkdir -p ~/.config/omarchy/themed
-install -m 644 contrib/omarchy/siphon.json.tpl ~/.config/omarchy/themed/
-omarchy hook install theme-set contrib/omarchy/siphon-theme
-```
-
 Apply a theme through Omarchy's theme picker, then select **Omarchy** in
 Siphon's **Settings → Appearance → Theme** once. Later Omarchy changes update
 that palette while music keeps playing. Turn off album-art tinting if every
@@ -845,4 +823,10 @@ Settings → Playback → Spotify Soloist. The personal key uses the protected c
 store; pairing/cache files live under `soloist/accounts/` in the state directory,
 and downloaded executables under `soloist/builds/`. Disabling keeps the key
 and pairing; Spotify sign-out removes them. Builds renew while inactive.
+In `soloist/builds/`, `current.json`, `pending.json` and `previous.json` name
+the running build, a staged update and the build before the current one, the
+fallback if a newer build keeps crashing. `trial.json` records which build has
+proved itself on this computer and which crashed early too often to start
+again. Deleting it is safe: a missing or unreadable file only gives every
+build a fresh trial.
 See [Soloist](soloist.md) for details.

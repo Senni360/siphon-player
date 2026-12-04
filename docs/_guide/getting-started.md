@@ -52,9 +52,9 @@ Siphon remembers your sign-in using your computer's protected storage,
 so you normally do not need to sign in each time you open the app. It keeps
 the Client ID after you sign out, so signing in again is one click.
 
-If you signed in before version 0.14.2, you stay signed in as before until
-Spotify stops accepting it; then the sign-in screen asks you to make your own
-app. [Make It Even Faster](/make-it-even-faster/#shared-app) explains why.
+If you signed in before version 0.14.2 through the app Siphon used to share,
+that sign-in is deleted at the next start, and you sign in again with your
+own app. [Make It Even Faster](/make-it-even-faster/#shared-app) explains why.
 
 ## Enable playback on this computer
 

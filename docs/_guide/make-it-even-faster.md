@@ -16,9 +16,6 @@ your chosen sort, pins, and folders.
 
 ## API rate limits
 
-If you got here from "Spotify is being slow on the shared app", the short
-version is in [Spotify is being slow](/troubleshooting/#rate-limits).
-
 Spotify limits how often an app can ask for information. Your own Spotify
 app, the one you [sign in with](/getting-started/#make-a-spotify-app), has an
 allowance that is yours alone. If you create several apps, they share your
@@ -47,17 +44,10 @@ longer gives a project like this one an app that everyone can share. Spotify's
 own client, which playback uses, can't stand in either: Spotify turns its
 requests for your library and the catalogue away as too many.
 
-If you were signed in that way, you stay signed in until Spotify stops
-accepting it. Then the sign-in screen tells you so and shows how to make your
-own app. You can switch sooner in **Settings**, under **Personal Spotify
-app**: paste your app's Client ID and choose **Authorize**. With Premium,
-Siphon suggests this once, and again with a banner when Spotify slows the
-shared app down, at most once a day and not again after you close it three
-times.
-
-While both are signed in, your own app answers what it can, and the shared
-app still lists your playlists and finds playlists in a search, which
-Spotify keeps from apps like yours.
+If you were signed in that way, Encore deletes that saved sign-in at the
+next start and never uses it again. Make your own app as below, then paste
+its Client ID in **Settings**, under **Personal Spotify app**, and choose
+**Authorize**.
 
 ## Make a Spotify app {#make-a-spotify-app}
 

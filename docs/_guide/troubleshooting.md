@@ -108,42 +108,24 @@ messages the sign-in screen can show.
 
 ## Spotify is being slow (rate limits) {#rate-limits}
 
-You may see this banner at the top of the page:
-
-> **Spotify is being slow on the shared app.**
-
-Or you may find lines like these in the log:
+You may find lines like these in the log:
 
 ```
-Spotify rate limit source=personal wait=8s
-Spotify cooldown source=personal duration_ms=8000
+Spotify rate limit wait=8s
+Spotify cooldown duration_ms=8000
 ```
 
 ### What it means
 
 Spotify limits how many requests an app can make, and tells an app that
-asks too often to wait. Siphon waits as told, then tries again. In the
-log, `source=personal` means your own Spotify app is waiting;
-`source=shared` means the shared app that versions before 0.14.2 signed
-everyone in with is.
+asks too often to wait. Siphon waits as told, then tries again.
 
 While it waits, searches and your library take longer to load, playback
 controls can feel slow, and signing in can take a while. The top bar shows a
 spinner; point at it to see what Siphon is waiting for. Your playlists and
 Home keep what they showed last time until the update arrives.
 
-### On the shared app
-
-The banner appears only if you are still signed in through the shared app,
-which everyone signed in that way shares, so it is often busy. The fix is a
-free Spotify app of your own, which you will need anyway once Spotify stops
-accepting the shared one. It takes a few minutes, needs no code, and Spotify
-requires Premium for it. **Set up personal app** in the banner opens the
-setup in Settings, and [Getting Started](/getting-started/#make-a-spotify-app)
-has the steps. Your searches, library and playback controls then use your
-own allowance.
-
-### On your own app
+### What helps
 
 Your own app's allowance is yours alone, so it is rarely the cause. Setting
 up playback on this computer helps when it is: Siphon then reads your

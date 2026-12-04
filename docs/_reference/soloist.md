@@ -102,6 +102,25 @@ behind by an earlier run is stopped first, because it would hold the data folder
 lock. What Soloist prints goes to `soloist-output.log` in its account folder, with
 the key removed.
 
+On Windows, Encore places Soloist in a job object that ends it when Encore's
+handle closes, so Soloist stops with Encore even when Encore is killed or
+crashes. If Soloist cannot join the job, it still runs, and the cleanup on exit
+and the stop of a leftover Soloist at the next start cover it as before.
+
+A new build is on trial until it plays a song or runs for five minutes.
+`builds/trial.json` records the build that proved itself, how often the build
+on trial crashed, and the bad builds: those that crashed soon after starting
+too many times in a row (twice for a build on trial, three times for a proven
+one). A clean exit (code 0 or 10) is
+not a crash, and an access violation has its own message. Before switching to a
+new build, Encore writes the old one to `builds/previous.json`; a build that
+keeps crashing is set aside and Encore starts the staged, current or previous
+build, in that order, skipping the bad ones. When none is left it downloads
+the latest build, and if that one is bad too Settings says Soloist keeps
+crashing on this computer and to use the built-in player until Spotify
+publishes a new build. Entering the key again clears the list of bad builds. A
+missing or unreadable `trial.json` only starts a fresh trial.
+
 Spotify lists capabilities such as Smart Shuffle, Jam and crossfade for its
 player. Siphon only offers controls exposed by the documented Soloist API;
 those names alone do not establish an integration.
