@@ -282,9 +282,10 @@ impl AudioControl {
     }
 
     /// Whether the output is busy rather than stalled: a device is being
-    /// opened, a write waits for room in a full queue, or a song is held for
-    /// a device another app took, between the engine's attempts as well as
-    /// during them.
+    /// opened, checked or reopened, or a song is held for a device another
+    /// app took, between the engine's attempts as well as during them. A
+    /// write waiting for room in a full queue is not busy: a stream that
+    /// stopped playing waits there too.
     pub fn output_busy(&self) -> bool {
         self.output_busy.load(Ordering::Acquire) > 0 || self.output_waiting()
     }
@@ -1547,38 +1548,64 @@ impl Sink for RodioSink {
         // decoded into memory at once. A full queue sleeps until rodio has
         // played `REFILL` of it, then is topped up in one go.
         let refill = u64::from(output.sample_rate) * REFILL.as_millis() as u64 / 1_000;
-        let busy = self.control.hold_output_busy();
-        while queue_is_full(output.queued.frames(), output.sample_rate) {
+        let control: &AudioControl = &self.control;
+        let applied_volume = &mut self.applied_volume;
+        let room = make_room(
+            control,
+            output,
+            |output: &Output| queue_is_full(output.queued.frames(), output.sample_rate),
             // Headphones that connect, a new default output, a device that
             // went away or a stream that stopped asking for sound: the
             // output moves to the one to use now and the music carries on.
             // Only an output that will not open stops it.
-            match output.run(&self.control) {
-                Ok(replaced) if !output.failed() => {
-                    if replaced {
-                        self.applied_volume = -1.0;
-                    }
+            |output: &mut Output| {
+                let replaced = output.run(control)?;
+                if output.failed() {
+                    return Err(OpenError::Lost);
                 }
-                // The stream failed and opening another did not work. The
-                // music waits here for the engine's retry instead of ending.
-                other => {
-                    let error = match other {
-                        Err(error) => error,
-                        Ok(_) => OpenError::Lost,
-                    };
-                    let message = report_lost(&self.control, &self.on_error, &error);
-                    return Err(SinkError::OnWrite(message.to_string()));
+                if replaced {
+                    *applied_volume = -1.0;
                 }
-            }
-            if !queue_is_full(output.queued.frames(), output.sample_rate) {
-                break;
-            }
-            output.queued.wait_for_room(refill);
+                Ok(())
+            },
+            |output: &Output| output.queued.wait_for_room(refill),
+        );
+        // The stream failed and opening another did not work. The music
+        // waits here for the engine's retry instead of ending.
+        if let Err(error) = room {
+            let message = report_lost(&self.control, &self.on_error, &error);
+            return Err(SinkError::OnWrite(message.to_string()));
         }
-        drop(busy);
         self.apply_volume();
         Ok(())
     }
+}
+
+/// Waits until `output` has room for the next packet, having `maintain`
+/// look after the device before each wait.
+///
+/// Only `maintain` marks the output busy. Waiting for rodio to play some of
+/// a full queue is what a healthy writer does most of the time, and a
+/// stream that stops asking for sound waits there too, so a busy mark over
+/// the wait would hide exactly the stall a watchdog looks for.
+fn make_room<T>(
+    control: &AudioControl,
+    output: &mut T,
+    full: impl Fn(&T) -> bool,
+    mut maintain: impl FnMut(&mut T) -> Result<(), OpenError>,
+    mut wait: impl FnMut(&T),
+) -> Result<(), OpenError> {
+    while full(output) {
+        {
+            let _busy = control.hold_output_busy();
+            maintain(output)?;
+        }
+        if !full(output) {
+            break;
+        }
+        wait(output);
+    }
+    Ok(())
 }
 
 /// Whether `write` has queued `QUEUE_AHEAD` of sound at `sample_rate` and
@@ -2471,6 +2498,62 @@ mod tests {
 
         control.choose_output(Wanted::Stay);
         assert!(!control.output_busy());
+    }
+
+    /// A healthy writer spends most of its time waiting for room in a full
+    /// queue, and so does one whose stream stopped asking for sound. Only
+    /// the device check between waits is busy, so a watchdog can still see
+    /// a stall there.
+    #[test]
+    fn waiting_for_room_in_a_full_queue_is_not_busy() {
+        let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        let mut queued = std::cell::Cell::new(3_u32);
+        let mut checks = 0;
+        let mut waits = 0;
+
+        let room = make_room(
+            &control,
+            &mut queued,
+            |queued: &std::cell::Cell<u32>| queued.get() > 0,
+            |_: &mut std::cell::Cell<u32>| {
+                assert!(control.output_busy(), "checking the device is busy");
+                checks += 1;
+                Ok(())
+            },
+            |queued: &std::cell::Cell<u32>| {
+                assert!(!control.output_busy(), "a full queue is not busy");
+                waits += 1;
+                queued.set(queued.get() - 1);
+            },
+        );
+
+        assert!(room.is_ok());
+        assert_eq!((checks, waits), (3, 3));
+        assert!(!control.output_busy());
+    }
+
+    /// A device check that fails gives its busy hold back on the way out;
+    /// what keeps the output busy from then on is the song held for the
+    /// device, which the caller reports.
+    #[test]
+    fn a_failed_device_check_gives_its_busy_hold_back() {
+        let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        let room = make_room(
+            &control,
+            &mut (),
+            |_: &()| true,
+            |_: &mut ()| {
+                assert!(control.output_busy());
+                Err(OpenError::Lost)
+            },
+            |_: &()| panic!("a failed check does not wait"),
+        );
+
+        assert!(matches!(room, Err(OpenError::Lost)));
+        assert!(!control.output_busy());
+        control.note_output_lost();
+        assert!(control.output_busy(), "the song is held for the device");
+        assert_eq!(control.output_busy.load(Ordering::Acquire), 0);
     }
 
     /// A rate that keeps a ramp short enough to step through in a test.
