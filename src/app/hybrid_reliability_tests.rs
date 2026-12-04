@@ -413,6 +413,85 @@ fn hybrid_unresolved_context_survives_manual_exhaustion_and_waiting_navigation()
     app.backend.shutdown();
 }
 
+#[test]
+fn hybrid_pending_start_from_an_earlier_build_loads_without_its_saved_skips() {
+    use crate::backend::HybridCommand;
+
+    // Earlier builds saved the skips pressed while the context loaded.
+    let legacy = r#"{"hybrid_start":{"context_uri":"soundcloud:playlist:7","uris":[],
+        "offset_uri":null,"offset_position":null,"position_ms":0,"shuffle":false,
+        "repeat":"Off","navigation":[true,true],"manual_started":false,
+        "context_navigation":[true]}}"#;
+    let saved: SessionState = serde_json::from_str(legacy).unwrap();
+    let mut app = hybrid_fixture();
+    let ctx = egui::Context::default();
+    app.restore_hybrid_start(saved.hybrid_start);
+    assert!(app.hybrid_owned());
+    assert!(app.backend.take_hybrid_commands().is_empty());
+
+    // The skips aren't written again, but `navigation` stays in the file so
+    // an earlier build can still read the session.
+    let resaved = serde_json::to_value(app.hybrid_start_snapshot()).unwrap();
+    assert_eq!(resaved["navigation"], serde_json::json!([]));
+    assert!(resaved.get("context_navigation").is_none());
+    let again: SessionState = serde_json::from_value(serde_json::json!({
+        "hybrid_start": resaved,
+    }))
+    .unwrap();
+    assert_eq!(again.hybrid_start, app.hybrid_start_snapshot());
+
+    app.apply(Action::TogglePlay, &ctx);
+    let generation = app
+        .backend
+        .take_hybrid_commands()
+        .into_iter()
+        .find_map(|command| match command {
+            HybridCommand::Resolve { generation, .. } => Some(generation),
+            _ => None,
+        })
+        .unwrap();
+    app.handle_hybrid_context(
+        generation,
+        Ok(crate::hybrid_queue::Context {
+            uri: "soundcloud:playlist:7".into(),
+            name: "A set".into(),
+            tracks: vec![
+                song("soundcloud:track:1"),
+                song("soundcloud:track:2"),
+                song("soundcloud:track:3"),
+            ],
+        }),
+    );
+    assert_eq!(
+        app.current_track_uri().as_deref(),
+        Some("soundcloud:track:1")
+    );
+    assert_eq!(
+        queue_uris(&app).1,
+        ["soundcloud:track:2", "soundcloud:track:3"]
+    );
+    app.backend.shutdown();
+}
+
+#[test]
+fn hybrid_search_starts_mixed_playback_only_from_a_pasted_link() {
+    let ctx = egui::Context::default();
+    let mut app = hybrid_fixture();
+    app.apply(Action::Search("just some words".into()), &ctx);
+    assert!(!app.hybrid_owned());
+    app.backend.shutdown();
+
+    for link in [
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://soundcloud.com/artist/song",
+    ] {
+        let mut app = hybrid_fixture();
+        app.apply(Action::Search(link.into()), &ctx);
+        assert!(app.hybrid_owned(), "{link}");
+        app.backend.shutdown();
+    }
+}
+
 mod hybrid_action_model {
     use super::*;
     use crate::hybrid_queue::{Entry, EntryId, HybridQueue, Origin, Repeat};

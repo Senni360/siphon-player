@@ -43,6 +43,11 @@ impl LoadedHybridContext {
 }
 
 /// A not-yet-resolved context is saved as intent, never as a truncated list.
+///
+/// Skips pressed while the context loads belong to that run of the app and
+/// aren't saved, so a restored start resolves from its chosen row. Files from
+/// earlier builds also hold `navigation` and `context_navigation` lists; they
+/// still load and the lists are dropped.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PendingHybridSnapshot {
     context_uri: Option<String>,
@@ -52,11 +57,12 @@ pub struct PendingHybridSnapshot {
     position_ms: u32,
     shuffle: bool,
     repeat: Repeat,
+    /// Always saved empty and never restored. Builds before this one need
+    /// the field to read the session at all.
+    #[serde(default)]
     navigation: Vec<bool>,
     #[serde(default)]
     manual_started: bool,
-    #[serde(default)]
-    context_navigation: Vec<bool>,
 }
 
 pub(super) struct HybridPlayback {
@@ -224,16 +230,10 @@ impl App {
     /// in a view, media-key adapter or platform integration.
     pub(super) fn dispatch_hybrid_action(&mut self, action: &Action) -> bool {
         let start = match action {
-            Action::Search(text) if crate::youtube::parse(text).is_some() => Some((
-                PlayRequest::context(crate::youtube::parse(text).unwrap()),
-                false,
-                None,
-            )),
-            Action::Search(text) if crate::link::soundcloud_url(text).is_some() => Some((
-                PlayRequest::context(crate::link::soundcloud_url(text).unwrap()),
-                false,
-                None,
-            )),
+            Action::Search(text) => {
+                let uri = crate::youtube::parse(text).or_else(|| crate::link::soundcloud_url(text));
+                uri.map(|uri| (PlayRequest::context(uri), false, None))
+            }
             Action::PlayContext {
                 uri,
                 offset_uri,
@@ -269,9 +269,10 @@ impl App {
                             && entry.track.uri == *uri
                             && let Some(transition) = self.hybrid.queue.skip_to(entry.id)
                         {
-                            let pending = self.hybrid.pending.as_mut().unwrap();
-                            pending.manual_started = true;
-                            pending.context_navigation.append(&mut pending.navigation);
+                            if let Some(pending) = self.hybrid.pending.as_mut() {
+                                pending.manual_started = true;
+                                pending.context_navigation.append(&mut pending.navigation);
+                            }
                             let play = self.hybrid.play_intent;
                             self.hybrid_transition(transition, 0, play);
                             return true;
@@ -788,7 +789,9 @@ impl App {
         {
             return;
         }
-        let pending = self.hybrid.pending.take().unwrap();
+        let Some(pending) = self.hybrid.pending.take() else {
+            return;
+        };
         match result {
             Ok(mut context) => {
                 self.cache_soundcloud_tracks(&context.tracks);
@@ -1345,8 +1348,14 @@ impl App {
                     generation: self.hybrid.generation,
                     occurrence: id,
                 };
+                // A transition always names the queue's current occurrence.
+                // Should that ever break, stop rather than abort the app.
+                let Some(track) = self.hybrid.queue.current().map(|entry| entry.track.clone())
+                else {
+                    self.hybrid_transition(Transition::Stopped, 0, false);
+                    return;
+                };
                 self.hybrid.tag = Some(tag);
-                let track = self.hybrid.queue.current().unwrap().track.clone();
                 self.hybrid.queue.set_position_ms(position_ms);
                 self.hybrid.state = LocalState {
                     playback: if play {
@@ -1920,9 +1929,8 @@ impl App {
             },
             shuffle: pending.shuffle,
             repeat: repeat_to_queue(pending.repeat),
-            navigation: pending.navigation.clone(),
+            navigation: Vec::new(),
             manual_started: pending.manual_started,
-            context_navigation: pending.context_navigation.clone(),
         })
     }
 
@@ -1954,10 +1962,10 @@ impl App {
             shuffle: saved.shuffle,
             repeat,
             play: false,
-            navigation: saved.navigation,
+            navigation: Vec::new(),
             resolving: false,
             manual_started: saved.manual_started,
-            context_navigation: saved.context_navigation,
+            context_navigation: Vec::new(),
         });
         self.project_hybrid();
     }

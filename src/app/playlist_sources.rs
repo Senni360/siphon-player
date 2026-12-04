@@ -603,9 +603,7 @@ impl App {
             Action::DeletePlaylist(uri)
                 if uri.starts_with(crate::mixed_playlists::PLAYLIST_PREFIX) =>
             {
-                let id = uri
-                    .strip_prefix(crate::mixed_playlists::PLAYLIST_PREFIX)
-                    .unwrap();
+                let id = uri.strip_prefix(crate::mixed_playlists::PLAYLIST_PREFIX)?;
                 self.mixed_playlists.delete(id);
                 self.mixed_filters.remove(id);
                 self.dialog = None;
@@ -626,11 +624,9 @@ impl App {
                 positions,
                 ..
             } if playlist_id.starts_with(crate::mixed_playlists::PLAYLIST_PREFIX) => {
-                if let Some(playlist) = self.mixed_playlists.get_mut(
-                    playlist_id
-                        .strip_prefix(crate::mixed_playlists::PLAYLIST_PREFIX)
-                        .unwrap(),
-                ) {
+                if let Some(id) = playlist_id.strip_prefix(crate::mixed_playlists::PLAYLIST_PREFIX)
+                    && let Some(playlist) = self.mixed_playlists.get_mut(id)
+                {
                     let ids: Vec<_> = positions
                         .iter()
                         .filter_map(|at| {
@@ -649,11 +645,9 @@ impl App {
                 from,
                 to,
             } if playlist_id.starts_with(crate::mixed_playlists::PLAYLIST_PREFIX) => {
-                if let Some(playlist) = self.mixed_playlists.get_mut(
-                    playlist_id
-                        .strip_prefix(crate::mixed_playlists::PLAYLIST_PREFIX)
-                        .unwrap(),
-                ) && let Some(entry) = playlist.entries.get(from as usize)
+                if let Some(id) = playlist_id.strip_prefix(crate::mixed_playlists::PLAYLIST_PREFIX)
+                    && let Some(playlist) = self.mixed_playlists.get_mut(id)
+                    && let Some(entry) = playlist.entries.get(from as usize)
                 {
                     let entry_id = entry.id.clone();
                     playlist.move_entries(std::slice::from_ref(&entry_id), to as usize);
@@ -665,7 +659,7 @@ impl App {
                 positions,
                 ..
             } if playlist_id.starts_with(OVERLAY_TARGET) => {
-                let id = playlist_id.strip_prefix(OVERLAY_TARGET).unwrap();
+                let id = playlist_id.strip_prefix(OVERLAY_TARGET)?;
                 let page = self.playlist_pages.get(id)?;
                 if !page.items.is_complete() {
                     return None;
@@ -706,7 +700,7 @@ impl App {
                 from,
                 to,
             } if playlist_id.starts_with(OVERLAY_TARGET) => {
-                let id = playlist_id.strip_prefix(OVERLAY_TARGET).unwrap();
+                let id = playlist_id.strip_prefix(OVERLAY_TARGET)?;
                 let page = self.playlist_pages.get(id)?;
                 if !page.items.is_complete() {
                     return None;
@@ -773,7 +767,7 @@ impl App {
                 position,
                 items,
             } if playlist_id.starts_with(OVERLAY_TARGET) => {
-                let id = playlist_id.strip_prefix(OVERLAY_TARGET).unwrap();
+                let id = playlist_id.strip_prefix(OVERLAY_TARGET)?;
                 if !self
                     .playlist_pages
                     .get(id)
@@ -875,6 +869,38 @@ mod tests {
             },
         );
         tracks
+    }
+
+    #[test]
+    fn edits_to_an_unknown_source_playlist_are_dropped_without_a_panic() {
+        let mut app = app("unknown-target");
+        let ctx = egui::Context::default();
+        for playlist_id in [
+            format!("{OVERLAY_TARGET}missing"),
+            format!("{}missing", crate::mixed_playlists::PLAYLIST_PREFIX),
+        ] {
+            for action in [
+                Action::RemoveFromPlaylist {
+                    playlist_id: playlist_id.clone(),
+                    uris: vec!["spotify:track:a".into()],
+                    positions: vec![0],
+                },
+                Action::MoveInPlaylist {
+                    playlist_id: playlist_id.clone(),
+                    from: 0,
+                    to: 1,
+                },
+            ] {
+                assert!(app.apply_playlist_source_action(action, &ctx).is_none());
+            }
+        }
+        let insert = Action::InsertInPlaylist {
+            playlist_id: format!("{OVERLAY_TARGET}missing"),
+            position: 0,
+            items: Vec::new(),
+        };
+        assert!(app.apply_playlist_source_action(insert, &ctx).is_none());
+        cleanup(app);
     }
 
     #[test]

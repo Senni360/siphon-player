@@ -87,6 +87,9 @@ struct Played {
     anchor: Option<EntryId>,
 }
 
+/// The highest next occurrence ID a restored snapshot may hold.
+const MAX_RESTORED_ID: u64 = u64::MAX / 2;
+
 /// Versioned persistence value. Serialize this with serde, then pass it to
 /// [`HybridQueue::restore`]; private fields prevent unchecked construction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -185,22 +188,16 @@ impl HybridQueue {
             start_at.and_then(|index| self.state.order.iter().copied().find(|row| *row >= index));
         if shuffle {
             self.shuffle_remainder();
-            if let Some(index) = chosen {
-                let position = self
-                    .state
-                    .order
-                    .iter()
-                    .position(|row| *row == index)
-                    .unwrap();
+        }
+        // `chosen` came from the order, which shuffling only permutes.
+        if let Some(index) = chosen
+            && let Some(position) = self.state.order.iter().position(|row| *row == index)
+        {
+            if shuffle {
                 self.state.order.swap(0, position);
+            } else {
+                self.state.cursor = position;
             }
-        } else if let Some(index) = chosen {
-            self.state.cursor = self
-                .state
-                .order
-                .iter()
-                .position(|row| *row == index)
-                .unwrap();
         }
         if start_at.is_some() && chosen.is_none() {
             self.state.cursor = self.state.order.len();
@@ -208,7 +205,7 @@ impl HybridQueue {
                 .state
                 .order
                 .last()
-                .map(|index| self.state.context.as_ref().unwrap().entries[*index].id);
+                .and_then(|index| Some(self.state.context.as_ref()?.entries.get(*index)?.id));
             return Transition::Stopped;
         }
         // Starting a collection plays its own first song. Manual rows follow it.
@@ -482,10 +479,15 @@ impl HybridQueue {
 
     /// `to` is the final zero-based index, clamped to the last manual row.
     pub fn move_entry(&mut self, id: EntryId, to: usize) -> bool {
-        let Some(from) = self.state.manual.iter().position(|entry| entry.id == id) else {
+        let Some(entry) = self
+            .state
+            .manual
+            .iter()
+            .position(|entry| entry.id == id)
+            .and_then(|from| self.state.manual.remove(from))
+        else {
             return false;
         };
-        let entry = self.state.manual.remove(from).unwrap();
         self.state
             .manual
             .insert(to.min(self.state.manual.len()), entry);
@@ -526,6 +528,8 @@ impl HybridQueue {
         Ok(Self { state: snapshot })
     }
 
+    /// The ID space can't run out: a restored state starts at most at
+    /// `MAX_RESTORED_ID`, which leaves 2^63 allocations before the limit.
     fn entry(&mut self, track: Track, origin: Origin) -> Entry {
         let id = EntryId(self.state.next_id);
         self.state.next_id = self
@@ -577,10 +581,15 @@ impl HybridQueue {
         if wrap && self.state.cursor == self.state.order.len() {
             self.state.cursor = 0;
         }
-        let Some(index) = self.state.order.get(self.state.cursor).copied() else {
+        let Some(entry) = self
+            .state
+            .order
+            .get(self.state.cursor)
+            .and_then(|index| self.context()?.entries.get(*index))
+            .cloned()
+        else {
             return Transition::Stopped;
         };
-        let entry = self.context().unwrap().entries[index].clone();
         self.state.cursor += 1;
         self.state.anchor = Some(entry.id);
         let id = entry.id;
@@ -673,7 +682,9 @@ impl Snapshot {
             .chain(&manual_visits)
             .any(|id| id.0 == 0 || id.0 >= self.next_id)
             || self.next_id == 0
-            || self.next_id == u64::MAX
+            // Room to allocate is part of a valid state: a corrupt file near
+            // the limit would otherwise exhaust the ID space while in use.
+            || self.next_id > MAX_RESTORED_ID
         {
             return Err(InvalidState("invalid next occurrence ID"));
         }
@@ -1505,7 +1516,7 @@ mod tests {
             HybridQueue::restore(snapshot).unwrap_err(),
             RestoreError::UnsupportedVersion(2)
         );
-        for corruption in 0..8 {
+        for corruption in 0..9 {
             let mut snapshot = queue.snapshot();
             match corruption {
                 0 => snapshot.order.push(999),
@@ -1515,6 +1526,7 @@ mod tests {
                 4 => snapshot.anchor = Some(EntryId(999)),
                 5 => snapshot.next_id = 1,
                 6 => snapshot.cursor = 0,
+                7 => snapshot.next_id = MAX_RESTORED_ID + 1,
                 _ => snapshot.current.as_mut().unwrap().entry.track.is_playable = Some(false),
             }
             assert!(
