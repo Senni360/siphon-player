@@ -16,7 +16,6 @@ import {
   cacheKey,
   CorruptJsonError,
   ensureDir,
-  fsyncFile,
   readJsonFile,
   removeMatching,
   syncDir,
@@ -31,7 +30,6 @@ const EXTENSIONS = new Map([
   ["wav", { ext: ".wav", contentType: "audio/wav" }],
 ]);
 const CACHE_FILE = /^(c[0-9a-f]{56})\.(m4a|mp3|ogg|flac|wav)$/;
-const MIB = 1024 ** 2;
 
 export class CacheError extends Error {
   constructor(code, status = 500) {
@@ -48,10 +46,6 @@ function extensionFor(contentType) {
   if (contentType === "audio/flac") return EXTENSIONS.get("flac");
   if (contentType === "audio/wav") return EXTENSIONS.get("wav");
   return EXTENSIONS.get("m4a");
-}
-
-function diskIsFull(error) {
-  return error?.code === "ENOSPC" || error?.code === "EDQUOT";
 }
 
 export class CacheStore {
@@ -383,98 +377,13 @@ export class CacheStore {
     }
   }
 
-  /**
-   * Moves a finished file into the cache under `key`. The caller has already
-   * fsynced the bytes; the temp directory is on the same volume, so the move
-   * is one atomic rename. Only a filesystem error that is not a full disk is
-   * passed through.
-   */
-  async put(key, sourceFile, { contentType = "audio/mp4" } = {}) {
-    if (!CACHE_KEY.test(key)) throw new Error("invalid_cache_key");
-    const format = extensionFor(contentType);
-    await ensureDir(this.#dir);
-    const target = path.join(this.#dir, `${key}${format.ext}`);
-    const stat = await fs.stat(sourceFile);
-    if (!stat.isFile() || stat.size === 0) throw new Error("empty_cache_file");
-    try {
-      await this.#place(sourceFile, target);
-    } catch (error) {
-      if (!diskIsFull(error)) throw error;
-      // The volume, not the cache cap, is what ran out: make real room first,
-      // then try the same move once more.
-      await this.#evictForSpace();
-      try {
-        await this.#place(sourceFile, target);
-      } catch (retry) {
-        if (diskIsFull(retry)) throw new CacheError("cache_full", 507);
-        throw retry;
-      }
-    }
-    const previous = this.#entries.get(key);
-    if (previous) {
-      this.#total -= previous.size;
-      this.#entries.delete(key);
-      if (previous.file !== target) await fs.unlink(previous.file).catch(() => {});
-    }
-    const moved = await fs.stat(target);
-    this.#entries.set(key, {
-      key,
-      file: target,
-      size: moved.size,
-      mtimeMs: moved.mtimeMs,
-      contentType: format.contentType,
-      lastPlayed: this.#now(),
-    });
-    this.#total += moved.size;
-    this.#markDirty();
-    await this.enforce();
-    return this.get(key);
-  }
-
-  async #place(sourceFile, target) {
-    // The bytes must be durable before the name can point at them.
-    await fsyncFile(sourceFile);
-    try {
-      await fs.rename(sourceFile, target);
-      await syncDir(this.#dir);
-      return;
-    } catch (error) {
-      if (error?.code !== "EXDEV") throw error;
-    }
-    // Another filesystem: copy beside the target first, so a failed copy never
-    // leaves a short file under the real name.
-    const part = `${target}.part`;
-    let handle;
-    try {
-      await fs.copyFile(sourceFile, part);
-      handle = await fs.open(part, "r+");
-      await handle.sync();
-      await handle.close();
-      handle = undefined;
-      await this.#moveIntoPlace(part, target);
-      await syncDir(this.#dir);
-    } catch (error) {
-      await handle?.close().catch(() => {});
-      await fs.unlink(part).catch(() => {});
-      throw error;
-    }
-    await fs.unlink(sourceFile).catch(() => {});
-  }
-
-  /** Best effort before answering 507: give back at least 512 MiB or 10%. */
-  async #evictForSpace() {
-    const wanted = Math.max(512 * MIB, this.#maxBytes * 0.1);
-    const target = Math.max(0, this.#total - wanted);
-    return this.#evictTo(target);
-  }
-
   async enforce() {
     if (this.#total <= this.#maxBytes) return { evicted: 0, bytes: 0 };
     return this.#evictTo(this.#maxBytes);
   }
 
   /**
-   * Runs evictions one at a time. Two puts that race `enforce` must not both
+   * Runs evictions one at a time. Two completions that race `enforce` must not both
    * account for the same entry, or the in-memory total drifts below the disk.
    */
   #evictTo(limit) {

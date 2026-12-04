@@ -2,12 +2,11 @@
 // happens when the disposable cache drops a file while a player is reading it.
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import fsp from "node:fs/promises";
 import { PassThrough } from "node:stream";
-import path from "node:path";
 import test from "node:test";
 import { mintToken } from "../src/tokens.mjs";
-import { SECRET, request, startEdge, tempDir } from "./helpers/context.mjs";
+import { seedCache } from "./helpers/cache.mjs";
+import { SECRET, request, startEdge } from "./helpers/context.mjs";
 
 const SUB = "range-user";
 const SIZE = 100;
@@ -111,12 +110,8 @@ test("a conditional read is a 304, unless a range was asked for", async (t) => {
 test("an evicted cache entry is a plain 404, also for a range request", async (t) => {
   const ctx = await startEdge();
   t.after(() => ctx.close());
-  const source = await tempDir();
-  t.after(() => fsp.rm(source, { recursive: true, force: true }));
-  const file = path.join(source, "cached");
-  await fsp.writeFile(file, BODY);
   const key = ctx.edge.cache.keyFor(SUB, "youtube:video:aaaaaaaaaa");
-  await ctx.edge.cache.put(key, file, { contentType: "audio/mp4" });
+  await seedCache(ctx.edge.cache, key, BODY);
   const url = `${ctx.base}/v1/media/${key}?token=${encodeURIComponent(ctx.edge.media.tokenFor(SUB, key))}`;
   assert.equal((await fetch(url)).status, 200);
   await ctx.edge.cache.remove(key);
@@ -129,12 +124,8 @@ test("an evicted cache entry is a plain 404, also for a range request", async (t
 test("a cache entry evicted between the headers and the first byte never yields a short 206", async (t) => {
   const ctx = await startEdge();
   t.after(() => ctx.close());
-  const source = await tempDir();
-  t.after(() => fsp.rm(source, { recursive: true, force: true }));
-  const file = path.join(source, "cached");
-  await fsp.writeFile(file, BODY);
   const key = ctx.edge.cache.keyFor(SUB, "youtube:video:bbbbbbbbbb");
-  await ctx.edge.cache.put(key, file, { contentType: "audio/mp4" });
+  await seedCache(ctx.edge.cache, key, BODY);
   const url = `${ctx.base}/v1/media/${key}?token=${encodeURIComponent(ctx.edge.media.tokenFor(SUB, key))}`;
 
   const real = fs.createReadStream;

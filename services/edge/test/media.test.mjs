@@ -1,21 +1,16 @@
 import assert from "node:assert/strict";
-import fs from "node:fs/promises";
-import path from "node:path";
 import test from "node:test";
 import { mintToken } from "../src/tokens.mjs";
 import { parseRange } from "../src/range.mjs";
-import { PHONE_ORIGIN, SECRET, request, startEdge, tempDir } from "./helpers/context.mjs";
+import { seedCache } from "./helpers/cache.mjs";
+import { PHONE_ORIGIN, SECRET, request, startEdge } from "./helpers/context.mjs";
 
 const SUB = "media-user";
 const CONTENT = Buffer.from("0123456789abcdef", "utf8");
 
 async function seed(ctx, { sub = SUB, source = "youtube:video:abcdefghijk", contentType = "audio/mp4", bytes = CONTENT } = {}) {
   const key = ctx.edge.cache.keyFor(sub, source);
-  const dir = await tempDir("encore-edge-seed-");
-  const file = path.join(dir, "audio.bin");
-  await fs.writeFile(file, bytes);
-  await ctx.edge.cache.put(key, file, { contentType });
-  await fs.rm(dir, { recursive: true, force: true });
+  await seedCache(ctx.edge.cache, key, bytes, { contentType });
   return key;
 }
 

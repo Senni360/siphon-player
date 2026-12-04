@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
-import fs from "node:fs/promises";
 import test from "node:test";
 import { mintToken } from "../src/tokens.mjs";
-import { SECRET, request, startEdge, tempDir } from "./helpers/context.mjs";
+import { seedCache } from "./helpers/cache.mjs";
+import { SECRET, request, startEdge } from "./helpers/context.mjs";
 
 const SUB = "computer-user";
 const MP4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypM4A "), Buffer.alloc(64, 0x41)]);
@@ -148,13 +148,9 @@ test("an uploaded file is stored apart from a full cache and is never evicted", 
   const response = await upload(ctx, "kept-file", MP4);
   assert.equal(response.status, 201);
   const { url } = await response.json();
-  const tmp = await tempDir();
-  t.after(() => fs.rm(tmp, { recursive: true, force: true }));
   for (let index = 0; index < 4; index += 1) {
-    const file = `${tmp}/f${index}`;
-    await fs.writeFile(file, Buffer.alloc(40, index));
     const key = ctx.edge.cache.keyFor(SUB, `youtube:video:abcdefghij${index}`);
-    await ctx.edge.cache.put(key, file, { contentType: "audio/mp4" });
+    await seedCache(ctx.edge.cache, key, Buffer.alloc(40, index));
   }
   const media = await fetch(`${ctx.base}${url}`);
   assert.equal(media.status, 200);

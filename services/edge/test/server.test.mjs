@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createLogger, redact, safeUrl } from "../src/log.mjs";
+import { createLogger, redact } from "../src/log.mjs";
 import { ADMIN, SECRET, request, startEdge } from "./helpers/context.mjs";
 import { fakeSpawn } from "./helpers/fakes.mjs";
 import { mintToken } from "../src/tokens.mjs";
@@ -80,9 +80,7 @@ test("no log line contains a token, a query string or a media key", async (t) =>
   assert.match(joined, /"route":"\/v1\/media\/:key"/);
 });
 
-test("logger scrubbers keep URLs and text safe as a last resort", () => {
-  assert.equal(safeUrl("https://example.test/a/b?token=secret#frag"), "https://example.test/a/b");
-  assert.equal(safeUrl("not a url"), "");
+test("the logger scrubber keeps text safe as a last resort", () => {
   assert.equal(redact("GET /x?token=abc&other=1"), "GET /x?token=<redacted>&other=1");
   assert.equal(redact("Authorization: Bearer abc.def"), "Authorization: Bearer <redacted>");
   const lines = [];

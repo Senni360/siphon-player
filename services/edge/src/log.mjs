@@ -5,17 +5,6 @@
 const TOKEN_PARAM = /([?&](?:token|access_token|authorization)=)[^&]*/gi;
 const SECRET_PREFIX = /\b(e1|Bearer)\s+[A-Za-z0-9._~+/-]+=*/g;
 
-/** Drops a query string and fragment; keeps scheme, host and path only. */
-export function safeUrl(raw) {
-  if (typeof raw !== "string") return "";
-  try {
-    const url = new URL(raw);
-    return `${url.protocol}//${url.host}${url.pathname}`;
-  } catch {
-    return "";
-  }
-}
-
 /** A last-resort scrubber for text that must pass through a log line. */
 export function redact(text) {
   return String(text)

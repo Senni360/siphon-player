@@ -1,16 +1,10 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
-import path from "node:path";
 import test from "node:test";
 import { CacheStore } from "../src/cache.mjs";
 import { UploadStore } from "../src/uploads.mjs";
+import { seedCache } from "./helpers/cache.mjs";
 import { tempDir } from "./helpers/context.mjs";
-
-async function sourceFile(dir, name, bytes) {
-  const file = path.join(dir, name);
-  await fs.writeFile(file, bytes);
-  return file;
-}
 
 const blob = (fill, length = 40) => Buffer.alloc(length, fill);
 
@@ -19,21 +13,20 @@ test("evicts the least-recently-played entry first", async () => {
   let clock = 1_000;
   const cache = new CacheStore({ dir, maxBytes: 100, now: () => clock });
   await cache.init();
-  const source = await tempDir();
   const keyA = cache.keyFor("user", "youtube:video:aaaaaaaaaaa");
   const keyB = cache.keyFor("user", "youtube:video:bbbbbbbbbbb");
   const keyC = cache.keyFor("user", "youtube:video:ccccccccccc");
   const keyD = cache.keyFor("user", "youtube:video:ddddddddddd");
-  await cache.put(keyA, await sourceFile(source, "a", blob("a")), { contentType: "audio/mp4" });
+  await seedCache(cache, keyA, blob("a"));
   clock = 2_000;
-  await cache.put(keyB, await sourceFile(source, "b", blob("b")), { contentType: "audio/mp4" });
+  await seedCache(cache, keyB, blob("b"));
   clock = 3_000;
-  await cache.put(keyC, await sourceFile(source, "c", blob("c")), { contentType: "audio/mp4" });
-  assert.equal(cache.get(keyA), null, "third put pushes the oldest out");
+  await seedCache(cache, keyC, blob("c"));
+  assert.equal(cache.get(keyA), null, "the third entry pushes the oldest out");
   clock = 4_000;
   cache.touch(keyB);
   clock = 5_000;
-  await cache.put(keyD, await sourceFile(source, "d", blob("d")), { contentType: "audio/mp4" });
+  await seedCache(cache, keyD, blob("d"));
   assert.equal(cache.get(keyC), null, "B was played more recently than C");
   assert.notEqual(cache.get(keyB), null);
   assert.notEqual(cache.get(keyD), null);
@@ -45,9 +38,8 @@ test("last-played order survives a restart", async () => {
   let clock = 1_000;
   const cache = new CacheStore({ dir, maxBytes: 100, now: () => clock });
   await cache.init();
-  const source = await tempDir();
   const keyA = cache.keyFor("user", "youtube:video:aaaaaaaaaaa");
-  await cache.put(keyA, await sourceFile(source, "a", blob("a")), { contentType: "audio/mp4" });
+  await seedCache(cache, keyA, blob("a"));
   clock = 9_000;
   cache.touch(keyA);
   await cache.flush();
@@ -60,9 +52,8 @@ test("a file larger than the whole cache is not kept", async () => {
   const dir = await tempDir();
   const cache = new CacheStore({ dir, maxBytes: 50, now: () => 1 });
   await cache.init();
-  const source = await tempDir();
   const key = cache.keyFor("user", "youtube:video:aaaaaaaaaaa");
-  await cache.put(key, await sourceFile(source, "big", blob("x", 60)), { contentType: "audio/mp4" });
+  await seedCache(cache, key, blob("x", 60));
   assert.equal(cache.get(key), null);
   assert.equal(cache.stats().bytes, 0);
 });
@@ -76,9 +67,8 @@ test("cache eviction never touches uploaded files", async () => {
   })(), { contentLength: 52 });
   const cache = new CacheStore({ dir, maxBytes: 10, now: () => 1 });
   await cache.init();
-  const source = await tempDir();
   const key = cache.keyFor("user", "youtube:video:aaaaaaaaaaa");
-  await cache.put(key, await sourceFile(source, "a", blob("a", 40)), { contentType: "audio/mp4" });
+  await seedCache(cache, key, blob("a", 40));
   assert.equal(cache.get(key), null);
   assert.equal(uploads.lookup("user", "local-song").file, uploaded.file);
   assert.ok(await fs.stat(uploaded.file));
