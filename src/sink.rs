@@ -1549,6 +1549,7 @@ impl Sink for RodioSink {
         // played `REFILL` of it, then is topped up in one go.
         let refill = u64::from(output.sample_rate) * REFILL.as_millis() as u64 / 1_000;
         let control: &AudioControl = &self.control;
+        let on_error = &self.on_error;
         let applied_volume = &mut self.applied_volume;
         let room = make_room(
             control,
@@ -1559,21 +1560,25 @@ impl Sink for RodioSink {
             // output moves to the one to use now and the music carries on.
             // Only an output that will not open stops it.
             |output: &mut Output| {
-                let replaced = output.run(control)?;
-                if output.failed() {
-                    return Err(OpenError::Lost);
-                }
-                if replaced {
-                    *applied_volume = -1.0;
-                }
-                Ok(())
+                let checked = match output.run(control) {
+                    Ok(_) if output.failed() => Err(OpenError::Lost),
+                    Ok(replaced) => {
+                        if replaced {
+                            *applied_volume = -1.0;
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                };
+                // The stream failed and opening another did not work. The
+                // music waits for the engine's retry instead of ending,
+                // reported while the check is still busy so the output goes
+                // straight from busy to held for the device.
+                checked.map_err(|error| report_lost(control, on_error, &error))
             },
             |output: &Output| output.queued.wait_for_room(refill),
         );
-        // The stream failed and opening another did not work. The music
-        // waits here for the engine's retry instead of ending.
-        if let Err(error) = room {
-            let message = report_lost(&self.control, &self.on_error, &error);
+        if let Err(message) = room {
             return Err(SinkError::OnWrite(message.to_string()));
         }
         self.apply_volume();
@@ -1587,14 +1592,17 @@ impl Sink for RodioSink {
 /// Only `maintain` marks the output busy. Waiting for rodio to play some of
 /// a full queue is what a healthy writer does most of the time, and a
 /// stream that stops asking for sound waits there too, so a busy mark over
-/// the wait would hide exactly the stall a watchdog looks for.
-fn make_room<T>(
+/// the wait would hide exactly the stall a watchdog looks for. A `maintain`
+/// that fails reports the loss before it returns, while still busy, so the
+/// output never looks stalled between the check and the song held for the
+/// device.
+fn make_room<T, E>(
     control: &AudioControl,
     output: &mut T,
     full: impl Fn(&T) -> bool,
-    mut maintain: impl FnMut(&mut T) -> Result<(), OpenError>,
+    mut maintain: impl FnMut(&mut T) -> Result<(), E>,
     mut wait: impl FnMut(&T),
-) -> Result<(), OpenError> {
+) -> Result<(), E> {
     while full(output) {
         {
             let _busy = control.hold_output_busy();
@@ -2518,7 +2526,7 @@ mod tests {
             |_: &mut std::cell::Cell<u32>| {
                 assert!(control.output_busy(), "checking the device is busy");
                 checks += 1;
-                Ok(())
+                Ok::<_, OpenError>(())
             },
             |queued: &std::cell::Cell<u32>| {
                 assert!(!control.output_busy(), "a full queue is not busy");
@@ -2532,26 +2540,29 @@ mod tests {
         assert!(!control.output_busy());
     }
 
-    /// A device check that fails gives its busy hold back on the way out;
-    /// what keeps the output busy from then on is the song held for the
-    /// device, which the caller reports.
+    /// A device check that fails reports the loss while it is still busy,
+    /// then gives its busy hold back on the way out: the song held for the
+    /// device keeps the output busy from then on, with no moment between
+    /// where it looks stalled.
     #[test]
     fn a_failed_device_check_gives_its_busy_hold_back() {
         let control = AudioControl::new(DEFAULT_BUFFER_MS);
+        let on_error: ErrorHook = Arc::new(|_| {});
         let room = make_room(
             &control,
             &mut (),
             |_: &()| true,
             |_: &mut ()| {
                 assert!(control.output_busy());
-                Err(OpenError::Lost)
+                let message = report_lost(&control, &on_error, &OpenError::Lost);
+                assert!(control.output_waiting(), "held before the hold ends");
+                assert_eq!(control.output_busy.load(Ordering::Acquire), 1);
+                Err(message)
             },
             |_: &()| panic!("a failed check does not wait"),
         );
 
-        assert!(matches!(room, Err(OpenError::Lost)));
-        assert!(!control.output_busy());
-        control.note_output_lost();
+        assert_eq!(room, Err(OUTPUT_INTERRUPTED));
         assert!(control.output_busy(), "the song is held for the device");
         assert_eq!(control.output_busy.load(Ordering::Acquire), 0);
     }
