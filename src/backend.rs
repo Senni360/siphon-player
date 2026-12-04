@@ -2288,6 +2288,9 @@ struct Worker {
     receiver_discovery: Option<tokio::task::JoinHandle<()>>,
     background_session: Arc<tokio::sync::Semaphore>,
     art: ArtLoader,
+    /// Set while the art cache is being cleared, so a second click before
+    /// the first one finishes does not start another.
+    art_cache_clearing: Arc<std::sync::atomic::AtomicBool>,
     events: std::sync::mpsc::Sender<Event>,
     commands: mpsc::UnboundedSender<Command>,
     waker: Waker,
@@ -2432,6 +2435,7 @@ impl Worker {
             http: http.clone(),
             friend_names: Arc::default(),
             art,
+            art_cache_clearing: Arc::default(),
             events,
             commands,
             waker,
@@ -3049,7 +3053,14 @@ impl Worker {
                         soloist.client.bind(device);
                     }
                 }
-                Command::SoloistVolume(level) => self.soloist_volume = level,
+                // The saved level only seeds the first start. A level the
+                // running player reported since is newer than any the app
+                // sends again on a reconnect.
+                Command::SoloistVolume(level) => {
+                    if self.soloist_volume.is_none() {
+                        self.soloist_volume = level;
+                    }
+                }
                 Command::SoloistUpdate { generation, update } => {
                     if let crate::soloist::Update::Volume(level) = update {
                         // Kept even from a player since replaced, so the next
@@ -4049,26 +4060,34 @@ impl Worker {
             // Retired: a grant saved before 0.14.2 through the app Siphon
             // used to share is deleted, never signed in with. One that can
             // no longer be read goes too, logged rather than shown, since
-            // nothing it could say is anything the listener can act on.
-            match result {
+            // nothing it could say is anything the listener can act on. A
+            // load that finds nothing, as at every start after the first,
+            // has nothing to retire and touches no store.
+            let retire = match result {
                 Ok(loaded) => {
-                    if let Some(error) = loaded.warning {
+                    if let Some(error) = &loaded.warning {
                         log::warn!("the old shared Spotify grant had a problem: {error}");
                     }
+                    loaded.grant.is_some() || loaded.warning.is_some()
                 }
-                Err(error) => log::warn!("could not read the old shared Spotify grant: {error}"),
-            }
-            if let Err(error) = self.credentials.revoke(CredentialSlot::Shared) {
-                log::warn!("could not retire the old shared Spotify grant: {error}");
-            }
-            // The revocation marker keeps it from signing in meanwhile; a
-            // deletion that fails is tried again at the next start.
-            let pending = self.credentials.lease(CredentialSlot::Shared).delete();
-            tokio::spawn(async move {
-                if let Err(error) = pending.await {
-                    log::warn!("could not delete the old shared Spotify grant: {error}");
+                Err(error) => {
+                    log::warn!("could not read the old shared Spotify grant: {error}");
+                    true
                 }
-            });
+            };
+            if retire {
+                if let Err(error) = self.credentials.revoke(CredentialSlot::Shared) {
+                    log::warn!("could not retire the old shared Spotify grant: {error}");
+                }
+                // The revocation marker keeps it from ever loading again,
+                // even when the deletion fails.
+                let pending = self.credentials.lease(CredentialSlot::Shared).delete();
+                tokio::spawn(async move {
+                    if let Err(error) = pending.await {
+                        log::warn!("could not delete the old shared Spotify grant: {error}");
+                    }
+                });
+            }
             None
         } else {
             match result {
@@ -5977,6 +5996,12 @@ impl Worker {
     /// Empties the artwork's disk cache on a blocking thread, since it
     /// waits for the disk, and answers how much it freed.
     fn clear_art_cache(&self) {
+        use std::sync::atomic::Ordering;
+        if self.art_cache_clearing.swap(true, Ordering::AcqRel) {
+            log::debug!("the art cache is already being cleared");
+            return;
+        }
+        let clearing = Arc::clone(&self.art_cache_clearing);
         let art = self.art.clone();
         let events = self.events.clone();
         let waker = self.waker.clone();
@@ -5986,6 +6011,7 @@ impl Worker {
             })
             .await
             .unwrap_or_else(|error| Err(error.to_string()));
+            clearing.store(false, Ordering::Release);
             let _ = events.send(Event::ArtCacheCleared(result));
             waker.wake();
         });
@@ -10017,12 +10043,74 @@ mod authorization_tests {
         assert!(reread.warning.is_none());
         assert!(!worker.signed_in);
         assert!(worker.web_tokens.is_none());
+        // At every later start nothing is left to retire: the restore
+        // touches no store and writes no revocation marker again.
+        let lease = worker.credentials.lease(CredentialSlot::Shared);
+        worker.restore_pending[CredentialSlot::Shared.index()] = true;
+        let again = runtime.block_on(lease.load());
+        assert!(matches!(&again, Ok(loaded) if loaded.grant.is_none() && loaded.warning.is_none()));
+        worker.on_credentials_restored(CredentialSlot::Shared, lease, again);
+        assert!(!worker.restore_pending[CredentialSlot::Shared.index()]);
+        assert!(!retired_grant_marker(&worker).exists());
+        assert!(!worker.signed_in);
         assert!(
             !events.try_iter().any(|event| matches!(
                 event,
                 Event::Auth(AuthStatus::Connecting) | Event::Error(_)
             ))
         );
+        let _ = std::fs::remove_dir_all(worker.dirs.state.parent().unwrap());
+    }
+
+    /// A second click on Clear while the art cache is still being cleared
+    /// starts no second clear; once the first is done, the next click does.
+    #[test]
+    fn clearing_the_art_cache_twice_at_once_runs_one_clear() {
+        let (runtime, worker, events) = worker("art-cache-clear-once");
+        let _entered = runtime.enter();
+        let finish = |worker: &Worker| {
+            runtime.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while worker
+                        .art_cache_clearing
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the art cache clear finishes");
+            });
+            events
+                .try_iter()
+                .filter(|event| matches!(event, Event::ArtCacheCleared(_)))
+                .count()
+        };
+        worker.clear_art_cache();
+        worker.clear_art_cache();
+        assert_eq!(finish(&worker), 1, "the second click starts no clear");
+        worker.clear_art_cache();
+        assert_eq!(finish(&worker), 1, "a later click clears again");
+        let _ = std::fs::remove_dir_all(worker.dirs.state.parent().unwrap());
+    }
+
+    /// The level Soloist reported last is kept over the saved one the app
+    /// sends again when Spotify reconnects, which may be older.
+    #[test]
+    fn a_resent_saved_soloist_volume_keeps_the_level_reported_since() {
+        let (runtime, mut worker, _events) = worker("soloist-volume-resend");
+        let (commands, receiver) = mpsc::unbounded_channel();
+        commands.send(Command::SoloistVolume(Some(20))).unwrap();
+        commands
+            .send(Command::SoloistUpdate {
+                generation: worker.soloist_generation,
+                update: crate::soloist::Update::Volume(40),
+            })
+            .unwrap();
+        commands.send(Command::SoloistVolume(Some(20))).unwrap();
+        commands.send(Command::Shutdown).unwrap();
+        runtime.block_on(worker.run(receiver));
+        assert_eq!(worker.soloist_volume, Some(40));
         let _ = std::fs::remove_dir_all(worker.dirs.state.parent().unwrap());
     }
 

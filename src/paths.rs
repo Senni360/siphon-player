@@ -386,13 +386,13 @@ fn path_component(id: &str) -> String {
 }
 
 /// Whether `stem` names a Windows device, `CON`, `PRN`, `AUX`, `NUL`,
-/// `COM1` to `COM9` or `LPT1` to `LPT9`, in any case. Windows opens the device
+/// `COM0` to `COM9` or `LPT0` to `LPT9`, in any case. Windows opens the device
 /// instead of a file with that name, whatever extension follows.
 fn is_windows_device_name(stem: &str) -> bool {
     let upper = stem.to_ascii_uppercase();
     match upper.as_bytes() {
         b"CON" | b"PRN" | b"AUX" | b"NUL" => true,
-        [b'C', b'O', b'M', digit] | [b'L', b'P', b'T', digit] => matches!(digit, b'1'..=b'9'),
+        [b'C', b'O', b'M', digit] | [b'L', b'P', b'T', digit] => digit.is_ascii_digit(),
         _ => false,
     }
 }
@@ -620,13 +620,15 @@ mod tests {
             ("CON", "~434f4e"),
             ("nul", "~6e756c"),
             ("com1", "~636f6d31"),
+            ("com0", "~636f6d30"),
+            ("LPT0.txt", "~4c5054302e747874"),
             ("LPT9.foo", "~4c5054392e666f6f"),
             ("Aux.json", "~4175782e6a736f6e"),
         ] {
             assert_eq!(path_component(id), encoded, "{id:?}");
         }
         for id in [
-            "console", "alice.1", "com0", "lpt10", "nul_", "a.con", "prn-1",
+            "console", "alice.1", "com10", "lpt10", "nul_", "a.con", "prn-1",
         ] {
             assert_eq!(path_component(id), id, "{id:?}");
         }
