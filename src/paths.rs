@@ -366,10 +366,15 @@ impl AppDirs {
 /// `id` as one file or folder name every supported system accepts. Plain
 /// ASCII names stay as they are, so existing cache folders keep working; any
 /// other name, such as one with `|`, `:` or a leading dot, becomes `~` and
-/// the hex of its bytes.
+/// the hex of its bytes. So does a name Windows would change or refuse: one
+/// ending in a dot, which Windows strips so two IDs could share a folder, and
+/// one whose part before the first dot is a device name such as `CON` or
+/// `com1`. `~` is never plain, so an encoded name can't match a plain one.
 fn path_component(id: &str) -> String {
     let plain = !id.is_empty()
         && !id.starts_with('.')
+        && !id.ends_with('.')
+        && !is_windows_device_name(id.split('.').next().unwrap_or(id))
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
@@ -378,6 +383,18 @@ fn path_component(id: &str) -> String {
     }
     let hex: String = id.bytes().map(|byte| format!("{byte:02x}")).collect();
     format!("~{hex}")
+}
+
+/// Whether `stem` names a Windows device, `CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1` to `COM9` or `LPT1` to `LPT9`, in any case. Windows opens the device
+/// instead of a file with that name, whatever extension follows.
+fn is_windows_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    match upper.as_bytes() {
+        b"CON" | b"PRN" | b"AUX" | b"NUL" => true,
+        [b'C', b'O', b'M', digit] | [b'L', b'P', b'T', digit] => matches!(digit, b'1'..=b'9'),
+        _ => false,
+    }
 }
 
 /// One account's JSON file name. Hex encoding also keeps unusual account
@@ -594,5 +611,25 @@ mod tests {
             assert_eq!(file, playlists.join("alice").join(name), "{id:?}");
             assert_eq!(file.parent(), Some(playlists.join("alice").as_path()));
         }
+    }
+
+    #[test]
+    fn names_windows_would_change_or_refuse_are_encoded() {
+        for (id, encoded) in [
+            ("abc.", "~6162632e"),
+            ("CON", "~434f4e"),
+            ("nul", "~6e756c"),
+            ("com1", "~636f6d31"),
+            ("LPT9.foo", "~4c5054392e666f6f"),
+            ("Aux.json", "~4175782e6a736f6e"),
+        ] {
+            assert_eq!(path_component(id), encoded, "{id:?}");
+        }
+        for id in [
+            "console", "alice.1", "com0", "lpt10", "nul_", "a.con", "prn-1",
+        ] {
+            assert_eq!(path_component(id), id, "{id:?}");
+        }
+        assert_eq!(path_component("~abc"), "~7e616263");
     }
 }
